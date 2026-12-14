@@ -1,0 +1,2110 @@
+import { useEffect, useState } from 'react';
+import type { FormEvent } from 'react';
+import { Code2, Plus, Printer, Search, ShieldCheck } from 'lucide-react';
+import { request } from './api';
+import {
+  LedgerStatementPrint, PayslipPrint, ReturnNotePrint, SalesInvoicePrint,
+} from './PrintSuite';
+import type { LedgerPrintEntry, PayslipPrintData } from './PrintSuite';
+import type { Company, CompanyDetails, ModuleKey } from './types';
+
+const newIdemKey = () => (typeof crypto !== 'undefined' && crypto.randomUUID
+  ? crypto.randomUUID()
+  : `${Date.now()}-${Math.random().toString(36).slice(2)}`);
+
+type PanelProps = {
+  company: CompanyDetails;
+  costCentres: CompanyDetails['cost_centres'];
+  costCentre: string;
+  staffLocked: boolean;
+  onCostCentre: (value: string) => void;
+  onMessage: (value: string) => void;
+  onRefresh: () => Promise<void>;
+};
+
+type Party = { id: number; party_type: string; name: string; email: string; phone: string; tax_id: string };
+type Item = { id: number; sku: string; name: string; unit: string; batch_specs: string };
+type Lot = {
+  id: number; item_id: number; sku: string; item: string; unit: string; unit_cost: string;
+  lot_number: string; received_date: string; available_quantity: string; batch_specs: string;
+};
+type Voucher = {
+  id: number; number: string; type: string; date: string; status: 'DRAFT' | 'POSTED' | 'REJECTED';
+  narration: string; cost_centre: string; party: string; gross: string;
+  base: string; tax: string; other_cuts: string; payment_status: 'PAID' | 'UNPAID' | 'PARTIAL';
+};
+const money = (currency: string) => new Intl.NumberFormat(currency === 'INR' ? 'en-IN' : undefined, {
+  style: 'currency', currency, minimumFractionDigits: 2,
+});
+const today = () => new Date().toISOString().slice(0, 10);
+const PanelEmpty = ({ text }: { text: string }) => <div className="empty-state"><span>{text}</span></div>;
+
+export function DirectoryPanel({ title, company, module, onMessage }: {
+  title: string; company: CompanyDetails; module: 'customers' | 'suppliers'; onMessage: (value: string) => void;
+}) {
+  const partyType = module === 'customers' ? 'CUSTOMER' : 'SUPPLIER';
+  const [parties, setParties] = useState<Party[]>([]);
+  const [form, setForm] = useState({ name: '', email: '', phone: '', tax_id: '' });
+  const [busy, setBusy] = useState(false);
+  const refresh = async () => {
+    setParties(await request<Party[]>(`/companies/${company.id}/parties/?type=${partyType}`));
+  };
+  useEffect(() => {
+    void refresh().catch((error: unknown) => onMessage(error instanceof Error ? error.message : 'Could not load directory.'));
+  }, [company.id, partyType]);
+  const submit = async (event: FormEvent) => {
+    event.preventDefault();
+    setBusy(true);
+    try {
+      await request(`/companies/${company.id}/parties/`, {
+        method: 'POST', body: JSON.stringify({ ...form, party_type: partyType }),
+      });
+      setForm({ name: '', email: '', phone: '', tax_id: '' });
+      await refresh();
+      onMessage(`${partyType === 'CUSTOMER' ? 'Customer' : 'Supplier'} saved.`);
+    } catch (error) {
+      onMessage(error instanceof Error ? error.message : 'Could not save party.');
+    } finally { setBusy(false); }
+  };
+  return <section className="panel">
+    <div className="panel-heading"><div><h3>{title}</h3><p>Parties share the company's unified debtor and creditor accounts.</p></div><span className="count-chip">{parties.length} records</span></div>
+    <form className="form-grid" onSubmit={(event) => void submit(event)}>
+      <label>Name<input required value={form.name} onChange={(event) => setForm({ ...form, name: event.target.value })} /></label>
+      <label>Email<input type="email" value={form.email} onChange={(event) => setForm({ ...form, email: event.target.value })} /></label>
+      <label>Phone<input value={form.phone} onChange={(event) => setForm({ ...form, phone: event.target.value })} /></label>
+      <label>GST / Tax ID<input value={form.tax_id} onChange={(event) => setForm({ ...form, tax_id: event.target.value })} /></label>
+      <div className="form-actions"><span className="muted">{company.currency} company directory</span><button className="button primary" disabled={busy}><Plus size={15} />Add party</button></div>
+    </form>
+    {parties.length === 0 ? <PanelEmpty text={`No ${partyType.toLowerCase()} records yet.`} /> : <div className="table-scroll"><table><thead><tr><th>Name</th><th>Email</th><th>Phone</th><th>Tax ID</th></tr></thead><tbody>
+      {parties.map((party) => <tr key={party.id}><td>{party.name}</td><td>{party.email || '—'}</td><td>{party.phone || '—'}</td><td>{party.tax_id || '—'}</td></tr>)}
+    </tbody></table></div>}
+  </section>;
+}
+
+export function VoucherForm(props: PanelProps & { module: 'selling' | 'buying' | 'payments' | 'petty_cash' | 'returns' }) {
+  const isSale = props.module === 'selling';
+  const isReturn = props.module === 'returns';
+  const isPurchase = props.module === 'buying';
+  const isPayments = props.module === 'payments';
+  const partyType = isSale ? 'CUSTOMER' : isPurchase ? 'SUPPLIER' : isReturn ? 'CUSTOMER' :
+    props.module === 'petty_cash' ? 'WORKER' : null;
+  const [parties, setParties] = useState<Party[]>([]);
+  const [items, setItems] = useState<Item[]>([]);
+  const [lots, setLots] = useState<Lot[]>([]);
+  const [selectedLots, setSelectedLots] = useState<Record<number, string>>({});
+  const [invoicePrint, setInvoicePrint] = useState<{
+    party: Party; number: string; date: string; quantity: number; unitPrice: number; base: number; tax: number; gross: number;
+    itemName: string; itemUnit?: string; status: 'PAID' | 'UNPAID';
+  } | null>(null);
+  const [returnPrint, setReturnPrint] = useState<{
+    party: Party; noteType: 'CREDIT' | 'DEBIT'; number: string; date: string; quantity: number; unitPrice: number; base: number; tax: number; gross: number;
+    itemName: string; itemUnit?: string; reason: string;
+  } | null>(null);
+  const [form, setForm] = useState({
+    date: today(), cost_centre: props.staffLocked ? props.company.default_cost_centre || '' : props.costCentre === 'ALL' ? 'HO' : props.costCentre,
+    party_id: '', item_id: '', unit_price: '', tax_rate: '0', amount: '', narration: '',
+    transaction: props.module === 'petty_cash' ? 'EXP' : 'PAY',
+    payment_mode: 'CREDIT' as 'CREDIT' | 'CASH' | 'BANK',
+    account_code: props.module === 'petty_cash' ? '1010' : '1000',
+    utr_or_cheque: '', cleared_date: '',
+    return_kind: 'CUSTOMER', tax_type: 'CGST_SGST',
+  });
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const [refreshKey, setRefreshKey] = useState(0);
+  const [idemKey, setIdemKey] = useState(() => newIdemKey());
+  const activePartyType = isReturn && form.return_kind === 'SUPPLIER' ? 'SUPPLIER' : partyType;
+
+  useEffect(() => {
+    if (partyType || isPayments) {
+      const query = isPayments ? '' : `?type=${activePartyType}`;
+      void request<Party[]>(`/companies/${props.company.id}/parties/${query}`)
+        .then(setParties).catch((reason: unknown) => setError(reason instanceof Error ? reason.message : 'Could not load parties.'));
+    }
+    if (isSale || isReturn) {
+      void Promise.all([
+        request<Item[]>(`/companies/${props.company.id}/items/`),
+        request<Lot[]>(`/companies/${props.company.id}/lots/`),
+      ]).then(([itemRows, lotRows]) => { setItems(itemRows); setLots(lotRows); })
+        .catch((reason: unknown) => setError(reason instanceof Error ? reason.message : 'Could not load FIFO lots.'));
+    }
+  }, [props.company.id, activePartyType, isSale, isReturn, isPayments, partyType, refreshKey]);
+
+  const selectedItem = items.find((item) => String(item.id) === form.item_id);
+  const availableLots = lots.filter((lot) => lot.item_id === selectedItem?.id);
+  const allocations = availableLots.filter((lot) => Number(selectedLots[lot.id] || 0) > 0);
+  const quantity = allocations.reduce((sum, lot) => sum + Number(selectedLots[lot.id]), 0);
+  const costOfGoods = allocations.reduce((sum, lot) => sum + Number(selectedLots[lot.id]) * Number(lot.unit_cost), 0);
+  const saleBase = Number(form.unit_price || 0) * quantity;
+  const saleTax = Math.round(saleBase * Number(form.tax_rate || 0)) / 100;
+  const saleGross = saleBase + saleTax;
+
+  const submit = async (event: FormEvent) => {
+    event.preventDefault();
+    setBusy(true);
+    setError('');
+    try {
+      let voucherType = 'EXP';
+      let lines: { account_code: string; debit: number | string; credit: number | string; description?: string }[] = [];
+      let gross = Number(form.amount);
+      let base = gross;
+      let tax = 0;
+      let partyId: number | undefined;
+      let lotAllocations: { lot_id: number; quantity: string; direction: string }[] = [];
+      let metadata: Record<string, string | number | boolean> = {};
+      let paymentStatus = 'UNPAID';
+      const taxEntries = (amount: number, debit: boolean, inputTax: boolean) => {
+        if (amount <= 0) return [];
+        if (props.company.tax_regime !== 'GST') {
+          return [{ account_code: inputTax ? '1300' : '2200', debit: debit ? amount : 0, credit: debit ? 0 : amount, description: inputTax ? 'HST / VAT input tax' : 'HST / VAT payable' }];
+        }
+        if (form.tax_type === 'IGST') {
+          return [{ account_code: inputTax ? '1330' : '2230', debit: debit ? amount : 0, credit: debit ? 0 : amount, description: inputTax ? 'IGST input tax' : 'IGST payable' }];
+        }
+        const cgst = Math.floor(amount * 50) / 100;
+        const sgst = amount - cgst;
+        return [
+          { account_code: inputTax ? '1310' : '2210', debit: debit ? cgst : 0, credit: debit ? 0 : cgst, description: inputTax ? 'CGST input tax' : 'CGST payable' },
+          { account_code: inputTax ? '1320' : '2220', debit: debit ? sgst : 0, credit: debit ? 0 : sgst, description: inputTax ? 'SGST input tax' : 'SGST payable' },
+        ].filter((line) => Number(line.debit || line.credit) > 0);
+      };
+
+      if (isSale) {
+        if (!form.party_id || !selectedItem || quantity <= 0 || Number(form.unit_price) <= 0) {
+          throw new Error('Choose a customer, item, unit price, and exact quantities from available lots.');
+        }
+        const overAllocated = allocations.find((lot) => Number(selectedLots[lot.id] || 0) > Number(lot.available_quantity || 0));
+        if (overAllocated) {
+          throw new Error(`Quantity from lot ${overAllocated.lot_number} exceeds available stock (${overAllocated.available_quantity}).`);
+        }
+        voucherType = 'SAL';
+        const cogs = Math.round(costOfGoods * 100) / 100;
+        base = Math.round(saleBase * 100) / 100;
+        tax = Math.round(saleTax * 100) / 100;
+        gross = base + tax;
+        partyId = Number(form.party_id);
+        const debitAccountCode = form.payment_mode === 'CASH' ? '1010' : form.payment_mode === 'BANK' ? '1000' : '1100';
+        const debitDesc = form.payment_mode === 'CASH' ? 'Cash sale receipt' : form.payment_mode === 'BANK' ? 'Bank / UPI sale receipt' : 'Customer receivable';
+        lines = [
+          { account_code: debitAccountCode, debit: gross, credit: 0, description: debitDesc },
+          { account_code: '4000', debit: 0, credit: base, description: 'Sales' },
+        ];
+        lines.push(...taxEntries(tax, false, false));
+        if (cogs > 0) lines.push(
+          { account_code: '5300', debit: cogs, credit: 0, description: 'Cost of goods sold' },
+          { account_code: '1200', debit: 0, credit: cogs, description: 'Inventory cost' },
+        );
+        lotAllocations = allocations.map((lot) => ({
+          lot_id: lot.id, quantity: selectedLots[lot.id], direction: 'OUT',
+        }));
+        metadata = { item_id: selectedItem.id, quantity, stock_direction: 'OUT', payment_mode: form.payment_mode };
+        paymentStatus = form.payment_mode === 'CREDIT' ? 'UNPAID' : 'PAID';
+      } else if (isReturn) {
+        if (!selectedItem || quantity <= 0 || Number(form.unit_price) <= 0) {
+          throw new Error('Choose an item, unit price, and exact lot quantities for the return.');
+        }
+        const baseAmount = Math.round(Number(form.unit_price) * quantity * 100) / 100;
+        const taxAmount = Math.round(baseAmount * Number(form.tax_rate || 0)) / 100;
+        const grossAmount = baseAmount + taxAmount;
+        const customerReturn = form.return_kind === 'CUSTOMER';
+        if (!customerReturn) {
+          const overReturned = allocations.find((lot) => Number(selectedLots[lot.id] || 0) > Number(lot.available_quantity || 0));
+          if (overReturned) {
+            throw new Error(`Return quantity from lot ${overReturned.lot_number} exceeds available stock (${overReturned.available_quantity}).`);
+          }
+        }
+        voucherType = 'RET';
+        base = baseAmount;
+        tax = taxAmount;
+        gross = grossAmount;
+        if (customerReturn) {
+          if (!form.party_id) throw new Error('Choose the customer for this credit note.');
+          partyId = Number(form.party_id);
+          lines = [
+            { account_code: '4100', debit: baseAmount, credit: 0, description: 'Sales return' },
+            { account_code: '1100', debit: 0, credit: grossAmount, description: 'Customer credit' },
+          ];
+          lines.push(...taxEntries(taxAmount, true, false));
+          const cogs = Math.round(allocations.reduce(
+            (sum, lot) => sum + Number(selectedLots[lot.id]) * Number(lot.unit_cost), 0,
+          ) * 100) / 100;
+          if (cogs > 0) lines.push(
+            { account_code: '1200', debit: cogs, credit: 0, description: 'Returned inventory' },
+            { account_code: '5300', debit: 0, credit: cogs, description: 'Reverse cost of goods sold' },
+          );
+          lotAllocations = allocations.map((lot) => ({ lot_id: lot.id, quantity: selectedLots[lot.id], direction: 'IN' }));
+        } else {
+          if (!form.party_id) throw new Error('Choose the supplier for this debit note.');
+          partyId = Number(form.party_id);
+          lines = [
+            { account_code: '2100', debit: grossAmount, credit: 0, description: 'Supplier debit note' },
+            { account_code: '1200', debit: 0, credit: baseAmount, description: 'Return inventory to supplier' },
+          ];
+          lines.push(...taxEntries(taxAmount, false, true));
+          lotAllocations = allocations.map((lot) => ({ lot_id: lot.id, quantity: selectedLots[lot.id], direction: 'OUT' }));
+        }
+        metadata = { item_id: selectedItem.id, quantity, stock_direction: customerReturn ? 'IN' : 'OUT' };
+      } else if (isPurchase) {
+        if (!form.party_id || gross <= 0) throw new Error('Choose a supplier and enter a positive bill amount.');
+        voucherType = 'PUR';
+        partyId = Number(form.party_id);
+        tax = Math.round(gross * Number(form.tax_rate || 0)) / 100;
+        base = gross;
+        gross += tax;
+        lines = [
+          { account_code: '1200', debit: base, credit: 0, description: 'Supplier bill / inventory' },
+          { account_code: '2100', debit: 0, credit: gross, description: 'Supplier payable' },
+        ];
+        if (tax > 0) lines.splice(1, 0, ...taxEntries(tax, true, true));
+      } else if (isPayments) {
+        if (gross <= 0) throw new Error('Enter a positive payment or receipt amount.');
+        if (form.transaction === 'CONTRA') {
+          voucherType = 'PAY';
+          lines = [
+            { account_code: '1010', debit: gross, credit: 0, description: 'Cash received from bank' },
+            { account_code: form.account_code, debit: 0, credit: gross, description: 'Bank to cash contra' },
+          ];
+          metadata = { is_contra: true };
+        } else {
+          const isReceipt = form.transaction === 'REC';
+          voucherType = isReceipt ? 'REC' : 'PAY';
+          const party = parties.find((item) => String(item.id) === form.party_id);
+          if (!party) throw new Error('Select a customer or supplier.');
+          partyId = party.id;
+          lines = isReceipt ? [
+            { account_code: form.account_code, debit: gross, credit: 0, description: 'Customer receipt' },
+            { account_code: '1100', debit: 0, credit: gross, description: 'Receivable settled' },
+          ] : [
+            { account_code: '2100', debit: gross, credit: 0, description: 'Supplier payment' },
+            { account_code: form.account_code, debit: 0, credit: gross, description: 'Bank / cash paid' },
+          ];
+        }
+        paymentStatus = 'UNPAID';
+      } else {
+        if (gross <= 0) throw new Error('Enter a positive amount.');
+        if (form.transaction === 'CONTRA') {
+          voucherType = 'PAY';
+          const bankCode = form.account_code === '1010' ? '1000' : form.account_code;
+          lines = [
+            { account_code: '1010', debit: gross, credit: 0, description: 'Cash received from bank' },
+            { account_code: bankCode, debit: 0, credit: gross, description: 'Bank to cash contra' },
+          ];
+          metadata = { is_contra: true };
+          paymentStatus = 'PAID';
+        } else {
+          voucherType = 'EXP';
+          const advance = form.transaction === 'ADVANCE';
+          if (advance) {
+            const worker = parties.find((item) => String(item.id) === form.party_id);
+            if (!worker) throw new Error('Select the Staff / Worker receiving this advance.');
+            partyId = worker.id;
+          }
+          const payFromCode = form.account_code || '1010';
+          lines = [
+            { account_code: advance ? '1400' : '5100', debit: gross, credit: 0, description: advance ? 'Staff advance' : 'Petty cash expense' },
+            { account_code: payFromCode, debit: 0, credit: gross, description: advance ? 'Advance paid' : 'Petty cash paid' },
+          ];
+          paymentStatus = 'UNPAID';
+        }
+      }
+
+      const result = await request<{ id: number; number: string }>(`/companies/${props.company.id}/vouchers/`, {
+        method: 'POST',
+        headers: { 'Idempotency-Key': idemKey },
+        body: JSON.stringify({
+          voucher_type: voucherType, date: form.date, cost_centre: props.staffLocked
+            ? props.company.default_cost_centre : form.cost_centre,
+          party_id: partyId, narration: form.narration || (isSale ? `Sale: ${selectedItem?.name}` : isReturn ? `${form.return_kind === 'CUSTOMER' ? 'Credit Note' : 'Debit Note'}: ${selectedItem?.name}` : ''),
+          lines, gross_amount: gross, base_amount: base, tax_amount: tax,
+          payment_status: paymentStatus, utr_or_cheque: form.utr_or_cheque,
+          cleared_date: form.cleared_date || null, metadata, lot_allocations: lotAllocations,
+        }),
+      });
+      setIdemKey(newIdemKey());
+      if (isSale && selectedItem) {
+        const party = parties.find((item) => String(item.id) === form.party_id);
+        if (party) setInvoicePrint({
+          party, number: result.number, date: form.date, quantity,
+          unitPrice: Number(form.unit_price), base, tax, gross,
+          itemName: selectedItem.name, itemUnit: selectedItem.unit,
+          status: form.payment_mode === 'CREDIT' ? 'UNPAID' : 'PAID',
+        });
+      } else if (isReturn && selectedItem) {
+        const party = parties.find((item) => String(item.id) === form.party_id);
+        if (party) setReturnPrint({
+          party,
+          noteType: form.return_kind === 'CUSTOMER' ? 'CREDIT' : 'DEBIT',
+          number: result.number,
+          date: form.date,
+          quantity,
+          unitPrice: Number(form.unit_price),
+          base,
+          tax,
+          gross,
+          itemName: selectedItem.name,
+          itemUnit: selectedItem.unit,
+          reason: form.narration || (form.return_kind === 'CUSTOMER' ? 'Customer Sales Return' : 'Supplier Purchase Return'),
+        });
+      }
+      props.onMessage(`Saved ${result.number} as a draft. It has no General Ledger effect until approved.`);
+      setForm((current) => ({ ...current, amount: '', narration: '', unit_price: '', tax_rate: '0', utr_or_cheque: '' }));
+      setSelectedLots({});
+      setRefreshKey((key) => key + 1);
+      await props.onRefresh();
+    } catch (reason) {
+      const message = reason instanceof Error ? reason.message : 'Could not create transaction draft.';
+      setError(message);
+      props.onMessage(message);
+    } finally { setBusy(false); }
+  };
+
+  const heading = isSale ? 'Sales invoice / challan' : isPurchase ? 'Supplier bill' :
+    isPayments ? 'Customer receipt / supplier payment' : isReturn ? 'Credit / debit note' : 'Petty cash expense';
+  const partyOptions = isPayments
+    ? parties.filter((party) => party.party_type === (form.transaction === 'REC' ? 'CUSTOMER' : 'SUPPLIER'))
+    : parties.filter((party) => party.party_type === activePartyType);
+
+  return <>
+    <section className="panel">
+      <div className="panel-heading"><div><h3>{heading}</h3><p>Drafts are balanced and do not post General Ledger rows until approved.</p></div><span className="draft-badge">TMP → SERIAL</span></div>
+      {error && <div className="error-box">{error}</div>}
+      <form className="form-grid" onSubmit={(event) => void submit(event)}>
+        <label>Voucher date<input type="date" required value={form.date} onChange={(event) => setForm({ ...form, date: event.target.value })} /></label>
+        <label>Cost centre<select disabled={props.staffLocked} value={props.staffLocked ? props.company.default_cost_centre || '' : form.cost_centre} onChange={(event) => setForm({ ...form, cost_centre: event.target.value })}>{props.costCentres.map((centre) => <option key={centre.code} value={centre.code}>{centre.name} ({centre.code})</option>)}</select></label>
+        {isReturn && <label>Note type<select value={form.return_kind} onChange={(event) => { setForm({ ...form, return_kind: event.target.value, party_id: '' }); setParties([]); }}><option value="CUSTOMER">Customer credit note (stock in)</option><option value="SUPPLIER">Supplier debit note (stock out)</option></select></label>}
+        {(partyType || isPayments) && !(isPayments && form.transaction === 'CONTRA') && !(props.module === 'petty_cash' && (form.transaction === 'EXP' || form.transaction === 'CONTRA')) && (
+          <label>
+            {props.module === 'petty_cash' ? 'Staff / Worker' : isPayments ? 'Customer / Supplier' : activePartyType === 'SUPPLIER' ? 'Supplier' : 'Customer'}
+            <select required value={form.party_id} onChange={(event) => setForm({ ...form, party_id: event.target.value })}>
+              <option value="">
+                {props.module === 'petty_cash'
+                  ? 'Select Staff / Worker'
+                  : activePartyType === 'SUPPLIER' || (isPayments && form.transaction === 'PAY')
+                    ? 'Select supplier'
+                    : 'Select customer'}
+              </option>
+              {partyOptions.map((party) => <option key={party.id} value={party.id}>{party.name}</option>)}
+            </select>
+          </label>
+        )}
+        {isPayments && <label>Transaction<select value={form.transaction} onChange={(event) => setForm({ ...form, transaction: event.target.value, party_id: '' })}><option value="PAY">Supplier payment</option><option value="REC">Customer receipt</option><option value="CONTRA">Bank → Cash Contra (authorized staff only)</option></select></label>}
+        {props.module === 'petty_cash' && <label>Transaction<select value={form.transaction} onChange={(event) => setForm({ ...form, transaction: event.target.value, party_id: '', account_code: event.target.value === 'CONTRA' ? '1000' : '1010' })}><option value="EXP">Petty cash expense</option><option value="ADVANCE">Staff advance</option><option value="CONTRA">Bank → Cash Contra</option></select></label>}
+        {isSale && <label>Payment mode<select value={form.payment_mode} onChange={(event) => setForm({ ...form, payment_mode: event.target.value as 'CREDIT' | 'CASH' | 'BANK' })}><option value="CREDIT">Credit (Customer Receivable)</option><option value="CASH">Cash Counter</option><option value="BANK">Bank / UPI Transfer</option></select></label>}
+        {(isSale || isReturn) && <>
+          <label>Stock item<select required value={form.item_id} onChange={(event) => { setForm({ ...form, item_id: event.target.value }); setSelectedLots({}); }}><option value="">Select item</option>{items.map((item) => <option key={item.id} value={item.id}>{item.sku} · {item.name}</option>)}</select></label>
+          <label>Unit sale / return price<input type="number" min="0.01" step="0.01" required value={form.unit_price} onChange={(event) => setForm({ ...form, unit_price: event.target.value })} /></label>
+          <label>Tax rate (%)<input type="number" min="0" max="100" step="0.01" value={form.tax_rate} onChange={(event) => setForm({ ...form, tax_rate: event.target.value })} /></label>
+          {props.company.tax_regime === 'GST' && <label>GST type<select value={form.tax_type} onChange={(event) => setForm({ ...form, tax_type: event.target.value })}><option value="CGST_SGST">CGST + SGST</option><option value="IGST">IGST</option></select></label>}
+          <div className="form-actions"><span>Selected quantity: {quantity.toFixed(3)} {selectedItem?.unit || ''}</span><strong>{money(props.company.currency).format(isSale ? saleGross : Number(form.unit_price || 0) * quantity)}</strong></div>
+          <div className="table-scroll form-wide"><table><thead><tr><th>Lot No.</th><th>Date</th><th>Available Qty</th><th>Batch Specs</th><th>Pick exact qty</th></tr></thead><tbody>
+            {availableLots.map((lot) => <tr key={lot.id}><td className="mono">{lot.lot_number}</td><td>{lot.received_date}</td><td>{lot.available_quantity} {lot.unit}</td><td>{lot.batch_specs || '—'}</td><td><input aria-label={`Quantity from ${lot.lot_number}`} type="number" min="0" step="0.001" max={isReturn && form.return_kind === 'CUSTOMER' ? undefined : lot.available_quantity} value={selectedLots[lot.id] || ''} onChange={(event) => setSelectedLots({ ...selectedLots, [lot.id]: event.target.value })} /></td></tr>)}
+            {availableLots.length === 0 && <tr><td colSpan={5}>No lots for the selected item. Add an actual stock receipt first.</td></tr>}
+          </tbody></table></div>
+          <p className="muted form-wide">FIFO lots are oldest-first. Select exact quantities manually; each lot remains separate.</p>
+        </>}
+        {(isPurchase || isPayments || props.module === 'petty_cash') && <>
+          <label>{isPayments ? 'Amount' : 'Base amount'} ({props.company.currency})<input type="number" min="0.01" step="0.01" required value={form.amount} onChange={(event) => setForm({ ...form, amount: event.target.value })} /></label>
+          {isPurchase && <label>Input tax rate (%)<input type="number" min="0" max="100" step="0.01" value={form.tax_rate} onChange={(event) => setForm({ ...form, tax_rate: event.target.value })} /></label>}
+          {isPurchase && props.company.tax_regime === 'GST' && <label>GST type<select value={form.tax_type} onChange={(event) => setForm({ ...form, tax_type: event.target.value })}><option value="CGST_SGST">CGST + SGST</option><option value="IGST">IGST</option></select></label>}
+          {(isPayments || props.module === 'petty_cash') && <label>{form.transaction === 'CONTRA' ? 'Transfer from bank' : 'Pay from / deposit to'}<select value={form.account_code} onChange={(event) => setForm({ ...form, account_code: event.target.value })}>{props.company.accounts.filter((account) => account.is_cash_or_bank || ['1000', '1010'].includes(account.code)).map((account) => <option key={account.code} value={account.code}>{account.code} · {account.name}</option>)}</select></label>}
+          {isPayments && <><label>UTR / Cheque No<input value={form.utr_or_cheque} onChange={(event) => setForm({ ...form, utr_or_cheque: event.target.value })} /></label><label>Cleared date<input type="date" value={form.cleared_date} onChange={(event) => setForm({ ...form, cleared_date: event.target.value })} /></label></>}
+        </>}
+        <label className="form-wide">Narration<input value={form.narration} onChange={(event) => setForm({ ...form, narration: event.target.value })} placeholder={heading} /></label>
+        <div className="form-actions form-wide"><span className="muted">Server validates the cost-centre lock and balanced Dr = Cr lines.</span><button className="button primary" disabled={busy}>{busy ? 'Saving…' : 'Save draft'}</button></div>
+      </form>
+    </section>
+    {invoicePrint && <div className="print-preview">
+      <button className="button secondary" onClick={() => setInvoicePrint(null)}>Close invoice preview</button>
+      <SalesInvoicePrint
+        company={{ name: props.company.name }}
+        customer={{ name: invoicePrint.party.name, phone: invoicePrint.party.phone, taxId: invoicePrint.party.tax_id }}
+        invoiceNumber={invoicePrint.number} invoiceDate={invoicePrint.date} currency={props.company.currency}
+        lines={[{ description: invoicePrint.itemName, quantity: invoicePrint.quantity, unit: invoicePrint.itemUnit, unitPrice: invoicePrint.unitPrice, taxAmount: invoicePrint.tax, lineTotal: invoicePrint.gross }]}
+        grossAmount={invoicePrint.gross} baseAmount={invoicePrint.base} taxAmount={invoicePrint.tax}
+        grandTotal={invoicePrint.gross} status={invoicePrint.status}
+      />
+    </div>}
+    {returnPrint && <div className="print-preview">
+      <button className="button secondary" onClick={() => setReturnPrint(null)}>Close return note preview</button>
+      <ReturnNotePrint
+        company={{ name: props.company.name }}
+        party={{ name: returnPrint.party.name, phone: returnPrint.party.phone, taxId: returnPrint.party.tax_id }}
+        noteType={returnPrint.noteType}
+        noteNumber={returnPrint.number}
+        noteDate={returnPrint.date}
+        currency={props.company.currency}
+        lines={[{ description: returnPrint.itemName, quantity: returnPrint.quantity, unit: returnPrint.itemUnit, unitPrice: returnPrint.unitPrice, taxAmount: returnPrint.tax, lineTotal: returnPrint.gross }]}
+        baseAmount={returnPrint.base}
+        taxAmount={returnPrint.tax}
+        grandTotal={returnPrint.gross}
+        reason={returnPrint.reason}
+      />
+    </div>}
+  </>;
+}
+
+export function BuyingPanel(props: PanelProps) {
+  const [suppliers, setSuppliers] = useState<Party[]>([]);
+  const [items, setItems] = useState<Item[]>([]);
+  const [lots, setLots] = useState<Lot[]>([]);
+  const [form, setForm] = useState({
+    supplier_id: '', item_id: '', lot_number: '', received_date: today(),
+    quantity: '', unit_cost: '', tax_rate: '0', tax_type: 'CGST_SGST', batch_specs: '',
+  });
+  const [error, setError] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [idemKey, setIdemKey] = useState(() => newIdemKey());
+  const refresh = async () => {
+    const [partyRows, itemRows, lotRows] = await Promise.all([
+      request<Party[]>(`/companies/${props.company.id}/parties/?type=SUPPLIER`),
+      request<Item[]>(`/companies/${props.company.id}/items/`),
+      request<Lot[]>(`/companies/${props.company.id}/lots/`),
+    ]);
+    setSuppliers(partyRows);
+    setItems(itemRows);
+    setLots(lotRows);
+  };
+  useEffect(() => {
+    void refresh().catch((reason: unknown) => setError(reason instanceof Error ? reason.message : 'Could not load suppliers and stock items.'));
+  }, [props.company.id]);
+  const submit = async (event: FormEvent) => {
+    event.preventDefault();
+    setBusy(true);
+    setError('');
+    try {
+      const base = Math.round(Number(form.quantity) * Number(form.unit_cost) * 100) / 100;
+      const tax = Math.round(base * Number(form.tax_rate) / 100 * 100) / 100;
+      let taxLines: { account_code: string; amount: string }[] = [];
+      if (tax > 0) {
+        if (props.company.tax_regime !== 'GST') {
+          taxLines = [{ account_code: '1300', amount: tax.toFixed(2) }];
+        } else if (form.tax_type === 'IGST') {
+          taxLines = [{ account_code: '1330', amount: tax.toFixed(2) }];
+        } else {
+          const cgst = Math.floor(tax * 50) / 100;
+          taxLines = [
+            { account_code: '1310', amount: cgst.toFixed(2) },
+            { account_code: '1320', amount: (tax - cgst).toFixed(2) },
+          ].filter((line) => Number(line.amount) > 0);
+        }
+      }
+      const result = await request<{ number: string }>(`/companies/${props.company.id}/lots/`, {
+        method: 'POST',
+        headers: { 'Idempotency-Key': idemKey },
+        body: JSON.stringify({
+          voucher_type: 'PUR', party_id: Number(form.supplier_id), item_id: Number(form.item_id),
+          lot_number: form.lot_number, received_date: form.received_date,
+          quantity: form.quantity, unit_cost: form.unit_cost, batch_specs: form.batch_specs,
+          tax_amount: tax.toFixed(2), tax_lines: taxLines,
+          cost_centre: props.staffLocked ? props.company.default_cost_centre : props.costCentre === 'ALL' ? 'TRADING' : props.costCentre,
+        }),
+      });
+      setIdemKey(newIdemKey());
+      setForm({ ...form, supplier_id: '', lot_number: '', quantity: '', unit_cost: '', tax_rate: '0', batch_specs: '' });
+      await refresh();
+      await props.onRefresh();
+      props.onMessage(`Supplier bill and inward lot saved as ${result.number}; stock is added only after approval.`);
+    } catch (reason) { setError(reason instanceof Error ? reason.message : 'Could not create purchase and inward lot.'); }
+    finally { setBusy(false); }
+  };
+  const base = Number(form.quantity || 0) * Number(form.unit_cost || 0);
+  const tax = Math.round(base * Number(form.tax_rate || 0)) / 100;
+  return <section className="panel">
+    <div className="panel-heading"><div><h3>Buying: supplier bill &amp; inward lot</h3><p>Each supplier bill creates one distinct lot and a balanced purchase draft; stock increases after approval.</p></div><span className="draft-badge">BILL + LOT</span></div>
+    {error && <div className="error-box">{error}</div>}
+    <form className="form-grid" onSubmit={(event) => void submit(event)}>
+      <label>Supplier<select required value={form.supplier_id} onChange={(event) => setForm({ ...form, supplier_id: event.target.value })}><option value="">Select supplier</option>{suppliers.map((supplier) => <option key={supplier.id} value={supplier.id}>{supplier.name}</option>)}</select></label>
+      <label>Stock item<select required value={form.item_id} onChange={(event) => setForm({ ...form, item_id: event.target.value })}><option value="">Select item</option>{items.map((item) => <option key={item.id} value={item.id}>{item.sku} · {item.name}</option>)}</select></label>
+      <label>Supplier lot number<input required value={form.lot_number} onChange={(event) => setForm({ ...form, lot_number: event.target.value })} /></label>
+      <label>Received date<input type="date" required value={form.received_date} onChange={(event) => setForm({ ...form, received_date: event.target.value })} /></label>
+      <label>Quantity<input type="number" min="0.001" step="0.001" required value={form.quantity} onChange={(event) => setForm({ ...form, quantity: event.target.value })} /></label>
+      <label>Unit cost ({props.company.currency})<input type="number" min="0.0001" step="0.0001" required value={form.unit_cost} onChange={(event) => setForm({ ...form, unit_cost: event.target.value })} /></label>
+      <label>Input tax rate (%)<input type="number" min="0" max="100" step="0.01" value={form.tax_rate} onChange={(event) => setForm({ ...form, tax_rate: event.target.value })} /></label>
+      {props.company.tax_regime === 'GST' && <label>GST type<select value={form.tax_type} onChange={(event) => setForm({ ...form, tax_type: event.target.value })}><option value="CGST_SGST">CGST + SGST</option><option value="IGST">IGST</option></select></label>}
+      <label>Batch specs<input value={form.batch_specs} onChange={(event) => setForm({ ...form, batch_specs: event.target.value })} /></label>
+      <div className="form-actions"><span>Bill total: {money(props.company.currency).format(base + tax)}</span><button className="button primary" disabled={busy || items.length === 0 || suppliers.length === 0}>{busy ? 'Saving…' : 'Save bill and lot draft'}</button></div>
+    </form>
+    <h4>Inward lot register</h4>{lots.length === 0 ? <PanelEmpty text="No inward lots recorded yet." /> : <div className="table-scroll"><table><thead><tr><th>SKU / Item</th><th>Lot</th><th>Received</th><th>Quantity</th><th>Specs</th></tr></thead><tbody>
+      {lots.map((lot) => <tr key={lot.id}><td>{lot.sku} · {lot.item}</td><td>{lot.lot_number}</td><td>{lot.received_date}</td><td>{lot.available_quantity}</td><td>{lot.batch_specs || '—'}</td></tr>)}
+    </tbody></table></div>}
+  </section>;
+}
+
+export function InventoryPanel(props: PanelProps & { module: 'stock' | 'stock_ledger' | 'production' }) {
+  const [items, setItems] = useState<(Item & { available_stock?: string })[]>([]);
+  const [lots, setLots] = useState<Lot[]>([]);
+  const [movements, setMovements] = useState<Record<string, string>[]>([]);
+  const [boms, setBoms] = useState<Bom[]>([]);
+  const [orders, setOrders] = useState<Record<string, string>[]>([]);
+  const [error, setError] = useState('');
+  const [itemForm, setItemForm] = useState({ sku: '', name: '', unit: 'pcs', batch_specs: '' });
+  const [lotForm, setLotForm] = useState({ item_id: '', lot_number: '', received_date: today(), quantity: '', unit_cost: '', batch_specs: '' });
+  const [bomForm, setBomForm] = useState({ code: '', name: '', output_item_id: '', component_id: '', component_quantity: '1' });
+  const [bomLines, setBomLines] = useState<{ item_id: string; quantity: string }[]>([]);
+  const [orderForm, setOrderForm] = useState({ bom_id: '', order_number: '', output_lot: '', output_quantity: '1' });
+  const [picked, setPicked] = useState<Record<number, string>>({});
+  const [selectedLotFilter, setSelectedLotFilter] = useState('');
+  const [searchItem, setSearchItem] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [idemKey, setIdemKey] = useState(() => newIdemKey());
+  const fmt = money(props.company.currency);
+
+  const refresh = async (lotFilter = selectedLotFilter) => {
+    const [itemRows, lotRows] = await Promise.all([
+      request<Item[]>(`/companies/${props.company.id}/items/`),
+      request<Lot[]>(`/companies/${props.company.id}/lots/`),
+    ]);
+    setItems(itemRows);
+    setLots(lotRows);
+    if (props.module === 'stock_ledger') {
+      const q = lotFilter ? `?lot=${encodeURIComponent(lotFilter)}` : '';
+      setMovements(await request<Record<string, string>[]>(`/companies/${props.company.id}/stock-movements/${q}`));
+    }
+    if (props.module === 'production') {
+      const [bomRows, orderRows] = await Promise.all([
+        request<Bom[]>(`/companies/${props.company.id}/boms/`),
+        request<Record<string, string>[]>(`/companies/${props.company.id}/production-orders/`),
+      ]);
+      setBoms(bomRows);
+      setOrders(orderRows);
+    }
+  };
+  useEffect(() => {
+    void refresh(selectedLotFilter).catch((reason: unknown) => setError(reason instanceof Error ? reason.message : 'Could not load inventory.'));
+  }, [props.company.id, props.module, selectedLotFilter]);
+
+  const selectedBom = boms.find((bom) => String(bom.id) === orderForm.bom_id);
+  const submitItem = async (event: FormEvent) => {
+    event.preventDefault();
+    setBusy(true);
+    try {
+      await request(`/companies/${props.company.id}/items/`, { method: 'POST', body: JSON.stringify(itemForm) });
+      setItemForm({ sku: '', name: '', unit: 'pcs', batch_specs: '' });
+      await refresh();
+      props.onMessage('Stock item created.');
+    } catch (reason) { setError(reason instanceof Error ? reason.message : 'Could not create stock item.'); }
+    finally { setBusy(false); }
+  };
+  const submitLot = async (event: FormEvent) => {
+    event.preventDefault();
+    setBusy(true);
+    try {
+      const result = await request<{ number: string }>(`/companies/${props.company.id}/lots/`, {
+        method: 'POST',
+        headers: { 'Idempotency-Key': idemKey },
+        body: JSON.stringify({
+          ...lotForm,
+          cost_centre: props.staffLocked ? props.company.default_cost_centre : props.costCentre === 'ALL' ? 'FACTORY' : props.costCentre,
+        }),
+      });
+      setIdemKey(newIdemKey());
+      setLotForm({ item_id: '', lot_number: '', received_date: today(), quantity: '', unit_cost: '', batch_specs: '' });
+      await refresh();
+      await props.onRefresh();
+      props.onMessage(`Stock receipt saved as ${result.number}; quantity becomes available after approval.`);
+    } catch (reason) { setError(reason instanceof Error ? reason.message : 'Could not create stock receipt.'); }
+    finally { setBusy(false); }
+  };
+  const addBomLine = () => {
+    if (!bomForm.component_id || Number(bomForm.component_quantity) <= 0) return;
+    setBomLines((lines) => [...lines, { item_id: bomForm.component_id, quantity: bomForm.component_quantity }]);
+    setBomForm({ ...bomForm, component_id: '', component_quantity: '1' });
+  };
+  const submitBom = async (event: FormEvent) => {
+    event.preventDefault();
+    setBusy(true);
+    try {
+      const lines = [...bomLines, ...(bomForm.component_id ? [{ item_id: bomForm.component_id, quantity: bomForm.component_quantity }] : [])];
+      await request(`/companies/${props.company.id}/boms/`, {
+        method: 'POST',
+        body: JSON.stringify({
+          code: bomForm.code, name: bomForm.name, output_item_id: bomForm.output_item_id,
+          cost_centre: 'FACTORY',
+          lines: lines.map((line) => ({ item_id: Number(line.item_id), quantity: line.quantity })),
+        }),
+      });
+      setBomForm({ code: '', name: '', output_item_id: '', component_id: '', component_quantity: '1' });
+      setBomLines([]);
+      await refresh();
+      props.onMessage('Factory BOM created.');
+    } catch (reason) { setError(reason instanceof Error ? reason.message : 'Could not create BOM.'); }
+    finally { setBusy(false); }
+  };
+  const submitOrder = async (event: FormEvent) => {
+    event.preventDefault();
+    setBusy(true);
+    try {
+      const materials = Object.entries(picked).filter(([, quantity]) => Number(quantity) > 0)
+        .map(([lot_id, quantity]) => ({ lot_id: Number(lot_id), quantity }));
+      const result = await request<{ number: string }>(`/companies/${props.company.id}/production-orders/`, {
+        method: 'POST',
+        headers: { 'Idempotency-Key': idemKey },
+        body: JSON.stringify({ ...orderForm, bom_id: Number(orderForm.bom_id), materials, cost_centre: 'FACTORY' }),
+      });
+      setIdemKey(newIdemKey());
+      setOrderForm({ bom_id: '', order_number: '', output_lot: '', output_quantity: '1' });
+      setPicked({});
+      await refresh();
+      await props.onRefresh();
+      props.onMessage(`Production order draft ${result.number} created; approve it to move stock.`);
+    } catch (reason) { setError(reason instanceof Error ? reason.message : 'Could not create production order.'); }
+    finally { setBusy(false); }
+  };
+
+  const totalValuation = lots.reduce((sum, lot) => sum + Number(lot.available_quantity || 0) * Number(lot.unit_cost || 0), 0);
+  const activeLotsCount = lots.filter((lot) => Number(lot.available_quantity || 0) > 0).length;
+  const filteredItemsList = items.filter((it) => {
+    const q = searchItem.trim().toLowerCase();
+    return !q || `${it.sku} ${it.name} ${it.batch_specs}`.toLowerCase().includes(q);
+  });
+
+  return <section className="panel">
+    <div className="panel-heading"><div><h3>{props.module === 'production' ? 'Factory BOM & order-wise production' : props.module === 'stock_ledger' ? 'Lot-wise stock movement ledger' : 'Stock items & distinct lots'}</h3><p>FIFO lots stay separate; stock changes only when the associated balanced voucher is approved.</p></div><span className="draft-badge">LOT-WISE</span></div>
+    {error && <div className="error-box">{error}</div>}
+    {props.module === 'stock' && <>
+      <div className="opening-cards" style={{ marginBottom: '16px' }}>
+        <div><strong>Total Stock SKUs</strong><small style={{ fontSize: '16px', fontWeight: 800, color: '#0f172a' }}>{items.length} Products</small><small>Active Company Catalog</small></div>
+        <div><strong>FIFO Inventory Valuation</strong><small style={{ fontSize: '16px', fontWeight: 800, color: '#0284c7' }}>{fmt.format(totalValuation)}</small><small>Lot-wise Sum(Qty × Cost)</small></div>
+        <div><strong>Active FIFO Lots</strong><small style={{ fontSize: '16px', fontWeight: 800, color: '#15803d' }}>{activeLotsCount} Lots In Stock</small><small>Zero-pooling lot tracking</small></div>
+      </div>
+      <form className="form-grid" onSubmit={(event) => void submitItem(event)}><h4 className="form-wide">Create Stock Item</h4>
+        <label>SKU<input required value={itemForm.sku} onChange={(event) => setItemForm({ ...itemForm, sku: event.target.value })} /></label>
+        <label>Item name<input required value={itemForm.name} onChange={(event) => setItemForm({ ...itemForm, name: event.target.value })} /></label>
+        <label>Unit<input required value={itemForm.unit} onChange={(event) => setItemForm({ ...itemForm, unit: event.target.value })} /></label>
+        <label>Batch specs<input value={itemForm.batch_specs} onChange={(event) => setItemForm({ ...itemForm, batch_specs: event.target.value })} /></label>
+        <div className="form-actions form-wide"><span>Item master record</span><button className="button primary" disabled={busy}>Save item</button></div>
+      </form>
+      <form className="form-grid" onSubmit={(event) => void submitLot(event)}><h4 className="form-wide">Receive a new, distinct lot</h4>
+        <label>Item<select required value={lotForm.item_id} onChange={(event) => setLotForm({ ...lotForm, item_id: event.target.value })}><option value="">Select item</option>{items.map((item) => <option key={item.id} value={item.id}>{item.sku} · {item.name}</option>)}</select></label>
+        <label>Lot number<input required value={lotForm.lot_number} onChange={(event) => setLotForm({ ...lotForm, lot_number: event.target.value })} /></label>
+        <label>Received date<input type="date" required value={lotForm.received_date} onChange={(event) => setLotForm({ ...lotForm, received_date: event.target.value })} /></label>
+        <label>Quantity<input type="number" min="0.001" step="0.001" required value={lotForm.quantity} onChange={(event) => setLotForm({ ...lotForm, quantity: event.target.value })} /></label>
+        <label>Unit cost ({props.company.currency})<input type="number" min="0.0001" step="0.0001" required value={lotForm.unit_cost} onChange={(event) => setLotForm({ ...lotForm, unit_cost: event.target.value })} /></label>
+        <label>Batch specs<input value={lotForm.batch_specs} onChange={(event) => setLotForm({ ...lotForm, batch_specs: event.target.value })} /></label>
+        <div className="form-actions form-wide"><span>Creates balanced inventory / payable draft</span><button className="button primary" disabled={busy}>Create receipt draft</button></div>
+      </form>
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: '14px', marginBottom: '8px', flexWrap: 'wrap', gap: '8px' }}>
+        <h4 style={{ margin: 0 }}>Items and FIFO Lots ({filteredItemsList.length})</h4>
+        <input type="text" placeholder="Search SKU / item name..." value={searchItem} onChange={(e) => setSearchItem(e.target.value)} style={{ width: '240px' }} />
+      </div>
+      {filteredItemsList.length === 0 ? <PanelEmpty text="No stock items match." /> : <div className="table-scroll"><table><thead><tr><th>SKU</th><th>Item</th><th>Unit</th><th>Total Stock</th><th>Lots Breakdown</th></tr></thead><tbody>{filteredItemsList.map((item) => <tr key={item.id}><td className="mono">{item.sku}</td><td>{item.name}</td><td>{item.unit}</td><td><strong>{item.available_stock ?? '0.000'} {item.unit}</strong></td><td>{lots.filter((lot) => lot.item_id === item.id).map((lot) => `${lot.lot_number} (${lot.available_quantity})`).join(', ') || '—'}</td></tr>)}</tbody></table></div>}
+    </>}
+    {props.module === 'stock_ledger' && (
+      <>
+        <div className="form-grid" style={{ marginBottom: '12px' }}>
+          <label>
+            Filter by Lot
+            <select value={selectedLotFilter} onChange={(event) => setSelectedLotFilter(event.target.value)}>
+              <option value="">All lots</option>
+              {lots.map((lot) => <option key={lot.id} value={lot.id}>{lot.lot_number} · {lot.item} ({lot.available_quantity} {lot.unit})</option>)}
+            </select>
+          </label>
+        </div>
+        {movements.length === 0 ? <PanelEmpty text="No approved stock movements yet." /> : <div className="table-scroll"><table><thead><tr><th>Date</th><th>Item</th><th>Lot No.</th><th>Voucher</th><th>Cost Centre</th><th>In (+)</th><th>Out (-)</th><th>Balance</th></tr></thead><tbody>
+          {movements.map((row, index) => <tr key={`${row.id}-${index}`}><td>{row.date}</td><td>{row.item}</td><td className="mono">{row.lot}</td><td className="mono">{row.voucher}</td><td>{row.cost_centre}</td><td style={{ color: Number(row.quantity_in) > 0 ? '#15803d' : undefined, fontWeight: 700 }}>{Number(row.quantity_in) > 0 ? `+${row.quantity_in}` : '—'}</td><td style={{ color: Number(row.quantity_out) > 0 ? '#dc2626' : undefined, fontWeight: 700 }}>{Number(row.quantity_out) > 0 ? `-${row.quantity_out}` : '—'}</td><td style={{ fontWeight: 800 }}>{row.balance}</td></tr>)}
+        </tbody></table></div>}
+      </>
+    )}
+    {props.module === 'production' && <>
+      <form className="form-grid" onSubmit={(event) => void submitBom(event)}><h4 className="form-wide">Create order-specific BOM</h4>
+        <label>BOM code<input required value={bomForm.code} onChange={(event) => setBomForm({ ...bomForm, code: event.target.value })} /></label>
+        <label>BOM name<input required value={bomForm.name} onChange={(event) => setBomForm({ ...bomForm, name: event.target.value })} /></label>
+        <label>Finished item<select required value={bomForm.output_item_id} onChange={(event) => setBomForm({ ...bomForm, output_item_id: event.target.value })}><option value="">Select finished item</option>{items.map((item) => <option key={item.id} value={item.id}>{item.sku} · {item.name}</option>)}</select></label>
+        <label>Component item<select value={bomForm.component_id} onChange={(event) => setBomForm({ ...bomForm, component_id: event.target.value })}><option value="">Select component</option>{items.filter((item) => item.id !== Number(bomForm.output_item_id)).map((item) => <option key={item.id} value={item.id}>{item.sku} · {item.name}</option>)}</select></label>
+        <label>Qty per output<input type="number" min="0.001" step="0.001" value={bomForm.component_quantity} onChange={(event) => setBomForm({ ...bomForm, component_quantity: event.target.value })} /></label>
+        <button type="button" className="button secondary" onClick={addBomLine}>+ Stage component</button>
+        {bomLines.length > 0 && (
+          <div className="table-scroll form-wide">
+            <table>
+              <thead><tr><th>Staged Raw Material</th><th>Qty per Output</th><th>Action</th></tr></thead>
+              <tbody>
+                {bomLines.map((ln, idx) => {
+                  const it = items.find((i) => String(i.id) === ln.item_id);
+                  return (
+                    <tr key={`${ln.item_id}-${idx}`}>
+                      <td>{it ? `${it.sku} · ${it.name}` : ln.item_id}</td>
+                      <td>{ln.quantity} {it?.unit || ''}</td>
+                      <td><button type="button" className="button danger small-button" onClick={() => setBomLines(bomLines.filter((_, i) => i !== idx))}>Remove</button></td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        )}
+        <div className="form-actions form-wide"><span>{bomLines.length} staged component(s)</span><button className="button primary" disabled={busy}>Save BOM</button></div>
+      </form>
+      <form className="form-grid" onSubmit={(event) => void submitOrder(event)}><h4 className="form-wide">Create production order</h4>
+        <label>BOM<select required value={orderForm.bom_id} onChange={(event) => { setOrderForm({ ...orderForm, bom_id: event.target.value }); setPicked({}); }}><option value="">Select BOM</option>{boms.map((bom) => <option key={bom.id} value={bom.id}>{bom.code} · {bom.name}</option>)}</select></label>
+        <label>Order number<input required value={orderForm.order_number} onChange={(event) => setOrderForm({ ...orderForm, order_number: event.target.value })} /></label>
+        <label>Output lot<input required value={orderForm.output_lot} onChange={(event) => setOrderForm({ ...orderForm, output_lot: event.target.value })} /></label>
+        <label>Output quantity<input type="number" min="0.001" step="0.001" required value={orderForm.output_quantity} onChange={(event) => setOrderForm({ ...orderForm, output_quantity: event.target.value })} /></label>
+        {selectedBom?.lines.map((line) => <div className="form-wide" key={line.item_id}>
+          <strong>{line.item} ({line.sku}) — required {(Number(line.quantity) * Number(orderForm.output_quantity)).toFixed(3)}</strong>
+          {lots.filter((lot) => lot.item_id === line.item_id).map((lot) => <label key={lot.id}>{lot.lot_number} · available {lot.available_quantity} · cost {lot.unit_cost}<input type="number" min="0" step="0.001" max={lot.available_quantity} value={picked[lot.id] || ''} onChange={(event) => setPicked({ ...picked, [lot.id]: event.target.value })} /></label>)}
+        </div>)}
+        <div className="form-actions form-wide"><span>Manually allocate exact BOM quantities from oldest lots.</span><button className="button primary" disabled={busy}>Save production draft</button></div>
+      </form>
+      <h4>Factory orders</h4>{orders.length === 0 ? <PanelEmpty text="No production orders yet." /> : <div className="table-scroll"><table><thead><tr><th>Order</th><th>BOM</th><th>Output lot</th><th>Qty</th><th>Status</th></tr></thead><tbody>{orders.map((order) => <tr key={order.id}><td className="mono">{order.order_number}</td><td>{order.bom}</td><td className="mono">{order.output_lot}</td><td>{order.output_quantity}</td><td><span className={`status ${String(order.status || 'draft').toLowerCase()}`}>{order.status}</span></td></tr>)}</tbody></table></div>}
+    </>}
+    {props.module === 'stock' && lots.length > 0 && <div className="table-scroll"><table><thead><tr><th>Item</th><th>Lot No.</th><th>Date</th><th>Available Qty</th><th>Unit Cost</th><th>Lot Value</th><th>Batch Specs</th></tr></thead><tbody>{lots.map((lot) => <tr key={lot.id}><td>{lot.item} ({lot.sku})</td><td className="mono">{lot.lot_number}</td><td>{lot.received_date}</td><td>{lot.available_quantity} {lot.unit}</td><td>{lot.unit_cost}</td><td><strong>{fmt.format(Number(lot.available_quantity || 0) * Number(lot.unit_cost || 0))}</strong></td><td>{lot.batch_specs || '—'}</td></tr>)}</tbody></table></div>}
+  </section>;
+}
+
+type Bom = {
+  id: number; code: string; name: string; output_item: string; output_sku: string;
+  cost_centre: string; lines: { item_id: number; item: string; sku: string; quantity: string }[];
+};
+
+export function LedgerPanel({ company, costCentre, onMessage }: {
+  company: CompanyDetails; costCentre: string; onMessage: (value: string) => void;
+}) {
+  const [data, setData] = useState<{
+    totals: { debit: string; credit: string; variance: string };
+    entries: { date: string; voucher: string; voucher_type?: string; account: string; cost_centre: string; debit: string; credit: string; gross: string; base: string; tax: string; other_cuts: string; payment_status: 'PAID' | 'UNPAID' | 'PARTIAL' | 'POSTED'; party: string; narration: string }[];
+  } | null>(null);
+  const [folder, setFolder] = useState('ALL');
+  const [accountCode, setAccountCode] = useState('');
+  const [paymentStatus, setPaymentStatus] = useState('ALL');
+  const [from, setFrom] = useState('');
+  const [to, setTo] = useState('');
+  const [print, setPrint] = useState(false);
+  useEffect(() => {
+    const params = new URLSearchParams();
+    if (costCentre !== 'ALL') params.set('cost_centre', costCentre);
+    if (folder !== 'ALL') params.set('folder', folder);
+    if (accountCode) params.set('account', accountCode);
+    if (paymentStatus !== 'ALL') params.set('payment_status', paymentStatus);
+    if (from) params.set('from', from);
+    if (to) params.set('to', to);
+    void request<typeof data>(`/companies/${company.id}/ledger/?${params.toString()}`)
+      .then(setData).catch((error: unknown) => onMessage(error instanceof Error ? error.message : 'Could not load ledger.'));
+  }, [company.id, costCentre, folder, accountCode, paymentStatus, from, to]);
+  const setPreset = (preset: string) => {
+    const now = new Date();
+    const format = (date: Date) => `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
+    if (preset === 'ALL') { setFrom(''); setTo(''); return; }
+    if (preset === 'DAY') { setFrom(format(now)); setTo(format(now)); return; }
+    if (preset === 'MONTH') {
+      setFrom(format(new Date(now.getFullYear(), now.getMonth(), 1)));
+      setTo(format(new Date(now.getFullYear(), now.getMonth() + 1, 0)));
+      return;
+    }
+    if (preset === 'YEAR') {
+      setFrom(`${now.getFullYear()}-01-01`);
+      setTo(`${now.getFullYear()}-12-31`);
+      return;
+    }
+    const startYear = now.getMonth() + 1 < company.fy_start_month ? now.getFullYear() - 1 : now.getFullYear();
+    setFrom(`${startYear}-${String(company.fy_start_month).padStart(2, '0')}-01`);
+    setTo(format(new Date(startYear + 1, company.fy_start_month - 1, 0)));
+  };
+  const getLedgerStatus = (entry: { voucher: string; voucher_type?: string; payment_status: string }) => {
+    if (
+      entry.payment_status === 'POSTED'
+      || ['CAP', 'JRN', 'INV'].includes(String(entry.voucher_type || '').toUpperCase())
+      || /^#?(CAP|AST|OPN|JRN)-/i.test(String(entry.voucher || ''))
+    ) {
+      return 'POSTED';
+    }
+    return entry.payment_status || 'UNPAID';
+  };
+  const fmt = money(company.currency);
+  const printEntries: LedgerPrintEntry[] = (data?.entries || []).map((entry) => ({
+    date: entry.date, voucherNumber: entry.voucher, description: entry.narration,
+    party: entry.party, grossAmount: Number(entry.gross), baseAmount: Number(entry.base),
+    taxAmount: Number(entry.tax), otherCuts: Number(entry.other_cuts),
+    debit: Number(entry.debit), credit: Number(entry.credit),
+    status: getLedgerStatus(entry) === 'UNPAID' ? 'UNPAID' : 'PAID',
+  }));
+  return <section className="panel">
+    <div className="panel-heading"><div><h3>Unified General Ledger &amp; folders</h3><p>All folders read the same company-wide double-entry ledger.</p></div><div className="ledger-totals">Dr {fmt.format(Number(data?.totals.debit || 0))}<br />Cr {fmt.format(Number(data?.totals.credit || 0))}<small>Variance {fmt.format(Number(data?.totals.variance || 0))}</small></div></div>
+    <div className="form-grid">
+      <label>Folder<select value={folder} onChange={(event) => setFolder(event.target.value)}>{[['ALL', 'All Ledgers'], ['DEBTORS', 'Sundry Debtors'], ['CREDITORS', 'Sundry Creditors'], ['WORKERS', 'Staff & Workers'], ['EXPENSES_TAX', 'Expenses / Tax'], ['BANK_CASH', 'Bank / Cash'], ['PARTNERS', 'Partners']].map(([value, name]) => <option key={value} value={value}>{name}</option>)}</select></label>
+      <label>Ledger account<select value={accountCode} onChange={(event) => setAccountCode(event.target.value)}><option value="">All accounts in folder</option>{company.accounts.map((account) => <option key={account.code} value={account.code}>{account.code} · {account.name}</option>)}</select></label>
+      <label>Payment status<select value={paymentStatus} onChange={(event) => setPaymentStatus(event.target.value)}><option value="ALL">Paid &amp; Unpaid</option><option value="PAID">PAID</option><option value="UNPAID">UNPAID</option><option value="PARTIAL">PARTIAL</option></select></label>
+      <label>Period<select defaultValue="ALL" onChange={(event) => setPreset(event.target.value)}><option value="ALL">All dates</option><option value="DAY">Day</option><option value="MONTH">Month</option><option value="YEAR">Year</option><option value="FY">Financial year</option></select></label>
+      <label>From date<input type="date" value={from} onChange={(event) => setFrom(event.target.value)} /></label>
+      <label>To date<input type="date" value={to} onChange={(event) => setTo(event.target.value)} /></label>
+      <button className="button secondary" type="button" onClick={() => setPrint((value) => !value)}><Printer size={15} />{print ? 'Hide print preview' : 'Print ledger statement'}</button>
+    </div>
+    {!data ? <PanelEmpty text="Loading ledger…" /> : data.entries.length === 0 ? <PanelEmpty text="No posted transactions match these filters." /> : <div className="table-scroll"><table><thead><tr><th>Date</th><th>Voucher</th><th>Account / party</th><th>Cost Centre</th><th>Gross / Base</th><th>Tax</th><th>Other Cuts</th><th>Status</th><th>Debit</th><th>Credit</th></tr></thead><tbody>
+      {data.entries.map((entry, index) => {
+        const badgeStatus = getLedgerStatus(entry);
+        return <tr key={`${entry.voucher}-${index}`}>
+          <td>{entry.date}</td>
+          <td className="mono">{entry.voucher}</td>
+          <td>{entry.account}{entry.party ? ` · ${entry.party}` : ''}</td>
+          <td>{entry.cost_centre}</td>
+          <td>{fmt.format(Number(entry.gross || 0))} / {fmt.format(Number(entry.base || 0))}</td>
+          <td>{fmt.format(Number(entry.tax || 0))}</td>
+          <td>{fmt.format(Number(entry.other_cuts || 0))}</td>
+          <td><span className={`status ${badgeStatus.toLowerCase()}`}>{badgeStatus}</span></td>
+          <td>{fmt.format(Number(entry.debit))}</td>
+          <td>{fmt.format(Number(entry.credit))}</td>
+        </tr>;
+      })}
+    </tbody></table></div>}
+    {print && <LedgerStatementPrint company={{ name: company.name }} accountName={company.accounts.find((account) => account.code === accountCode)?.name || folder} period={`${from || 'Beginning'} — ${to || 'Today'}`} currency={company.currency} entries={printEntries} />}
+  </section>;
+}
+
+export function ReportPanel({ company, costCentre, module }: { company: CompanyDetails; costCentre: string; module: 'reports' | 'tax' }) {
+  const [from, setFrom] = useState('');
+  const [to, setTo] = useState('');
+  const [data, setData] = useState<ReportData | null>(null);
+  const [error, setError] = useState('');
+  useEffect(() => {
+    const params = new URLSearchParams({ view: module === 'tax' ? 'tax' : 'reports' });
+    if (costCentre !== 'ALL') params.set('cost_centre', costCentre);
+    if (from) params.set('from', from);
+    if (to) params.set('to', to);
+    void request<ReportData>(`/companies/${company.id}/reports/?${params.toString()}`)
+      .then(setData).catch((reason: unknown) => setError(reason instanceof Error ? reason.message : 'Could not load report.'));
+  }, [company.id, costCentre, from, to, module]);
+  if (error) return <section className="panel"><div className="error-box">{error}</div></section>;
+
+  const fmt = money(company.currency);
+  const tbRows = data?.trial_balance || [];
+  const pnlSource = data?.pnl_accounts && data.pnl_accounts.length > 0
+    ? data.pnl_accounts
+    : tbRows.filter((r) => r.type === 'INCOME' || r.type === 'EXPENSE').map((r) => ({
+        code: r.code, account: r.account, type: r.type as 'INCOME' | 'EXPENSE', amount: r.balance,
+      }));
+  const incomeAccounts = pnlSource.filter((r) => r.type === 'INCOME');
+  const expenseAccounts = pnlSource.filter((r) => r.type === 'EXPENSE');
+  const assetAccounts = tbRows.filter((r) => r.type === 'ASSET');
+  const liabilityAccounts = tbRows.filter((r) => r.type === 'LIABILITY');
+  const equityAccounts = tbRows.filter((r) => r.type === 'EQUITY');
+
+  const totalAssets = assetAccounts.reduce((s, r) => s + Number(r.balance || 0), 0);
+  const totalLiabilities = liabilityAccounts.reduce((s, r) => s + Number(r.balance || 0), 0);
+  const totalEquityAccounts = equityAccounts.reduce((s, r) => s + Number(r.balance || 0), 0);
+  const retainedNetProfit = Number(data?.balance_sheet?.EQUITY || 0) - totalEquityAccounts;
+  const totalLiabAndEquity = totalLiabilities + totalEquityAccounts + retainedNetProfit;
+
+  const ccRows = data?.cost_centre_pnl || [];
+  const ccTotals = ccRows.reduce(
+    (acc, r) => ({
+      income: acc.income + Number(r.income || 0),
+      expenses: acc.expenses + Number(r.expenses || 0),
+      net: acc.net + Number(r.net || 0),
+    }),
+    { income: 0, expenses: 0, net: 0 },
+  );
+  const tbTotals = tbRows.reduce(
+    (acc, r) => ({ debit: acc.debit + Number(r.debit || 0), credit: acc.credit + Number(r.credit || 0) }),
+    { debit: 0, credit: 0 },
+  );
+
+  return <section className="panel">
+    <div className="panel-heading"><div><h3>{module === 'tax' ? `${company.tax_regime} tax register` : 'P&L, Balance Sheet & Trial Balance'}</h3><p>Totals derive only from posted General Ledger entries.</p></div><span className="count-chip">{costCentre === 'ALL' ? 'Consolidated' : costCentre}</span></div>
+    <div className="form-grid"><label>From<input type="date" value={from} onChange={(event) => setFrom(event.target.value)} /></label><label>To<input type="date" value={to} onChange={(event) => setTo(event.target.value)} /></label></div>
+    {!data ? <PanelEmpty text="Loading financial report…" /> : <>
+      {module === 'reports' && <>
+        <div className="report-statements-grid">
+          <div className="report-statement-card">
+            <h4 className="report-statement-title">
+              <span>Income Statement (Profit &amp; Loss)</span>
+              <span className="count-chip">{incomeAccounts.length + expenseAccounts.length} accounts</span>
+            </h4>
+            <div className="report-section-label">Income Accounts</div>
+            {incomeAccounts.length === 0 ? (
+              <div className="report-line"><span className="muted">No income entries in this period</span><strong>{fmt.format(0)}</strong></div>
+            ) : incomeAccounts.map((row) => (
+              <div className="report-line" key={`inc-${row.code}`}>
+                <span><span className="report-line-code">{row.code}</span>{row.account}</span>
+                <strong>{fmt.format(Number(row.amount || 0))}</strong>
+              </div>
+            ))}
+            <div className="report-subtotal"><span>Total Income</span><span>{fmt.format(Number(data.profit_and_loss.income || 0))}</span></div>
+
+            <div className="report-section-label">Expenses &amp; COGS Accounts</div>
+            {expenseAccounts.length === 0 ? (
+              <div className="report-line"><span className="muted">No expense entries in this period</span><strong>{fmt.format(0)}</strong></div>
+            ) : expenseAccounts.map((row) => (
+              <div className="report-line" key={`exp-${row.code}`}>
+                <span><span className="report-line-code">{row.code}</span>{row.account}</span>
+                <strong>{fmt.format(Number(row.amount || 0))}</strong>
+              </div>
+            ))}
+            <div className="report-subtotal"><span>Total Expenses</span><span>{fmt.format(Number(data.profit_and_loss.expenses || 0))}</span></div>
+
+            <div className="report-net-total">
+              <span>Net Profit / (Loss)</span>
+              <span style={{ color: Number(data.profit_and_loss.net || 0) >= 0 ? '#15803d' : '#dc2626' }}>
+                {fmt.format(Number(data.profit_and_loss.net || 0))}
+              </span>
+            </div>
+          </div>
+
+          <div className="report-statement-card">
+            <h4 className="report-statement-title bs">
+              <span>Balance Sheet</span>
+              <span className="count-chip">{assetAccounts.length + liabilityAccounts.length + equityAccounts.length} accounts</span>
+            </h4>
+            <div className="report-section-label">Assets</div>
+            {assetAccounts.length === 0 ? (
+              <div className="report-line"><span className="muted">No asset balances</span><strong>{fmt.format(0)}</strong></div>
+            ) : assetAccounts.map((row) => (
+              <div className="report-line" key={`ast-${row.code}`}>
+                <span><span className="report-line-code">{row.code}</span>{row.account}</span>
+                <strong>{fmt.format(Number(row.balance || 0))}</strong>
+              </div>
+            ))}
+            <div className="report-subtotal"><span>Total Assets</span><span>{fmt.format(totalAssets)}</span></div>
+
+            <div className="report-section-label">Liabilities</div>
+            {liabilityAccounts.length === 0 ? (
+              <div className="report-line"><span className="muted">No liability balances</span><strong>{fmt.format(0)}</strong></div>
+            ) : liabilityAccounts.map((row) => (
+              <div className="report-line" key={`lia-${row.code}`}>
+                <span><span className="report-line-code">{row.code}</span>{row.account}</span>
+                <strong>{fmt.format(Number(row.balance || 0))}</strong>
+              </div>
+            ))}
+            <div className="report-subtotal"><span>Total Liabilities</span><span>{fmt.format(totalLiabilities)}</span></div>
+
+            <div className="report-section-label">Equity &amp; Retained Earnings</div>
+            {equityAccounts.map((row) => (
+              <div className="report-line" key={`eq-${row.code}`}>
+                <span><span className="report-line-code">{row.code}</span>{row.account}</span>
+                <strong>{fmt.format(Number(row.balance || 0))}</strong>
+              </div>
+            ))}
+            <div className="report-line">
+              <span>Current Period Net Profit / (Loss)</span>
+              <strong style={{ color: retainedNetProfit >= 0 ? '#15803d' : '#dc2626' }}>{fmt.format(retainedNetProfit)}</strong>
+            </div>
+            <div className="report-net-total">
+              <span>Total Liabilities &amp; Equity</span>
+              <span style={{ color: '#0f172a' }}>{fmt.format(totalLiabAndEquity)}</span>
+            </div>
+          </div>
+        </div>
+
+        <h4>Cost Centre P&amp;L Bifurcation (HO / Trading / Factory)</h4>
+        {ccRows.length === 0 ? (
+          <PanelEmpty text="No cost centres configured for P&L bifurcation." />
+        ) : (
+          <div className="table-scroll">
+            <table>
+              <thead>
+                <tr>
+                  <th>Cost Centre</th>
+                  <th>Code</th>
+                  <th>Income</th>
+                  <th>Expenses</th>
+                  <th>Net Profit / (Loss)</th>
+                  <th>Margin %</th>
+                </tr>
+              </thead>
+              <tbody>
+                {ccRows.map((row) => {
+                  const inc = Number(row.income || 0);
+                  const exp = Number(row.expenses || 0);
+                  const net = Number(row.net || 0);
+                  const margin = inc > 0 ? `${((net / inc) * 100).toFixed(1)}%` : '—';
+                  return (
+                    <tr key={row.code}>
+                      <td style={{ fontWeight: 600, color: '#0f172a' }}>{row.name}</td>
+                      <td className="mono">{row.code}</td>
+                      <td>{fmt.format(inc)}</td>
+                      <td>{fmt.format(exp)}</td>
+                      <td style={{ fontWeight: 700, color: net >= 0 ? '#15803d' : '#dc2626' }}>{fmt.format(net)}</td>
+                      <td><span className={`status ${net >= 0 ? 'posted' : 'unpaid'}`}>{margin}</span></td>
+                    </tr>
+                  );
+                })}
+                <tr style={{ background: '#f8fafc', fontWeight: 700 }}>
+                  <td>Consolidated Total</td>
+                  <td className="mono">ALL</td>
+                  <td>{fmt.format(ccTotals.income)}</td>
+                  <td>{fmt.format(ccTotals.expenses)}</td>
+                  <td style={{ color: ccTotals.net >= 0 ? '#15803d' : '#dc2626' }}>{fmt.format(ccTotals.net)}</td>
+                  <td>{ccTotals.income > 0 ? `${((ccTotals.net / ccTotals.income) * 100).toFixed(1)}%` : '—'}</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        )}
+
+        <h4>Trial Balance</h4>{tbRows.length === 0 ? <PanelEmpty text="No posted ledger entries." /> : <div className="table-scroll"><table><thead><tr><th>Code</th><th>Account</th><th>Type</th><th>Debit</th><th>Credit</th><th>Balance</th></tr></thead><tbody>
+          {tbRows.map((row) => <tr key={row.code}><td className="mono">{row.code}</td><td>{row.account}</td><td><span className="status neutral">{row.type}</span></td><td>{fmt.format(Number(row.debit))}</td><td>{fmt.format(Number(row.credit))}</td><td style={{ fontWeight: 600 }}>{fmt.format(Number(row.balance))}</td></tr>)}
+          <tr style={{ background: '#f8fafc', fontWeight: 700 }}>
+            <td colSpan={3}>Total Trial Balance</td>
+            <td>{fmt.format(tbTotals.debit)}</td>
+            <td>{fmt.format(tbTotals.credit)}</td>
+            <td><span className={`status ${Math.abs(tbTotals.debit - tbTotals.credit) < 0.005 ? 'posted' : 'unpaid'}`}>{Math.abs(tbTotals.debit - tbTotals.credit) < 0.005 ? 'Dr == Cr' : fmt.format(tbTotals.debit - tbTotals.credit)}</span></td>
+          </tr>
+        </tbody></table></div>}
+      </>}
+      {module === 'tax' && <>
+        {data.tax_summary && (
+          <div className="opening-cards" style={{ marginBottom: '14px' }}>
+            <div>
+              <strong>Output Tax Payable</strong>
+              <small style={{ fontSize: '15px', fontWeight: 800, color: '#b91c1c' }}>{fmt.format(Number(data.tax_summary.output_tax || 0))}</small>
+              <small>CGST {fmt.format(Number(data.tax_summary.output_cgst || 0))} · SGST {fmt.format(Number(data.tax_summary.output_sgst || 0))} · IGST {fmt.format(Number(data.tax_summary.output_igst || 0))}</small>
+            </div>
+            <div>
+              <strong>Input Tax Credit (ITC)</strong>
+              <small style={{ fontSize: '15px', fontWeight: 800, color: '#0369a1' }}>{fmt.format(Number(data.tax_summary.input_itc || 0))}</small>
+              <small>CGST {fmt.format(Number(data.tax_summary.input_cgst || 0))} · SGST {fmt.format(Number(data.tax_summary.input_sgst || 0))} · IGST {fmt.format(Number(data.tax_summary.input_igst || 0))}</small>
+            </div>
+            <div>
+              <strong>Net Tax Payable</strong>
+              <small style={{ fontSize: '15px', fontWeight: 800, color: '#0f172a' }}>{fmt.format(Number(data.tax_summary.net_payable || 0))}</small>
+              <small>Output Tax minus Eligible ITC</small>
+            </div>
+            <div>
+              <strong>ITC Carry Forward</strong>
+              <small style={{ fontSize: '15px', fontWeight: 800, color: '#15803d' }}>{fmt.format(Number(data.tax_summary.itc_carry_forward || 0))}</small>
+              <small>Available input tax credit</small>
+            </div>
+          </div>
+        )}
+        {data.tax_register.length === 0 ? <PanelEmpty text="No posted taxable vouchers in this period." /> : <div className="table-scroll"><table><thead><tr><th>Date</th><th>Voucher</th><th>Party</th><th>Gross</th><th>Base</th><th>Tax</th><th>Other Cuts</th><th>Status</th></tr></thead><tbody>
+          {data.tax_register.map((row) => <tr key={row.number}><td>{row.date}</td><td className="mono">{row.number}</td><td>{row.party || '—'}</td><td>{fmt.format(Number(row.gross))}</td><td>{fmt.format(Number(row.base))}</td><td>{fmt.format(Number(row.tax))}</td><td>{fmt.format(Number(row.other_cuts))}</td><td><span className={`status ${String(row.status || 'unpaid').toLowerCase()}`}>{row.status}</span></td></tr>)}
+        </tbody></table></div>}
+      </>}
+    </>}
+  </section>;
+}
+
+type ReportData = {
+  profit_and_loss: { income: string; expenses: string; net: string };
+  pnl_accounts?: { code: string; account: string; type: 'INCOME' | 'EXPENSE'; amount: string }[];
+  cost_centre_pnl?: { code: string; name: string; income: string; expenses: string; net: string }[];
+  balance_sheet: Record<string, string>;
+  trial_balance: { code: string; account: string; type: string; debit: string; credit: string; balance: string }[];
+  tax_summary?: {
+    output_tax: string; input_itc: string; net_payable: string; itc_carry_forward: string;
+    output_cgst: string; output_sgst: string; output_igst: string; output_hst: string;
+    input_cgst: string; input_sgst: string; input_igst: string; input_hst: string;
+  };
+  tax_register: { date: string; number: string; party: string; gross: string; base: string; tax: string; other_cuts: string; status: string }[];
+};
+
+export function PayrollPanel(props: PanelProps & { canPay: boolean }) {
+  const [workers, setWorkers] = useState<Party[]>([]);
+  const [runs, setRuns] = useState<PayrollRun[]>([]);
+  const [form, setForm] = useState({
+    period_start: today().slice(0, 8) + '01', period_end: today(), worker_id: '',
+    calc_mode: 'MONTHLY' as 'MONTHLY' | 'PER_DAY', days_worked: '26', daily_rate: '',
+    gross_amount: '', tax_amount: '0', other_cuts: '0', pay_from_account: '1010',
+  });
+  const [workerName, setWorkerName] = useState('');
+  const [salaryLines, setSalaryLines] = useState<{ worker_id: number; worker: string; gross_amount: string; tax_amount: string; other_cuts: string }[]>([]);
+  const [slips, setSlips] = useState<PayslipPrintData[] | null>(null);
+  const [error, setError] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [idemKey, setIdemKey] = useState(() => newIdemKey());
+  const refresh = async () => {
+    const [workerRows, payrollRows] = await Promise.all([
+      request<Party[]>(`/companies/${props.company.id}/parties/?type=WORKER`),
+      request<PayrollRun[]>(`/companies/${props.company.id}/payroll/`),
+    ]);
+    setWorkers(workerRows);
+    setRuns(payrollRows);
+  };
+  useEffect(() => {
+    void refresh().catch((reason: unknown) => setError(reason instanceof Error ? reason.message : 'Could not load payroll.'));
+  }, [props.company.id]);
+  const createWorker = async (event: FormEvent) => {
+    event.preventDefault();
+    setBusy(true);
+    setError('');
+    try {
+      await request(`/companies/${props.company.id}/parties/`, { method: 'POST', body: JSON.stringify({ party_type: 'WORKER', name: workerName }) });
+      setWorkerName('');
+      await refresh();
+      props.onMessage('Staff / Worker added.');
+    } catch (reason) { setError(reason instanceof Error ? reason.message : 'Could not add worker.'); }
+    finally { setBusy(false); }
+  };
+  const submit = async (event: FormEvent) => {
+    event.preventDefault();
+    setBusy(true);
+    setError('');
+    try {
+      if (salaryLines.length === 0) throw new Error('Add at least one worker to the salary sheet.');
+      await request(`/companies/${props.company.id}/payroll/`, {
+        method: 'POST',
+        headers: { 'Idempotency-Key': idemKey },
+        body: JSON.stringify({
+          period_start: form.period_start, period_end: form.period_end,
+          cost_centre: props.staffLocked ? props.company.default_cost_centre : props.costCentre === 'ALL' ? 'HO' : props.costCentre,
+          pay_from_account: form.pay_from_account,
+          workers: salaryLines.map(({ worker_id, gross_amount, tax_amount, other_cuts }) => ({
+            worker_id, gross_amount, tax_amount, other_cuts,
+          })),
+        }),
+      });
+      setIdemKey(newIdemKey());
+      await refresh();
+      await props.onRefresh();
+      setForm({ ...form, daily_rate: '', gross_amount: '', tax_amount: '0', other_cuts: '0' });
+      setSalaryLines([]);
+      props.onMessage('Salary draft created. It has no General Ledger effect until an authorized user approves payment.');
+    } catch (reason) { setError(reason instanceof Error ? reason.message : 'Could not create salary draft.'); }
+    finally { setBusy(false); }
+  };
+  const effectiveGross = form.calc_mode === 'PER_DAY'
+    ? (Number(form.days_worked || 0) * Number(form.daily_rate || 0)).toFixed(2)
+    : form.gross_amount;
+  const effectiveNet = Math.max(0, Number(effectiveGross || 0) - Number(form.tax_amount || 0) - Number(form.other_cuts || 0));
+  const stageSalaryLine = () => {
+    const worker = workers.find((item) => String(item.id) === form.worker_id);
+    if (!worker || Number(effectiveGross) <= 0) {
+      setError('Select a Staff / Worker and enter a positive gross salary (or days × daily rate) before adding the line.');
+      return;
+    }
+    if (salaryLines.some((line) => line.worker_id === worker.id)) {
+      setError('A worker can appear only once in this salary sheet.');
+      return;
+    }
+    setError('');
+    setSalaryLines((lines) => [...lines, {
+      worker_id: worker.id, worker: worker.name, gross_amount: String(effectiveGross),
+      tax_amount: form.tax_amount || '0', other_cuts: form.other_cuts || '0',
+    }]);
+    setForm({ ...form, worker_id: '', daily_rate: '', gross_amount: '', tax_amount: '0', other_cuts: '0' });
+  };
+  const payRun = async (run: PayrollRun, lineIds?: number[]) => {
+    setBusy(true);
+    setError('');
+    try {
+      await request(`/companies/${props.company.id}/payroll/${run.id}/pay/`, {
+        method: 'POST', body: JSON.stringify(lineIds ? { line_ids: lineIds } : {}),
+      });
+      await refresh();
+      await props.onRefresh();
+      props.onMessage('Selected salary vouchers approved and paid from the verified live Cash / Bank balance.');
+    } catch (reason) { setError(reason instanceof Error ? reason.message : 'Could not pay salary run.'); }
+    finally { setBusy(false); }
+  };
+  const toSlipData = (run: PayrollRun, worker: PayrollRun['workers'][number]): PayslipPrintData => ({
+    employee: { name: worker.worker },
+    payPeriod: `${run.period_start} — ${run.period_end}`,
+    paymentDate: run.period_end,
+    currency: props.company.currency,
+    grossAmount: Number(worker.gross),
+    baseAmount: Number(worker.gross),
+    taxAmount: Number(worker.tax),
+    otherCuts: Number(worker.other_cuts),
+    netPay: Number(worker.net),
+    status: worker.voucher_status === 'POSTED' ? 'PAID' : 'UNPAID',
+  });
+  return <>
+    <section className="panel">
+      <div className="panel-heading"><div><h3>Petty Cash, Advances &amp; Salary</h3><p>Salary vouchers are temporary drafts until approved and checked against live cash / bank balance.</p></div><span className="draft-badge">TMP-SAL / TMP-EXP</span></div>
+      {error && <div className="error-box">{error}</div>}
+      <form className="form-grid" onSubmit={(event) => void createWorker(event)}><label className="form-wide">Add worker / staff party<input required value={workerName} onChange={(event) => setWorkerName(event.target.value)} /></label><button className="button secondary" disabled={busy}>{busy ? 'Adding…' : 'Add worker'}</button></form>
+      <form className="form-grid" onSubmit={(event) => void submit(event)}>
+        <label>Period start<input type="date" required value={form.period_start} onChange={(event) => setForm({ ...form, period_start: event.target.value })} /></label>
+        <label>Period end<input type="date" required value={form.period_end} onChange={(event) => setForm({ ...form, period_end: event.target.value })} /></label>
+        <label>Staff / Worker<select value={form.worker_id} onChange={(event) => setForm({ ...form, worker_id: event.target.value })}><option value="">Select Staff / Worker</option>{workers.map((worker) => <option key={worker.id} value={worker.id}>{worker.name}</option>)}</select></label>
+        <label>Calculation basis<select value={form.calc_mode} onChange={(event) => setForm({ ...form, calc_mode: event.target.value as 'MONTHLY' | 'PER_DAY' })}><option value="MONTHLY">Monthly Fixed Salary</option><option value="PER_DAY">Per-Day Wage (Days × Rate)</option></select></label>
+        {form.calc_mode === 'PER_DAY' ? (
+          <>
+            <label>Days worked<input type="number" min="0.5" step="0.5" value={form.days_worked} onChange={(event) => setForm({ ...form, days_worked: event.target.value })} /></label>
+            <label>Daily rate ({props.company.currency})<input type="number" min="0.01" step="0.01" value={form.daily_rate} onChange={(event) => setForm({ ...form, daily_rate: event.target.value })} /></label>
+          </>
+        ) : (
+          <label>Gross salary ({props.company.currency})<input type="number" min="0.01" step="0.01" value={form.gross_amount} onChange={(event) => setForm({ ...form, gross_amount: event.target.value })} /></label>
+        )}
+        <label>Tax withheld<input type="number" min="0" step="0.01" value={form.tax_amount} onChange={(event) => setForm({ ...form, tax_amount: event.target.value })} /></label>
+        <label>Other cuts / advance recovery<input type="number" min="0" step="0.01" value={form.other_cuts} onChange={(event) => setForm({ ...form, other_cuts: event.target.value })} /></label>
+        <label>Pay from<select value={form.pay_from_account} onChange={(event) => setForm({ ...form, pay_from_account: event.target.value })}>{props.company.accounts.filter((account) => account.is_cash_or_bank || ['1000', '1010'].includes(account.code)).map((account) => <option key={account.code} value={account.code}>{account.code} · {account.name}</option>)}</select></label>
+        <div className="form-actions">
+          <span>Cost centre: {props.staffLocked ? props.company.default_cost_centre : props.costCentre} · Net Payable: <strong>{money(props.company.currency).format(effectiveNet)}</strong></span>
+          <div className="button-row">
+            <button type="button" className="button secondary" disabled={busy} onClick={stageSalaryLine}>Add worker to sheet</button>
+            <button className="button primary" disabled={busy}>{busy ? 'Saving…' : 'Create salary draft'}</button>
+          </div>
+        </div>
+      </form>
+      {salaryLines.length > 0 && <div className="table-scroll"><table><thead><tr><th>Worker</th><th>Gross</th><th>Tax</th><th>Other cuts</th><th>Net</th><th></th></tr></thead><tbody>
+        {salaryLines.map((line) => <tr key={line.worker_id}><td>{line.worker}</td><td>{line.gross_amount}</td><td>{line.tax_amount}</td><td>{line.other_cuts}</td><td>{Math.max(0, Number(line.gross_amount) - Number(line.tax_amount) - Number(line.other_cuts)).toFixed(2)}</td><td><button type="button" className="button secondary small-button" onClick={() => setSalaryLines((current) => current.filter((item) => item.worker_id !== line.worker_id))}>Remove</button></td></tr>)}
+      </tbody></table></div>}
+      <h4>Salary sheets</h4>{runs.length === 0 ? <PanelEmpty text="No salary sheets created." /> : runs.map((run) => <div className="payroll-run" key={run.id}>
+        <div className="panel-heading">
+          <strong>{run.period_start} — {run.period_end} · {run.cost_centre} · <span className={`status ${String(run.status || 'draft').toLowerCase()}`}>{run.status}</span></strong>
+          <div className="button-row">
+            {run.workers.length > 0 && (
+              <button type="button" className="button secondary small-button" onClick={() => setSlips(run.workers.map((w) => toSlipData(run, w)))}>
+                <Printer size={14} /> Print All Payslips (3/page A4)
+              </button>
+            )}
+            {props.canPay && run.workers.some((worker) => worker.voucher_status === 'DRAFT') && (
+              <button type="button" className="button primary small-button" disabled={busy} onClick={() => void payRun(run)}>Pay all eligible workers</button>
+            )}
+          </div>
+        </div>
+        <div className="table-scroll"><table><thead><tr><th>Worker</th><th>Gross</th><th>Tax</th><th>Other cuts</th><th>Net</th><th>Voucher</th><th>Action</th></tr></thead><tbody>
+          {run.workers.map((worker) => <tr key={worker.id}><td>{worker.worker}</td><td>{worker.gross}</td><td>{worker.tax}</td><td>{worker.other_cuts}</td><td>{worker.net}</td><td className="mono">{worker.voucher}</td><td><div className="button-row">{props.canPay && worker.voucher_status === 'DRAFT' && <button type="button" className="button primary small-button" disabled={busy} onClick={() => void payRun(run, [worker.id])}>Pay</button>}<button type="button" className="button secondary small-button" onClick={() => setSlips([toSlipData(run, worker)])}><Printer size={14} />Payslip</button></div></td></tr>)}
+        </tbody></table></div>
+      </div>)}
+    </section>
+    {slips && <div className="print-preview"><button className="button secondary" onClick={() => setSlips(null)}>Close payslip preview</button><PayslipPrint company={{ name: props.company.name }} slips={slips} /></div>}
+  </>;
+}
+
+type PayrollRun = {
+  id: number; period_start: string; period_end: string; cost_centre: string; status: string;
+  workers: { id: number; worker: string; gross: string; tax: string; other_cuts: string; net: string; voucher: string; voucher_status: string }[];
+};
+
+export function ReconciliationPanel({ company, vouchers, onMessage }: {
+  company: CompanyDetails; vouchers: Voucher[]; onMessage: (value: string) => void;
+}) {
+  const [rows, setRows] = useState<Reconciliation[]>([]);
+  const [form, setForm] = useState({ voucher_id: '', bank_account: '1000', utr_or_cheque: '', cleared_date: '' });
+  const [error, setError] = useState('');
+  const [busy, setBusy] = useState(false);
+  const refresh = async () => setRows(await request<Reconciliation[]>(`/companies/${company.id}/bank-reconciliation/`));
+  useEffect(() => {
+    void refresh().catch((reason: unknown) => setError(reason instanceof Error ? reason.message : 'Could not load bank reconciliation.'));
+  }, [company.id]);
+  const posted = vouchers.filter((voucher) => voucher.status === 'POSTED' && ['PAY', 'REC'].includes(voucher.type));
+  const submit = async (event: FormEvent) => {
+    event.preventDefault();
+    setBusy(true);
+    setError('');
+    try {
+      await request(`/companies/${company.id}/bank-reconciliation/`, {
+        method: 'POST',
+        body: JSON.stringify({ ...form, voucher_id: Number(form.voucher_id), cleared_date: form.cleared_date || null }),
+      });
+      setForm({ ...form, voucher_id: '', utr_or_cheque: '', cleared_date: '' });
+      await refresh();
+      onMessage('Bank reconciliation reference saved.');
+    } catch (reason) { setError(reason instanceof Error ? reason.message : 'Could not reconcile transaction.'); }
+    finally { setBusy(false); }
+  };
+  return <section className="panel">
+    <div className="panel-heading"><div><h3>Bank Reconciliation</h3><p>Customer receipts and supplier payments are matched by UTR / cheque and cleared date.</p></div></div>
+    {error && <div className="error-box">{error}</div>}
+    <form className="form-grid" onSubmit={(event) => void submit(event)}>
+      <label>Posted payment / receipt<select required value={form.voucher_id} onChange={(event) => setForm({ ...form, voucher_id: event.target.value })}><option value="">Select posted transaction</option>{posted.map((voucher) => <option key={voucher.id} value={voucher.id}>{voucher.number} · {voucher.date} · {voucher.party} · {voucher.gross}</option>)}</select></label>
+      <label>Bank account<select value={form.bank_account} onChange={(event) => setForm({ ...form, bank_account: event.target.value })}>{company.accounts.filter((account) => account.is_cash_or_bank || ['1000', '1010'].includes(account.code)).map((account) => <option key={account.code} value={account.code}>{account.code} · {account.name}</option>)}</select></label>
+      <label>UTR / Cheque No<input required value={form.utr_or_cheque} onChange={(event) => setForm({ ...form, utr_or_cheque: event.target.value })} /></label>
+      <label>Cleared date<input type="date" value={form.cleared_date} onChange={(event) => setForm({ ...form, cleared_date: event.target.value })} /></label>
+      <div className="form-actions"><span>Leave cleared date blank to keep pending.</span><button className="button primary" disabled={busy}>{busy ? 'Saving…' : 'Save reconciliation'}</button></div>
+    </form>
+    {rows.length === 0 ? <PanelEmpty text="No reconciliations recorded." /> : <div className="table-scroll"><table><thead><tr><th>Date</th><th>Voucher</th><th>Party</th><th>Amount</th><th>Bank account</th><th>UTR / Cheque</th><th>Cleared date</th><th>Status</th></tr></thead><tbody>
+      {rows.map((row) => <tr key={row.id}><td>{row.date}</td><td className="mono">{row.number}</td><td>{row.party}</td><td>{row.amount}</td><td>{row.bank_account}</td><td className="mono">{row.utr_or_cheque}</td><td>{row.cleared_date || '—'}</td><td><span className={`status ${String(row.status || 'pending').toLowerCase()}`}>{row.status}</span></td></tr>)}
+    </tbody></table></div>}
+  </section>;
+}
+
+type Reconciliation = { id: number; number: string; date: string; party: string; amount: string; bank_account: string; utr_or_cheque: string; cleared_date: string; status: string };
+
+const moduleLabels: [ModuleKey, string][] = [
+  ['approvals', 'Approvals & Query Hub'], ['petty_cash', 'Petty Cash, Advances & Salary'],
+  ['selling', 'Selling (Challan & Invoice)'], ['buying', 'Buying (Bills & Inward Lots)'],
+  ['customers', 'Customers (Debtors)'], ['suppliers', 'Suppliers (Creditors)'],
+  ['returns', 'Credit & Debit Notes (Returns)'], ['stock', 'Stock Items & Master'],
+  ['stock_ledger', 'Stock Movement Ledger (Lot-Wise)'], ['production', 'Factory BOM & Production Orders'],
+  ['payments', 'Payments & Bank Reconciliation'], ['capital', 'Partner Capital, Fixed Assets & Loans'],
+  ['ledger', 'General Ledger & Folders'], ['reports', 'P&L, Balance Sheet & Trial Balance'],
+  ['tax', 'GST / HST Tax Returns & Register'], ['users', 'Users Management & RBAC'],
+  ['settings', 'Company Settings, Opening Balances & Audit Trail'],
+];
+
+type Member = {
+  id: number; username: string; email: string; role: string; cost_centre: string | null;
+  first_name: string; last_name: string; phone: string; address: string;
+  approval_limit: string; permissions: ModuleKey[]; active: boolean;
+};
+type Signup = {
+  id: number; username: string; email: string; requested_cost_centre: string; created_at: string;
+  request_type?: 'SIGNUP' | 'PROFILE_UPDATE';
+  requested_role?: string;
+  profile_data?: { full_name?: string; phone?: string; email?: string; address?: string };
+};
+type CrossAccess = { accessible: Company[]; available: Company[] };
+type RoleLimits = { MANAGER: string; GM: string; CEO: string; CA: string };
+const makeTempPassword = () => {
+  const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  const bytes = crypto.getRandomValues(new Uint8Array(4));
+  return `UB@${Array.from(bytes, (byte) => alphabet[byte % alphabet.length]).join('')}`;
+};
+
+const ALL_MODULE_KEYS: ModuleKey[] = moduleLabels.map(([key]) => key);
+
+const sanitizePhone = (value: string) => value.replace(/\D/g, '').slice(0, 10);
+const isValidPhone = (value: string) => !value || /^\d{10}$/.test(value);
+
+const buildAutoUserPrefix = (role: string, costCentre: string) => {
+  const upperRole = String(role || 'STAFF').toUpperCase();
+  if (upperRole !== 'STAFF') return `${upperRole.toLowerCase()}_`;
+  const upperCentre = String(costCentre || 'HO').toUpperCase();
+  if (upperCentre === 'FACTORY') return 'factory_staff_';
+  if (upperCentre === 'TRADING') return 'sales_staff_';
+  if (upperCentre === 'HO') return 'ho_staff_';
+  return `${upperCentre.toLowerCase()}_staff_`;
+};
+
+const buildAutoUsername = (role: string, costCentre: string, fullName: string) => {
+  const prefix = buildAutoUserPrefix(role, costCentre);
+  const firstToken = fullName.trim().split(/\s+/)[0] || '';
+  const cleanName = firstToken.toLowerCase().replace(/[^a-z0-9]/g, '');
+  return `${prefix}${cleanName}`;
+};
+
+function getEffectivePermissions(member: Pick<Member, 'role' | 'permissions'>): ModuleKey[] {
+  const role = String(member.role || '').toUpperCase();
+  if (role === 'ADMIN' || role === 'OWNER') return ALL_MODULE_KEYS;
+  if (member.permissions && member.permissions.length > 0) return member.permissions;
+  if (role === 'ACCOUNTANT' || role === 'CA') {
+    return ALL_MODULE_KEYS.filter((key) => !['users', 'settings'].includes(key));
+  }
+  if (role === 'STAFF') {
+    return ['petty_cash', 'selling', 'buying', 'customers', 'suppliers', 'returns', 'stock', 'stock_ledger', 'production'];
+  }
+  return ['approvals', 'ledger', 'reports', 'tax'];
+}
+
+export function UserAccessPanel({ company, onMessage, onRefreshCompanies, currentUserId }: {
+  company: CompanyDetails; onMessage: (value: string) => void; onRefreshCompanies: () => Promise<void>; currentUserId: number;
+}) {
+  const [members, setMembers] = useState<Member[]>([]);
+  const [signups, setSignups] = useState<Signup[]>([]);
+  const [crossAccess, setCrossAccess] = useState<CrossAccess>({ accessible: [], available: [] });
+  const [form, setForm] = useState({
+    username: 'ho_staff_', full_name: '', phone: '', address: '', email: '', role: 'STAFF',
+    cost_centre: 'HO', temporary_password: makeTempPassword(), approval_limit: '0.00',
+  });
+  const [usernameManual, setUsernameManual] = useState(false);
+  const [permissions, setPermissions] = useState<ModuleKey[]>(['selling', 'stock', 'stock_ledger']);
+  const [editing, setEditing] = useState<Member | null>(null);
+  const [editPermissions, setEditPermissions] = useState<ModuleKey[]>([]);
+  const [inlineEdit, setInlineEdit] = useState<Member | null>(null);
+  const [tempPassword, setTempPassword] = useState('');
+  const [availableCompanyId, setAvailableCompanyId] = useState('');
+  const [limits, setLimits] = useState<RoleLimits>({ MANAGER: '25000.00', GM: '100000.00', CEO: '500000.00', CA: '1000000.00' });
+  const [activeTab, setActiveTab] = useState<'users' | 'create' | 'limits'>('users');
+  const [error, setError] = useState('');
+  const [busy, setBusy] = useState(false);
+  const admin = ['ADMIN', 'OWNER'].includes(company.role || '');
+  const executive = ['ADMIN', 'OWNER', 'CA', 'CEO', 'GM'].includes(company.role || '');
+  const refreshMembers = async () => {
+    if (!admin) return;
+    const [users, queue] = await Promise.all([
+      request<Member[]>(`/companies/${company.id}/users/`),
+      request<Signup[]>(`/companies/${company.id}/signups/`),
+    ]);
+    setMembers(users);
+    setSignups(queue);
+    const result = await request<{ limits: RoleLimits }>(`/companies/${company.id}/approval-limits/`);
+    setLimits(result.limits);
+  };
+  const refreshCrossAccess = async () => {
+    if (executive) setCrossAccess(await request<CrossAccess>(`/companies/${company.id}/cross-company-access/`));
+  };
+  useEffect(() => {
+    void Promise.all([refreshMembers(), refreshCrossAccess()]).catch((reason: unknown) => setError(reason instanceof Error ? reason.message : 'Could not load user access.'));
+  }, [company.id, admin, executive]);
+  const create = async (event: FormEvent) => {
+    event.preventDefault();
+    if (!isValidPhone(form.phone)) {
+      setError('Phone number must be exactly 10 numeric digits.');
+      return;
+    }
+    setBusy(true);
+    setError('');
+    try {
+      const result = await request<{ temporary_password: string; message: string }>(`/companies/${company.id}/users/`, {
+        method: 'POST', body: JSON.stringify({ ...form, permissions }),
+      });
+      setTempPassword(result.temporary_password || '');
+      if (result.temporary_password && navigator.clipboard) {
+        await navigator.clipboard.writeText(`${form.username}\n${result.temporary_password}`).catch(() => undefined);
+      }
+      setForm({
+        username: 'ho_staff_', full_name: '', phone: '', address: '', email: '', role: 'STAFF',
+        cost_centre: 'HO', temporary_password: makeTempPassword(), approval_limit: '0.00',
+      });
+      setUsernameManual(false);
+      await refreshMembers();
+      onMessage(result.message);
+    } catch (reason) { setError(reason instanceof Error ? reason.message : 'Could not create user.'); }
+    finally { setBusy(false); }
+  };
+  const updateMember = async (member: Member, explicitPermissions?: ModuleKey[]) => {
+    if (!isValidPhone(member.phone)) {
+      setError('Phone number must be exactly 10 numeric digits.');
+      return;
+    }
+    setBusy(true);
+    setError('');
+    try {
+      const nextPerms = explicitPermissions ?? getEffectivePermissions(member);
+      const targetCentre = member.role === 'STAFF'
+        ? (member.cost_centre || company.cost_centres[0]?.code || 'HO')
+        : null;
+      await request(`/companies/${company.id}/users/${member.id}/`, {
+        method: 'PATCH',
+        body: JSON.stringify({
+          user_id: member.id, role: member.role, cost_centre: targetCentre,
+          approval_limit: member.approval_limit, permissions: nextPerms, active: member.active,
+          first_name: member.first_name, last_name: member.last_name, email: member.email,
+          phone: member.phone, address: member.address || '',
+        }),
+      });
+      setEditing(null);
+      setInlineEdit(null);
+      await refreshMembers();
+      onMessage(`Permissions and access updated for ${member.username}.`);
+    } catch (reason) { setError(reason instanceof Error ? reason.message : 'Could not update company user.'); }
+    finally { setBusy(false); }
+  };
+  const review = async (id: number, action: 'APPROVE' | 'REJECT') => {
+    setBusy(true);
+    try {
+      await request(`/companies/${company.id}/signups/${id}/review/`, { method: 'POST', body: JSON.stringify({ action }) });
+      await refreshMembers();
+      onMessage(action === 'APPROVE' ? 'Request approved and applied.' : 'Request rejected.');
+    } catch (reason) { setError(reason instanceof Error ? reason.message : 'Could not review request.'); }
+    finally { setBusy(false); }
+  };
+  const addCrossCompany = async (event: FormEvent) => {
+    event.preventDefault();
+    if (!availableCompanyId) return;
+    setBusy(true);
+    try {
+      await request(`/companies/${company.id}/cross-company-access/`, {
+        method: 'POST', body: JSON.stringify({ company_id: Number(availableCompanyId) }),
+      });
+      setAvailableCompanyId('');
+      await refreshCrossAccess();
+      await onRefreshCompanies();
+    } catch (reason) { setError(reason instanceof Error ? reason.message : 'Could not grant cross-company access.'); }
+    finally { setBusy(false); }
+  };
+  const saveLimits = async () => {
+    setBusy(true);
+    setError('');
+    try {
+      const result = await request<{ limits: RoleLimits }>(`/companies/${company.id}/approval-limits/`, {
+        method: 'POST', body: JSON.stringify({ limits }),
+      });
+      setLimits(result.limits);
+      onMessage(`Approval limits saved in ${company.currency}.`);
+    } catch (reason) { setError(reason instanceof Error ? reason.message : 'Could not save approval limits.'); }
+    finally { setBusy(false); }
+  };
+  const saveApproval = async (member: Member, active: boolean) => {
+    setBusy(true);
+    setError('');
+    try {
+      await request(`/companies/${company.id}/users/`, {
+        method: 'PATCH',
+        body: JSON.stringify({
+          user_id: member.id, role: member.role, cost_centre: member.cost_centre,
+          approval_limit: member.approval_limit, permissions: member.permissions, active,
+          first_name: member.first_name, last_name: member.last_name, email: member.email, phone: member.phone,
+        }),
+      });
+      await refreshMembers();
+    } catch (reason) { setError(reason instanceof Error ? reason.message : 'Could not update user status.'); }
+    finally { setBusy(false); }
+  };
+  const resetPassword = async (member: Member) => {
+    const password = makeTempPassword();
+    if (!window.confirm(`Reset the password for ${member.username} to a new temporary UB@XXXX password?`)) return;
+    setBusy(true);
+    try {
+      await request(`/companies/${company.id}/users/`, {
+        method: 'PATCH', body: JSON.stringify({ user_id: member.id, reset_password: password }),
+      });
+      setTempPassword(password);
+      if (navigator.clipboard) await navigator.clipboard.writeText(`${member.username}\n${password}`).catch(() => undefined);
+      onMessage(`Temporary password reset for ${member.username}.`);
+    } catch (reason) { setError(reason instanceof Error ? reason.message : 'Could not reset the password.'); }
+    finally { setBusy(false); }
+  };
+  const beginEdit = (member: Member) => {
+    setEditing({ ...member });
+    setEditPermissions(getEffectivePermissions(member));
+  };
+  const toggleInlineEdit = (member: Member) => {
+    if (inlineEdit?.id === member.id) {
+      setInlineEdit(null);
+      return;
+    }
+    setInlineEdit({
+      ...member,
+      cost_centre: member.role === 'STAFF' ? (member.cost_centre || company.cost_centres[0]?.code || 'HO') : member.cost_centre,
+    });
+  };
+  const roleOptions = ['STAFF', 'ACCOUNTANT', 'CA', 'MANAGER', 'GM', 'CEO', 'OWNER', 'ADMIN'];
+  const tabButtonStyle = (selected: boolean) => ({
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: '7px',
+    padding: '9px 16px',
+    borderRadius: '8px',
+    border: selected ? '1px solid #0f172a' : '1px solid #cbd5e1',
+    background: selected ? '#0f172a' : '#f8fafc',
+    color: selected ? '#ffffff' : '#1e293b',
+    fontWeight: selected ? 700 : 600,
+    fontSize: '13px',
+    cursor: 'pointer',
+    transition: 'all 0.15s ease',
+  } as const);
+  return <section className="panel">
+    <div className="panel-heading"><div><h3>Users Management &amp; RBAC</h3><p>Role, approval limits, cost-centre lock and explicit module permissions are enforced server-side.</p></div><span className="count-chip">{members.length} users</span></div>
+    {(admin || executive) && (
+      <div style={{ display: 'flex', gap: '10px', flexWrap: 'wrap', marginBottom: '18px', borderBottom: '1px solid #e2e8f0', paddingBottom: '14px' }}>
+        <button type="button" style={tabButtonStyle(activeTab === 'users')} onClick={() => setActiveTab('users')}>
+          <ShieldCheck size={15} /> Approved Users &amp; Access
+        </button>
+        {admin && (
+          <>
+            <button type="button" style={tabButtonStyle(activeTab === 'create')} onClick={() => setActiveTab('create')}>
+              <Plus size={15} /> + Create Sub-User
+            </button>
+            <button type="button" style={tabButtonStyle(activeTab === 'limits')} onClick={() => setActiveTab('limits')}>
+              <Code2 size={15} /> Approval Limit Matrix
+            </button>
+          </>
+        )}
+      </div>
+    )}
+    {error && <div className="error-box">{error}</div>}
+    {tempPassword && <div className="notice">Temporary password (copy and share securely): <strong className="mono">{tempPassword}</strong></div>}
+    {admin && activeTab === 'limits' && <div className="approval-matrix">
+      <div className="panel-heading"><div><h3>Approval Limit Matrix</h3><p>Limits apply in {company.currency}; zero blocks approval at that role. Owner / Admin is unlimited.</p></div><button className="button primary" disabled={busy} onClick={() => void saveLimits()}>{busy ? 'Saving…' : 'Save Approval Limits'}</button></div>
+      <div className="form-grid">{(['MANAGER', 'GM', 'CEO', 'CA'] as const).map((role) => <label key={role}>{role === 'GM' ? 'General Manager' : role} limit ({company.currency})
+        <input type="number" min="0" step="0.01" value={limits[role]} onChange={(event) => setLimits({ ...limits, [role]: event.target.value })} />
+      </label>)}<div className="role-notice"><strong>Owner / Admin</strong><span>UNLIMITED · Final authority</span></div></div>
+    </div>}
+    {admin && activeTab === 'create' && (
+      <form className="user-create" onSubmit={(event) => void create(event)}><h3>Create Sub-User</h3><div className="form-grid">
+        <label>
+          Fixed User ID
+          <input
+            required
+            value={form.username}
+            onChange={(event) => {
+              const val = event.target.value;
+              if (!val) {
+                setUsernameManual(false);
+                setForm({ ...form, username: buildAutoUsername(form.role, form.cost_centre, form.full_name) });
+              } else {
+                setUsernameManual(true);
+                setForm({ ...form, username: val });
+              }
+            }}
+          />
+          <small className="muted">Auto prefix: <code>{buildAutoUserPrefix(form.role, form.cost_centre)}</code> · editable override</small>
+        </label>
+        <label>
+          Staff Full Name
+          <input
+            required
+            value={form.full_name}
+            onChange={(event) => {
+              const nextName = event.target.value;
+              setForm({
+                ...form,
+                full_name: nextName,
+                username: usernameManual ? form.username : buildAutoUsername(form.role, form.cost_centre, nextName),
+              });
+            }}
+          />
+        </label>
+        <label>
+          Phone Number (10 digits)
+          <input
+            type="tel"
+            inputMode="numeric"
+            maxLength={10}
+            pattern="\d{10}"
+            placeholder="10-digit mobile number"
+            value={form.phone}
+            onChange={(event) => setForm({ ...form, phone: sanitizePhone(event.target.value) })}
+          />
+        </label>
+        <label>Email ID<input type="email" required value={form.email} onChange={(event) => setForm({ ...form, email: event.target.value })} /></label>
+        <label>Address<input value={form.address} onChange={(event) => setForm({ ...form, address: event.target.value })} placeholder="City / Plant / Unit address" /></label>
+        <label>
+          Role
+          <select
+            value={form.role}
+            onChange={(event) => {
+              const nextRole = event.target.value;
+              setForm({
+                ...form,
+                role: nextRole,
+                username: usernameManual ? form.username : buildAutoUsername(nextRole, form.cost_centre, form.full_name),
+              });
+            }}
+          >
+            {roleOptions.map((role) => <option key={role} value={role}>{role === 'OWNER' ? 'Owner Unlimited' : role}</option>)}
+          </select>
+        </label>
+        <label>
+          Cost Centre Lock
+          <select
+            disabled={form.role !== 'STAFF'}
+            required={form.role === 'STAFF'}
+            value={form.cost_centre}
+            onChange={(event) => {
+              const nextCentre = event.target.value;
+              setForm({
+                ...form,
+                cost_centre: nextCentre,
+                username: usernameManual ? form.username : buildAutoUsername(form.role, nextCentre, form.full_name),
+              });
+            }}
+          >
+            {company.cost_centres.map((centre) => <option key={centre.code} value={centre.code}>{centre.name} ({centre.code})</option>)}
+          </select>
+        </label>
+        <label>Temp Password<div className="password-generator"><input required value={form.temporary_password} onChange={(event) => setForm({ ...form, temporary_password: event.target.value })} /><button type="button" className="button secondary small-button" onClick={() => setForm({ ...form, temporary_password: makeTempPassword() })}>Generate</button></div></label>
+        <div className="form-actions"><span>Permissions {permissions.length}/17 · Staff is locked to this company and cost centre.</span><button className="button primary" disabled={busy}>Create &amp; Copy Login</button></div>
+      </div>
+        <h4>Permissions ({permissions.length}/17)</h4><div className="permission-grid">{moduleLabels.map(([key, title]) => <label key={key}><input type="checkbox" checked={permissions.includes(key)} onChange={(event) => setPermissions((current) => event.target.checked ? [...current, key] : current.filter((value) => value !== key))} />{title}</label>)}</div>
+      </form>
+    )}
+    {admin && activeTab === 'users' && <>
+      <h3 className="user-list-title">Approved Users</h3><div className="user-card-grid">
+        {members.filter((member) => member.active).map((member) => {
+          const effectiveCount = getEffectivePermissions(member).length;
+          const isInline = inlineEdit?.id === member.id;
+          return <article className="user-card" key={member.id}>
+            <div className="user-card-head"><span className="user-avatar">{`${member.first_name?.[0] || member.username[0]}${member.last_name?.[0] || ''}`.toUpperCase()}</span><div><strong>{[member.first_name, member.last_name].filter(Boolean).join(' ') || member.username}</strong><small>ID: {member.username} · {member.email}</small><small>{member.phone || 'No phone number'}{member.address ? ` · ${member.address}` : ''}</small></div></div>
+            <div className="user-card-tags"><span>{member.role === 'OWNER' ? 'Owner / Admin · UNLIMITED' : member.role}</span><span>Company Lock: {company.code || company.name}</span><span>Cost Centre Lock: {member.cost_centre || 'All centres'}</span><span>Permissions ({effectiveCount}/17)</span></div>
+            {isInline && inlineEdit && (
+              <div className="user-inline-editor">
+                <label>
+                  Role
+                  <select
+                    value={inlineEdit.role}
+                    onChange={(event) => {
+                      const nextRole = event.target.value;
+                      setInlineEdit({
+                        ...inlineEdit,
+                        role: nextRole,
+                        cost_centre: nextRole === 'STAFF' ? (inlineEdit.cost_centre || company.cost_centres[0]?.code || 'HO') : null,
+                      });
+                    }}
+                  >
+                    {roleOptions.map((role) => <option key={role} value={role}>{role === 'OWNER' ? 'Owner / Admin (UNLIMITED)' : role}</option>)}
+                  </select>
+                </label>
+                <label>
+                  Cost Centre Lock
+                  <select
+                    disabled={inlineEdit.role !== 'STAFF'}
+                    value={inlineEdit.cost_centre || ''}
+                    onChange={(event) => setInlineEdit({ ...inlineEdit, cost_centre: event.target.value })}
+                  >
+                    <option value="">All centres</option>
+                    {company.cost_centres.map((centre) => <option key={centre.code} value={centre.code}>{centre.name} ({centre.code})</option>)}
+                  </select>
+                </label>
+                <label>
+                  Full Name
+                  <input
+                    value={[inlineEdit.first_name, inlineEdit.last_name].filter(Boolean).join(' ')}
+                    onChange={(event) => {
+                      const [first, ...rest] = event.target.value.split(/\s+/);
+                      setInlineEdit({ ...inlineEdit, first_name: first || '', last_name: rest.join(' ') });
+                    }}
+                  />
+                </label>
+                <label>
+                  Phone (10 digits)
+                  <input
+                    type="tel"
+                    inputMode="numeric"
+                    maxLength={10}
+                    pattern="\d{10}"
+                    placeholder="10-digit mobile number"
+                    value={inlineEdit.phone || ''}
+                    onChange={(event) => setInlineEdit({ ...inlineEdit, phone: sanitizePhone(event.target.value) })}
+                  />
+                </label>
+                <label>
+                  Email
+                  <input
+                    type="email"
+                    value={inlineEdit.email || ''}
+                    onChange={(event) => setInlineEdit({ ...inlineEdit, email: event.target.value })}
+                  />
+                </label>
+                <label>
+                  Address
+                  <input
+                    value={inlineEdit.address || ''}
+                    onChange={(event) => setInlineEdit({ ...inlineEdit, address: event.target.value })}
+                    placeholder="City / Plant / Unit address"
+                  />
+                </label>
+                <div style={{ gridColumn: '1 / -1', display: 'flex', justifyContent: 'flex-end', gap: '6px', marginTop: '4px' }}>
+                  <button type="button" className="button secondary small-button" onClick={() => setInlineEdit(null)}>Cancel</button>
+                  <button type="button" className="button primary small-button" disabled={busy} onClick={() => void updateMember(inlineEdit)}>
+                    {busy ? 'Saving…' : 'Save Changes'}
+                  </button>
+                </div>
+              </div>
+            )}
+            <div className="user-card-actions">
+              <button type="button" className="button secondary small-button" onClick={() => toggleInlineEdit(member)}>
+                {isInline ? 'Close Editor' : 'Edit & Save'}
+              </button>
+              <button type="button" className="button secondary small-button" onClick={() => beginEdit(member)}>
+                Permissions ({effectiveCount}/17)
+              </button>
+              <button type="button" className="button secondary small-button" disabled={busy} onClick={() => void resetPassword(member)}>
+                Reset Password
+              </button>
+              <button type="button" className="button secondary small-button" disabled={busy || member.id === currentUserId} onClick={() => void saveApproval(member, false)}>
+                Deactivate
+              </button>
+            </div>
+          </article>;
+        })}
+      </div>
+      {members.some((member) => !member.active) && <div className="opening-cards"><div><strong>Deactivated Users</strong><small>Membership is locked; historical vouchers remain unchanged.</small></div>{members.filter((member) => !member.active).map((member) => <div key={member.id}><strong>{member.username} · {member.role}</strong><button className="button secondary small-button" disabled={busy} onClick={() => void saveApproval(member, true)}>Reactivate</button></div>)}</div>}
+      <h3 className="user-list-title">Pending Signups &amp; Profile Updates</h3>
+      {signups.length === 0 ? (
+        <p className="muted">No pending signup or profile update requests.</p>
+      ) : (
+        signups.map((item) => {
+          const isProfileUpdate = item.request_type === 'PROFILE_UPDATE';
+          return (
+            <div className="role-notice" key={item.id}>
+              <div>
+                <span className={`status ${isProfileUpdate ? 'info' : 'draft'}`} style={{ marginRight: '8px' }}>
+                  {isProfileUpdate ? 'PROFILE UPDATE' : 'NEW SIGNUP'}
+                </span>
+                <strong>{item.username}</strong>
+                {isProfileUpdate && item.profile_data ? (
+                  <span>
+                    {' · '}
+                    {[item.profile_data.full_name, item.profile_data.phone, item.profile_data.email || item.email, item.profile_data.address]
+                      .filter(Boolean)
+                      .join(' · ')}
+                  </span>
+                ) : (
+                  <span> · {item.email} · {item.requested_cost_centre}</span>
+                )}
+              </div>
+              <span className="button-row">
+                <button className="button primary small-button" disabled={busy} onClick={() => void review(item.id, 'APPROVE')}>Approve</button>
+                <button className="button secondary small-button" disabled={busy} onClick={() => void review(item.id, 'REJECT')}>Reject</button>
+              </span>
+            </div>
+          );
+        })
+      )}
+    </>}
+    {executive && activeTab === 'users' && <>
+      <h3 className="user-list-title">Cross-Company Access</h3><form className="form-grid" onSubmit={(event) => void addCrossCompany(event)}>
+        <label>Grant company access<select required value={availableCompanyId} onChange={(event) => setAvailableCompanyId(event.target.value)}><option value="">Select company</option>{crossAccess.available.map((item) => <option key={item.id} value={item.id}>{item.code || item.name} · {item.name}</option>)}</select></label>
+        <button className="button primary" disabled={busy}>Grant executive access</button>
+      </form>
+      <div className="table-scroll"><table><thead><tr><th>Accessible company</th><th>Role</th></tr></thead><tbody>{crossAccess.accessible.map((item) => <tr key={item.id}><td>{item.code} · {item.name}</td><td>{item.role}</td></tr>)}</tbody></table></div>
+    </>}
+    {!admin && !executive && <p className="muted">Company administrators manage accounts and permissions. You can view this role guidance but cannot change membership.</p>}
+    {editing && <div className="overlay"><section className="dialog" role="dialog" aria-modal="true">
+      <div className="dialog-heading"><div><p className="eyebrow">USER ACCESS</p><h2>{editing.username}</h2></div><button className="icon-button" onClick={() => setEditing(null)}>×</button></div>
+      <div className="form-grid">
+        <label>Staff Full Name<input value={[editing.first_name, editing.last_name].filter(Boolean).join(' ')} onChange={(event) => { const [first, ...rest] = event.target.value.split(/\s+/); setEditing({ ...editing, first_name: first || '', last_name: rest.join(' ') }); }} /></label>
+        <label>Phone Number (10 digits)<input type="tel" inputMode="numeric" maxLength={10} pattern="\d{10}" placeholder="10-digit mobile number" value={editing.phone || ''} onChange={(event) => setEditing({ ...editing, phone: sanitizePhone(event.target.value) })} /></label>
+        <label>Email ID<input type="email" value={editing.email} onChange={(event) => setEditing({ ...editing, email: event.target.value })} /></label>
+        <label>Address<input value={editing.address || ''} onChange={(event) => setEditing({ ...editing, address: event.target.value })} /></label>
+        <label>Role<select value={editing.role} onChange={(event) => {
+          const nextRole = event.target.value;
+          const updated = { ...editing, role: nextRole, cost_centre: nextRole === 'STAFF' ? (editing.cost_centre || company.cost_centres[0]?.code || 'HO') : null };
+          setEditing(updated);
+          if (nextRole === 'ADMIN' || nextRole === 'OWNER') setEditPermissions(ALL_MODULE_KEYS);
+        }}>{roleOptions.map((role) => <option key={role} value={role}>{role === 'OWNER' ? 'Owner / Admin (UNLIMITED)' : role}</option>)}</select></label>
+        <label>Cost Centre Lock<select disabled={editing.role !== 'STAFF'} value={editing.cost_centre || ''} onChange={(event) => setEditing({ ...editing, cost_centre: event.target.value })}><option value="">All centres</option>{company.cost_centres.map((centre) => <option key={centre.code} value={centre.code}>{centre.name} ({centre.code})</option>)}</select></label>
+        <label>Approval Limit ({company.currency})<input type="number" min="0" step="0.01" value={editing.approval_limit} onChange={(event) => setEditing({ ...editing, approval_limit: event.target.value })} /></label>
+      </div>
+      <h4>Permissions ({['ADMIN', 'OWNER'].includes(editing.role) ? 17 : editPermissions.length}/17)</h4>
+      <div className="permission-grid">{moduleLabels.map(([key, title]) => <label key={key}><input type="checkbox" disabled={['ADMIN', 'OWNER'].includes(editing.role)} checked={['ADMIN', 'OWNER'].includes(editing.role) || editPermissions.includes(key)} onChange={(event) => setEditPermissions((current) => event.target.checked ? [...current, key] : current.filter((value) => value !== key))} />{title}</label>)}</div>
+      <div className="dialog-actions"><button className="button secondary" onClick={() => setEditing(null)}>Cancel</button><button className="button primary" disabled={busy} onClick={() => void updateMember(editing, ['ADMIN', 'OWNER'].includes(editing.role) ? ALL_MODULE_KEYS : editPermissions)}>Save</button></div>
+    </section></div>}
+  </section>;
+}
+
+type FinancialYear = { id: number; start_date: string; end_date: string; is_locked: boolean };
+type AuditEntry = { date: string; actor: string; action: string; entity: string; entity_id: string; details: Record<string, unknown> };
+
+const AUDIT_MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+
+function formatAuditTimestamp(value: string): string {
+  const dt = new Date(value);
+  if (Number.isNaN(dt.getTime())) return value;
+  const day = String(dt.getDate()).padStart(2, '0');
+  const month = AUDIT_MONTHS[dt.getMonth()];
+  const year = dt.getFullYear();
+  const rawHours = dt.getHours();
+  const ampm = rawHours >= 12 ? 'PM' : 'AM';
+  const hours = String(rawHours % 12 || 12).padStart(2, '0');
+  const minutes = String(dt.getMinutes()).padStart(2, '0');
+  return `${day}-${month}-${year} ${hours}:${minutes} ${ampm}`;
+}
+
+function formatAuditDateOnly(value: string): string {
+  const parts = String(value || '').split('-');
+  if (parts.length !== 3) return value;
+  const monthIdx = Number(parts[1]) - 1;
+  if (monthIdx < 0 || monthIdx > 11) return value;
+  return `${parts[2]}-${AUDIT_MONTHS[monthIdx]}-${parts[0]}`;
+}
+
+function getAuditActionBadge(action: string): { label: string; tone: string } {
+  const upper = String(action || '').toUpperCase();
+  const label = upper.replace(/_/g, ' ');
+  if (upper.includes('POSTED') || upper.includes('RECONCILED')) return { label, tone: 'posted' };
+  if (upper.includes('DRAFT')) return { label, tone: 'draft' };
+  if (upper.includes('LOCKED') && !upper.includes('UNLOCKED')) return { label, tone: 'locked' };
+  if (upper.includes('UNLOCKED')) return { label, tone: 'open' };
+  if (upper.includes('UPDATED') || upper.includes('LIMITS')) return { label, tone: 'info' };
+  return { label, tone: 'neutral' };
+}
+
+function humanizeToken(value: string): string {
+  return String(value || '')
+    .replace(/_/g, ' ')
+    .toLowerCase()
+    .replace(/\b\w/g, (ch) => ch.toUpperCase());
+}
+
+function buildAuditDetailChips(
+  entry: AuditEntry,
+  currency: string,
+): { text: string; kind?: 'voucher' | 'amount' | 'default' }[] {
+  const details = entry.details || {};
+  const chips: { text: string; kind?: 'voucher' | 'amount' | 'default' }[] = [];
+  const moneyFmt = money(currency);
+
+  const voucherNo = String(details.voucher || details.number || '').trim();
+  const rawType = String(details.type || (voucherNo.includes('-') ? voucherNo.split('-')[0] : '')).trim();
+  if (rawType && entry.action !== 'PARTY_CREATED') {
+    chips.push({ text: rawType.toUpperCase(), kind: 'default' });
+  }
+  if (voucherNo) {
+    chips.push({ text: voucherNo.startsWith('#') ? voucherNo : `#${voucherNo}`, kind: 'voucher' });
+  }
+  if (details.entry_type) {
+    chips.push({ text: humanizeToken(String(details.entry_type)), kind: 'default' });
+  }
+  if (details.amount !== undefined && details.amount !== null && !Number.isNaN(Number(details.amount))) {
+    chips.push({ text: moneyFmt.format(Number(details.amount)), kind: 'amount' });
+  }
+  if (details.start_date && details.end_date) {
+    chips.push({
+      text: `${formatAuditDateOnly(String(details.start_date))} → ${formatAuditDateOnly(String(details.end_date))}`,
+      kind: 'default',
+    });
+  }
+  if (details.username) {
+    chips.push({ text: `User: ${String(details.username)}`, kind: 'default' });
+  }
+  if (details.role) {
+    chips.push({ text: `Role: ${String(details.role)}`, kind: 'default' });
+  }
+  if (typeof details.active === 'boolean') {
+    chips.push({ text: details.active ? 'Active' : 'Inactive', kind: 'default' });
+  }
+  if (details.utr_or_cheque) {
+    chips.push({ text: `UTR/Cheque: ${String(details.utr_or_cheque)}`, kind: 'voucher' });
+  }
+  if (details.sku) {
+    chips.push({ text: `SKU: ${String(details.sku)}`, kind: 'voucher' });
+  }
+  if (details.code) {
+    chips.push({ text: `BOM: ${String(details.code)}`, kind: 'voucher' });
+  }
+  if (entry.action === 'PARTY_CREATED' && details.type) {
+    chips.push({ text: humanizeToken(String(details.type)), kind: 'default' });
+  }
+  if (details.name) {
+    chips.push({ text: String(details.name), kind: 'default' });
+  }
+  if (details.status && !voucherNo) {
+    chips.push({ text: String(details.status), kind: 'default' });
+  } else if (details.status && voucherNo && String(details.status).toUpperCase() !== 'POSTED') {
+    chips.push({ text: String(details.status), kind: 'default' });
+  }
+
+  if (entry.action === 'APPROVAL_LIMITS_UPDATED') {
+    for (const [roleKey, limitVal] of Object.entries(details)) {
+      if (!Number.isNaN(Number(limitVal))) {
+        chips.push({ text: `${roleKey}: ${moneyFmt.format(Number(limitVal))}`, kind: 'amount' });
+      }
+    }
+  }
+
+  if (chips.length === 0) {
+    for (const [k, v] of Object.entries(details)) {
+      if (v !== undefined && v !== null && String(v).trim() !== '') {
+        chips.push({ text: `${humanizeToken(k)}: ${String(v)}`, kind: 'default' });
+      }
+    }
+  }
+  return chips;
+}
+
+export function CompanyGovernancePanel({ company, onMessage, refreshTrigger = 0 }: { company: CompanyDetails; onMessage: (value: string) => void; refreshTrigger?: number }) {
+  const [years, setYears] = useState<FinancialYear[]>([]);
+  const [audit, setAudit] = useState<AuditEntry[]>([]);
+  const [auditSearch, setAuditSearch] = useState('');
+  const [expandedAudit, setExpandedAudit] = useState<Record<number, boolean>>({});
+  const [form, setForm] = useState({ start_date: '', end_date: '', is_locked: true });
+  const [error, setError] = useState('');
+  const [busy, setBusy] = useState(false);
+  const canManage = ['ADMIN', 'CA'].includes(company.role || '');
+  const refresh = async () => {
+    const [yearRows, auditRows] = await Promise.all([
+      request<FinancialYear[]>(`/companies/${company.id}/financial-years/`),
+      request<AuditEntry[]>(`/companies/${company.id}/audit-trail/`),
+    ]);
+    setYears(yearRows);
+    setAudit(auditRows);
+  };
+  useEffect(() => {
+    void refresh().catch((reason: unknown) => setError(reason instanceof Error ? reason.message : 'Could not load company governance.'));
+  }, [company.id, refreshTrigger]);
+  const savePeriod = async (event: FormEvent) => {
+    event.preventDefault();
+    setBusy(true);
+    try {
+      await request(`/companies/${company.id}/financial-years/`, { method: 'POST', body: JSON.stringify(form) });
+      await refresh();
+      onMessage(`Financial year ${form.is_locked ? 'locked' : 'unlocked'}.`);
+    } catch (reason) { setError(reason instanceof Error ? reason.message : 'Could not save financial year.'); }
+    finally { setBusy(false); }
+  };
+  const toggle = async (year: FinancialYear) => {
+    setBusy(true);
+    try {
+      await request(`/companies/${company.id}/financial-years/`, {
+        method: 'POST', body: JSON.stringify({ start_date: year.start_date, end_date: year.end_date, is_locked: !year.is_locked }),
+      });
+      await refresh();
+    } catch (reason) { setError(reason instanceof Error ? reason.message : 'Could not update financial year.'); }
+    finally { setBusy(false); }
+  };
+
+  const query = auditSearch.trim().toLowerCase();
+  const filteredAudit = query
+    ? audit.filter((entry) => {
+        const chipsText = buildAuditDetailChips(entry, company.currency).map((c) => c.text).join(' ').toLowerCase();
+        const rawText = JSON.stringify(entry.details || {}).toLowerCase();
+        return (
+          entry.actor.toLowerCase().includes(query)
+          || entry.action.toLowerCase().includes(query)
+          || entry.action.replace(/_/g, ' ').toLowerCase().includes(query)
+          || entry.entity.toLowerCase().includes(query)
+          || entry.entity_id.toLowerCase().includes(query)
+          || chipsText.includes(query)
+          || rawText.includes(query)
+        );
+      })
+    : audit;
+
+  return <section className="panel">
+    <div className="panel-heading"><div><h3>Financial Year Period Lock &amp; Audit Trail</h3><p>Locked periods reject backdated vouchers; all changes are recorded.</p></div><span className="count-chip">{audit.length} audit events</span></div>
+    {error && <div className="error-box">{error}</div>}
+    {canManage && <form className="form-grid" onSubmit={(event) => void savePeriod(event)}>
+      <label>Start date<input type="date" required value={form.start_date} onChange={(event) => setForm({ ...form, start_date: event.target.value })} /></label>
+      <label>End date<input type="date" required value={form.end_date} onChange={(event) => setForm({ ...form, end_date: event.target.value })} /></label>
+      <div className="form-actions">
+        <label className="check-inline">
+          <input type="checkbox" checked={form.is_locked} onChange={(event) => setForm({ ...form, is_locked: event.target.checked })} />
+          <span>Lock this period</span>
+        </label>
+        <button className="button primary" disabled={busy}>{busy ? 'Saving…' : 'Save financial year'}</button>
+      </div>
+    </form>}
+    <h4>Financial years</h4>{years.length === 0 ? <PanelEmpty text="No financial year period locks configured." /> : <div className="table-scroll"><table><thead><tr><th>Start</th><th>End</th><th>Status</th><th>Action</th></tr></thead><tbody>{years.map((year) => <tr key={year.id}><td>{formatAuditDateOnly(year.start_date)}</td><td>{formatAuditDateOnly(year.end_date)}</td><td><span className={`status ${year.is_locked ? 'locked' : 'open'}`}>{year.is_locked ? 'Locked' : 'Open'}</span></td><td>{canManage && <button className="button secondary small-button" disabled={busy} onClick={() => void toggle(year)}>{year.is_locked ? 'Unlock' : 'Lock'}</button>}</td></tr>)}</tbody></table></div>}
+
+    <div className="audit-toolbar">
+      <h4>
+        <ShieldCheck size={16} color="#0284c7" />
+        <span>Audit Trail</span>
+        <span className="count-chip">{filteredAudit.length}{query ? ` of ${audit.length}` : ''}</span>
+      </h4>
+      <div className="audit-search-wrap">
+        <Search size={14} />
+        <input
+          type="search"
+          className="audit-search-input"
+          value={auditSearch}
+          onChange={(event) => setAuditSearch(event.target.value)}
+          placeholder="Search by Actor, Action, or Voucher #..."
+          aria-label="Filter audit trail by actor, action, or voucher number"
+        />
+      </div>
+    </div>
+
+    {filteredAudit.length === 0 ? (
+      <PanelEmpty text={audit.length === 0 ? 'No audit events recorded.' : 'No audit events match your search.'} />
+    ) : (
+      <div className="table-scroll">
+        <table>
+          <thead>
+            <tr>
+              <th>Timestamp</th>
+              <th>Actor</th>
+              <th>Action</th>
+              <th>Entity</th>
+              <th>Details</th>
+            </tr>
+          </thead>
+          <tbody>
+            {filteredAudit.map((entry, index) => {
+              const badge = getAuditActionBadge(entry.action);
+              const chips = buildAuditDetailChips(entry, company.currency);
+              const isExpanded = Boolean(expandedAudit[index]);
+              return (
+                <tr key={`${entry.entity}-${entry.entity_id}-${index}`}>
+                  <td style={{ fontWeight: 600, color: '#334155' }}>{formatAuditTimestamp(entry.date)}</td>
+                  <td style={{ fontWeight: 600, color: '#0f172a' }}>{entry.actor}</td>
+                  <td><span className={`status ${badge.tone}`}>{badge.label}</span></td>
+                  <td>
+                    <span className="audit-chip">{entry.entity} #{entry.entity_id}</span>
+                  </td>
+                  <td className="audit-details-cell">
+                    <div className="audit-summary-row">
+                      <div className="audit-summary-badges">
+                        {chips.map((chip, chipIdx) => (
+                          <span key={chipIdx} className={`audit-chip ${chip.kind && chip.kind !== 'default' ? chip.kind : ''}`}>
+                            {chip.text}
+                          </span>
+                        ))}
+                      </div>
+                      <button
+                        type="button"
+                        className="audit-json-toggle"
+                        onClick={() => setExpandedAudit((prev) => ({ ...prev, [index]: !prev[index] }))}
+                        title="Toggle raw JSON payload"
+                      >
+                        <Code2 size={11} style={{ verticalAlign: 'middle', marginRight: '3px' }} />
+                        {isExpanded ? 'Hide JSON' : 'JSON'}
+                      </button>
+                    </div>
+                    {isExpanded && (
+                      <pre className="audit-json-pre">{JSON.stringify(entry.details, null, 2)}</pre>
+                    )}
+                  </td>
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
+      </div>
+    )}
+  </section>;
+}

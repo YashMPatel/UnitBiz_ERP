@@ -1,0 +1,2605 @@
+import json
+from datetime import date
+from decimal import Decimal, InvalidOperation
+
+from django.contrib.auth import authenticate, get_user_model
+from django.contrib.auth.hashers import make_password
+from django.contrib.auth.password_validation import validate_password
+from django.core.validators import validate_email
+from django.utils.crypto import get_random_string
+from django.utils import timezone
+from django.core.exceptions import PermissionDenied, ValidationError
+from django.db import transaction
+from django.db.models import Sum, Q
+from django.apps import apps
+from django.db.utils import IntegrityError
+from django.http import HttpResponse, JsonResponse
+from django.core import serializers
+from django.forms.models import model_to_dict
+from django.views.decorators.csrf import csrf_exempt
+from rest_framework.decorators import api_view, permission_classes
+from rest_framework.exceptions import ParseError
+from rest_framework.permissions import AllowAny, IsAuthenticated
+from rest_framework_simplejwt.tokens import RefreshToken
+
+from .models import (
+    Account, AuditLog, BankReconciliation, BillOfMaterials, BOMLine, CapitalContribution,
+    Company, CompanyPartner, CostCentre, FinancialYear, FixedAsset, GLEntry, InventoryItem, InventoryLot, Membership,
+    Party, PayrollLine, PayrollRun, PendingSignup, ProductionMaterial,
+    ProductionOrder, StockMovement, Voucher, VoucherLine, VoucherLotAllocation,
+)
+from .services import create_draft, ledger_totals, post_voucher, reject_voucher
+
+MODULE_PERMISSIONS = {
+    "approvals", "petty_cash", "selling", "buying", "customers", "suppliers",
+    "returns", "stock", "stock_ledger", "production", "payments", "capital",
+    "ledger", "reports", "tax", "users", "settings",
+}
+DEFAULT_CHART = [
+    ("1000", "Bank", "ASSET", True), ("1010", "Cash-in-Hand", "ASSET", True),
+    ("1100", "Accounts Receivable", "ASSET", False), ("1200", "Inventory", "ASSET", False),
+    ("1300", "Input Tax Credit", "ASSET", False), ("1400", "Staff Advances", "ASSET", False),
+    ("1500", "Fixed Assets", "ASSET", False),
+    ("2000", "Loans Payable", "LIABILITY", False), ("2100", "Accounts Payable", "LIABILITY", False),
+    ("2200", "GST / HST Payable", "LIABILITY", False), ("3000", "Partner Capital", "EQUITY", False),
+    ("2210", "CGST Payable", "LIABILITY", False), ("2220", "SGST Payable", "LIABILITY", False),
+    ("2230", "IGST Payable", "LIABILITY", False),
+    ("1310", "CGST Input Tax Credit", "ASSET", False), ("1320", "SGST Input Tax Credit", "ASSET", False),
+    ("1330", "IGST Input Tax Credit", "ASSET", False),
+    ("4000", "Sales", "INCOME", False), ("4100", "Sales Returns", "INCOME", False),
+    ("5000", "Purchases", "EXPENSE", False), ("5100", "Operating Expenses", "EXPENSE", False),
+    ("5200", "Salaries & Wages", "EXPENSE", False), ("5300", "Cost of Goods Sold", "EXPENSE", False),
+]
+
+
+def _json(request):
+    try:
+        return json.loads(request.body or "{}")
+    except json.JSONDecodeError as exc:
+        raise ParseError("Request body must be valid JSON.") from exc
+
+
+def _error(exc):
+    if isinstance(exc, PermissionDenied):
+        return JsonResponse({"error": str(exc)}, status=403)
+    if isinstance(exc, ValidationError):
+        message = exc.messages[0] if exc.messages else str(exc)
+        return JsonResponse({"error": message}, status=400)
+    raise exc
+
+
+def _membership(user, company_id):
+    return Membership.objects.select_related("company", "default_cost_centre").get(
+        user=user, company_id=company_id, active=True
+    )
+
+
+def _cost_centre_for(membership, code):
+    if membership.role == Membership.Role.STAFF:
+        if not membership.default_cost_centre_id:
+            raise ValidationError("Staff membership has no assigned cost centre.")
+        return membership.default_cost_centre
+    try:
+        return CostCentre.objects.get(company=membership.company, code=code)
+    except CostCentre.DoesNotExist as exc:
+        raise ValidationError("Select a cost centre from this company.") from exc
+
+
+def _account(company, code):
+    try:
+        return Account.objects.get(company=company, code=code, active=True)
+    except Account.DoesNotExist as exc:
+        raise ValidationError(f"Company chart of accounts is missing active account {code}.") from exc
+
+
+def _validate_phone(value):
+    phone = str(value or "").strip()
+    if phone and (len(phone) != 10 or not phone.isdigit()):
+        raise ValidationError("Phone number must be exactly 10 numeric digits.")
+    return phone
+
+
+def _has_module_access(membership, module):
+    if membership.role in {Membership.Role.ADMIN, Membership.Role.OWNER}:
+        return True
+    if membership.permissions:
+        return module in membership.permissions
+    if membership.role in {Membership.Role.ACCOUNTANT, Membership.Role.CA}:
+        return module not in {"users", "settings"}
+    if membership.role == Membership.Role.STAFF:
+        return module in {
+            "petty_cash", "selling", "buying", "customers", "suppliers",
+            "returns", "stock", "stock_ledger", "production",
+        }
+    return module in {"approvals", "ledger", "reports", "tax", "users"}
+
+
+@csrf_exempt
+@api_view(["POST"])
+@permission_classes([AllowAny])
+def login(request):
+    payload = _json(request)
+    identifier = str(payload.get("username", "")).strip()
+    user_model = get_user_model()
+    user = user_model.objects.filter(email__iexact=identifier).first() if "@" in identifier else None
+    user = authenticate(request, username=(user.username if user else identifier), password=payload.get("password", ""))
+    if not user:
+        return JsonResponse({"error": "Invalid username/email or password."}, status=400)
+    refresh = RefreshToken.for_user(user)
+    memberships = Membership.objects.filter(user=user, active=True).select_related("company", "default_cost_centre")
+    return JsonResponse({
+        "access": str(refresh.access_token),
+        "refresh": str(refresh),
+        "user": {
+            "id": user.id, "username": user.username, "email": user.email,
+            "first_name": user.first_name, "last_name": user.last_name,
+            "companies": [{
+                "id": m.company_id, "role": m.role,
+                "default_cost_centre": m.default_cost_centre.code if m.default_cost_centre else None,
+                "permissions": m.permissions,
+            } for m in memberships],
+        },
+    })
+
+
+@api_view(["GET", "PUT"])
+@permission_classes([IsAuthenticated])
+def user_profile(request):
+    try:
+        company_id = request.query_params.get("company_id")
+        membership = None
+        if company_id:
+            membership = _membership(request.user, company_id)
+        else:
+            membership = Membership.objects.select_related("company", "default_cost_centre").filter(
+                user=request.user, active=True
+            ).first()
+
+        if request.method == "GET":
+            pending_req = None
+            if membership:
+                pending_obj = PendingSignup.objects.filter(
+                    company=membership.company,
+                    username=request.user.username,
+                    request_type=PendingSignup.RequestType.PROFILE_UPDATE,
+                    status=PendingSignup.Status.PENDING,
+                ).order_by("-created_at").first()
+                if pending_obj:
+                    pending_req = pending_obj.profile_data
+            full_name = f"{request.user.first_name} {request.user.last_name}".strip()
+            return JsonResponse({
+                "id": request.user.id,
+                "username": request.user.username,
+                "first_name": request.user.first_name,
+                "last_name": request.user.last_name,
+                "full_name": full_name,
+                "email": request.user.email,
+                "phone": membership.phone_number if membership else "",
+                "address": membership.address if membership else "",
+                "role": membership.role if membership else "",
+                "pending_profile_update": pending_req,
+            })
+
+        payload = _json(request)
+        full_name = str(payload.get("full_name", "")).strip()
+        if full_name:
+            parts = full_name.split(maxsplit=1)
+            first_name = parts[0]
+            last_name = parts[1] if len(parts) > 1 else ""
+        else:
+            first_name = str(payload.get("first_name", request.user.first_name)).strip()
+            last_name = str(payload.get("last_name", request.user.last_name)).strip()
+            full_name = f"{first_name} {last_name}".strip()
+        email = str(payload.get("email", request.user.email)).strip()
+        phone = _validate_phone(payload.get("phone", membership.phone_number if membership else ""))
+        address = str(payload.get("address", membership.address if membership else "")).strip()
+        if email:
+            try:
+                validate_email(email)
+            except ValidationError as exc:
+                raise ValidationError("Enter a valid email address.") from exc
+        if len(address) > 300:
+            raise ValidationError("Address must be 300 characters or fewer.")
+
+        is_admin_actor = bool(
+            request.user.is_superuser
+            or (membership and membership.role in {Membership.Role.ADMIN, Membership.Role.OWNER})
+        )
+        if is_admin_actor or not membership:
+            request.user.first_name = first_name
+            request.user.last_name = last_name
+            if email:
+                request.user.email = email
+            request.user.save(update_fields=["first_name", "last_name", "email"])
+            if membership:
+                Membership.objects.filter(user=request.user, active=True).update(
+                    phone_number=phone, address=address,
+                )
+                AuditLog.objects.create(
+                    company=membership.company, actor=request.user, action="PROFILE_UPDATED",
+                    entity_type="Membership", entity_id=str(membership.pk),
+                    details={"username": request.user.username, "full_name": full_name, "email": email},
+                )
+            return JsonResponse({
+                "pending_approval": False,
+                "message": "Profile updated successfully.",
+                "profile": {
+                    "first_name": first_name, "last_name": last_name, "full_name": full_name,
+                    "email": request.user.email, "phone": phone, "address": address,
+                },
+            })
+
+        PendingSignup.objects.filter(
+            company=membership.company,
+            username=request.user.username,
+            request_type=PendingSignup.RequestType.PROFILE_UPDATE,
+            status=PendingSignup.Status.PENDING,
+        ).delete()
+        PendingSignup.objects.create(
+            company=membership.company,
+            username=request.user.username,
+            email=email or request.user.email or f"{request.user.username}@example.com",
+            password_hash="",
+            requested_role=membership.role,
+            requested_cost_centre=membership.default_cost_centre,
+            request_type=PendingSignup.RequestType.PROFILE_UPDATE,
+            profile_data={
+                "user_id": request.user.id,
+                "full_name": full_name,
+                "first_name": first_name,
+                "last_name": last_name,
+                "phone": phone,
+                "email": email,
+                "address": address,
+            },
+        )
+        AuditLog.objects.create(
+            company=membership.company, actor=request.user, action="PROFILE_UPDATE_REQUESTED",
+            entity_type="Membership", entity_id=str(membership.pk),
+            details={"username": request.user.username, "full_name": full_name},
+        )
+        return JsonResponse({
+            "pending_approval": True,
+            "message": "Profile changes queued in Pending Signups / Profile Updates for Admin approval.",
+        })
+    except Membership.DoesNotExist:
+        return _error(PermissionDenied("You do not have access to this company."))
+    except ValidationError as exc:
+        return _error(exc)
+
+
+@api_view(["POST"])
+@permission_classes([IsAuthenticated])
+def change_password(request):
+    try:
+        payload = _json(request)
+        current_password = str(payload.get("current_password", ""))
+        new_password = str(payload.get("new_password", ""))
+        if not current_password or not new_password:
+            raise ValidationError("Enter both your current password and a new password.")
+        if not request.user.check_password(current_password):
+            raise ValidationError("Current password is incorrect.")
+        validate_password(new_password, request.user)
+        request.user.set_password(new_password)
+        request.user.save(update_fields=["password"])
+        return JsonResponse({"message": "Password changed successfully."})
+    except ValidationError as exc:
+        return _error(exc)
+
+
+@csrf_exempt
+@api_view(["POST"])
+@permission_classes([AllowAny])
+def signup(request):
+    payload = _json(request)
+    user_model = get_user_model()
+    username = str(payload.get("username", "")).strip()
+    email = str(payload.get("email", "")).strip()
+    password = str(payload.get("password", ""))
+    name = str(payload.get("name", "")).strip()
+    if not username or not email or not name:
+        return JsonResponse({"error": "Admin username, email, and company name are required."}, status=400)
+    if user_model.objects.filter(username__iexact=username).exists():
+        return JsonResponse({"error": "That username is already in use."}, status=400)
+    if user_model.objects.filter(email__iexact=email).exists():
+        return JsonResponse({"error": "That email is already in use."}, status=400)
+    user = user_model(username=username, email=email, is_active=True)
+    try:
+        validate_password(password, user)
+        currency = payload["currency"]
+        regime = payload["tax_regime"]
+        if currency not in Company.Currency.values or regime not in Company.TaxRegime.values:
+            raise ValidationError("Select a supported currency and tax regime.")
+        if (currency == "INR") != (regime == "GST"):
+            raise ValidationError("INR companies use GST; CAD and USD companies use HST / VAT.")
+        fy_start_month = int(payload["fy_start_month"])
+        if not 1 <= fy_start_month <= 12:
+            raise ValidationError("Financial year start month must be between 1 and 12.")
+        with transaction.atomic():
+            company_code = str(payload.get("code", "")).strip().upper() or None
+            if company_code and (len(company_code) > 8 or not company_code.isalnum()):
+                raise ValidationError("Company code must contain at most 8 letters or numbers.")
+            if company_code and Company.objects.filter(code=company_code).exists():
+                raise ValidationError("That company code is already in use.")
+            user.set_password(password)
+            user.save()
+            company = Company.objects.create(
+                code=company_code,
+                name=name, country=payload["country"], currency=currency,
+                numbering_format=payload["numbering_format"], tax_regime=regime,
+                fy_start_month=fy_start_month,
+            )
+            Membership.objects.create(user=user, company=company, role=Membership.Role.ADMIN)
+            for code, centre_name in [("HO", "Head Office"), ("TRADING", "Trading"), ("FACTORY", "Factory")]:
+                CostCentre.objects.create(company=company, code=code, name=centre_name)
+            for code, account_name, account_type, is_cash_bank in DEFAULT_CHART:
+                Account.objects.create(
+                    company=company, code=code, name=account_name,
+                    account_type=account_type, is_cash_or_bank=is_cash_bank,
+                )
+        return JsonResponse({"message": "Company created with a clean 0.00 opening balance. Sign in to continue."}, status=201)
+    except (KeyError, ValueError, ValidationError) as exc:
+        return _error(exc if isinstance(exc, ValidationError) else ValidationError("Company details are invalid or incomplete."))
+
+
+@csrf_exempt
+@api_view(["POST"])
+@permission_classes([AllowAny])
+def request_company_access(request):
+    payload = _json(request)
+    company_code = str(payload.get("company_code", "")).strip().upper()
+    username = str(payload.get("username", "")).strip()
+    email = str(payload.get("email", "")).strip()
+    password = str(payload.get("password", ""))
+    centre_code = str(payload.get("cost_centre", "")).strip().upper()
+    if not company_code or not username or not email or not password or not centre_code:
+        return _error(ValidationError("Company code, username, email, password, and cost centre are required."))
+    try:
+        validate_email(email)
+        company = Company.objects.get(code=company_code)
+        centre = CostCentre.objects.get(company=company, code=centre_code)
+        user_model = get_user_model()
+        candidate = user_model(username=username, email=email)
+        validate_password(password, candidate)
+        if user_model.objects.filter(username__iexact=username).exists():
+            raise ValidationError("That user ID is already registered.")
+        if user_model.objects.filter(email__iexact=email).exists():
+            raise ValidationError("That email is already registered.")
+        if PendingSignup.objects.filter(company=company, username__iexact=username, status=PendingSignup.Status.PENDING).exists():
+            raise ValidationError("A signup request for that user ID is already pending.")
+        signup = PendingSignup.objects.create(
+            company=company, username=username, email=email, password_hash=make_password(password),
+            requested_role=Membership.Role.STAFF, requested_cost_centre=centre,
+        )
+        return JsonResponse({"id": signup.id, "message": "Request submitted for company Admin approval."}, status=201)
+    except Company.DoesNotExist as exc:
+        return _error(ValidationError("Company code was not found. Ask the administrator for the exact company code."))
+    except CostCentre.DoesNotExist as exc:
+        return _error(ValidationError("Select a cost centre available in the requested company."))
+    except ValidationError as exc:
+        return _error(exc)
+
+
+@api_view(["GET", "POST"])
+@permission_classes([IsAuthenticated])
+def companies(request):
+    if request.method == "GET":
+        memberships = Membership.objects.filter(user=request.user, active=True).select_related("company")
+        return JsonResponse([{
+            "id": m.company_id, "code": m.company.code, "name": m.company.name, "country": m.company.country,
+            "currency": m.company.currency, "tax_regime": m.company.tax_regime, "role": m.role,
+            "permissions": m.permissions,
+        } for m in memberships], safe=False)
+    try:
+        payload = _json(request)
+        if not (request.user.is_superuser or request.user.is_staff or Membership.objects.filter(
+            user=request.user, role=Membership.Role.ADMIN, active=True
+        ).exists()):
+            return JsonResponse({"error": "Only an administrator can create a company."}, status=403)
+        with transaction.atomic():
+            company_code = str(payload.get("code", "")).strip().upper() or None
+            if company_code and (len(company_code) > 8 or not company_code.isalnum()):
+                raise ValidationError("Company code must contain at most 8 letters or numbers.")
+            if company_code and Company.objects.filter(code=company_code).exists():
+                raise ValidationError("That company code is already in use.")
+            if payload["currency"] not in Company.Currency.values or payload["tax_regime"] not in Company.TaxRegime.values:
+                raise ValidationError("Select a supported currency and tax regime.")
+            if (payload["currency"] == "INR") != (payload["tax_regime"] == "GST"):
+                raise ValidationError("INR companies use GST; CAD and USD companies use HST / VAT.")
+            fy_start_month = int(payload["fy_start_month"])
+            if not 1 <= fy_start_month <= 12:
+                raise ValidationError("Financial year start month must be between 1 and 12.")
+            company = Company.objects.create(
+                code=company_code,
+                name=payload["name"].strip(), country=payload["country"],
+                currency=payload["currency"], numbering_format=payload["numbering_format"],
+                tax_regime=payload["tax_regime"], fy_start_month=fy_start_month,
+            )
+            for code, name in [("HO", "Head Office"), ("TRADING", "Trading"), ("FACTORY", "Factory")]:
+                CostCentre.objects.create(company=company, code=code, name=name)
+            Membership.objects.create(user=request.user, company=company, role=Membership.Role.ADMIN)
+            for code, name, kind, is_bank in DEFAULT_CHART:
+                Account.objects.create(company=company, code=code, name=name, account_type=kind, is_cash_or_bank=is_bank)
+        return JsonResponse({
+            "id": company.id, "code": company.code, "name": company.name,
+            "country": company.country, "currency": company.currency,
+            "tax_regime": company.tax_regime, "role": Membership.Role.ADMIN,
+        }, status=201)
+    except (KeyError, ValueError, ValidationError) as exc:
+        return _error(ValidationError("Company details are invalid or incomplete."))
+
+
+@api_view(["GET"])
+@permission_classes([IsAuthenticated])
+def company_detail(request, company_id):
+    try:
+        membership = _membership(request.user, company_id)
+        if membership.role == Membership.Role.STAFF:
+            totals = GLEntry.objects.filter(
+                company=membership.company, voucher__created_by=request.user,
+                cost_centre=membership.default_cost_centre,
+            ).aggregate(debit=Sum("debit"), credit=Sum("credit"))
+            debit, credit = totals["debit"] or Decimal("0.00"), totals["credit"] or Decimal("0.00")
+            totals = {"debit": debit, "credit": credit, "variance": debit - credit}
+        elif not (_has_module_access(membership, "ledger") or _has_module_access(membership, "reports")):
+            totals = GLEntry.objects.filter(company=membership.company, voucher__created_by=request.user).aggregate(
+                debit=Sum("debit"), credit=Sum("credit")
+            )
+            debit, credit = totals["debit"] or Decimal("0.00"), totals["credit"] or Decimal("0.00")
+            totals = {"debit": debit, "credit": credit, "variance": debit - credit}
+        else:
+            totals = ledger_totals(membership.company)
+        return JsonResponse({
+            "id": membership.company_id, "code": membership.company.code, "name": membership.company.name,
+            "currency": membership.company.currency, "tax_regime": membership.company.tax_regime,
+            "fy_start_month": membership.company.fy_start_month,
+            "role": membership.role,
+            "permissions": membership.permissions,
+            "default_cost_centre": membership.default_cost_centre.code if membership.default_cost_centre else None,
+            "cost_centres": list(membership.company.cost_centres.values("id", "code", "name")),
+            "accounts": list(membership.company.accounts.filter(active=True).values(
+                "code", "name", "account_type", "is_cash_or_bank"
+            )),
+            "permissions": membership.permissions,
+            "ledger": {key: str(value) for key, value in totals.items()},
+        })
+    except Membership.DoesNotExist as exc:
+        return _error(PermissionDenied("You do not have access to this company."))
+
+
+@api_view(["GET", "POST"])
+@permission_classes([IsAuthenticated])
+def vouchers(request, company_id):
+    try:
+        membership = _membership(request.user, company_id)
+        if request.method == "GET":
+            result = Voucher.objects.filter(company=membership.company)
+            if membership.role == Membership.Role.STAFF:
+                result = result.filter(created_by=request.user, cost_centre=membership.default_cost_centre)
+            elif membership.role not in {Membership.Role.ADMIN, Membership.Role.OWNER}:
+                permitted_types = [
+                    voucher_type for voucher_type, module in {
+                        "CAP": "capital", "PAY": "payments", "REC": "payments", "JRN": "ledger",
+                        "SAL": "selling", "PUR": "buying", "INV": "stock", "EXP": "petty_cash", "RET": "returns",
+                    }.items() if _has_module_access(membership, module)
+                ]
+                result = result.filter(
+                    Q(voucher_type__in=permitted_types)
+                    | (Q(status=Voucher.Status.DRAFT) if _has_module_access(membership, "approvals") else Q(pk__in=[]))
+                )
+            return JsonResponse([{
+                "id": v.id, "number": v.number, "type": v.voucher_type,
+                "date": v.voucher_date.isoformat(), "status": v.status,
+                "narration": v.narration, "cost_centre": v.cost_centre.code,
+                "party_id": v.party_id,
+                "party": v.party.name if v.party_id else "",
+                "party_tax_id": v.party.tax_id if v.party_id else "",
+                "gross": str(v.gross_amount), "base": str(v.base_amount),
+                "tax": str(v.tax_amount), "other_cuts": str(v.other_cuts),
+                "payment_status": v.payment_status, "utr_or_cheque": v.utr_or_cheque,
+                "cleared_date": v.cleared_date.isoformat() if v.cleared_date else None,
+                "metadata": v.metadata or {},
+                "created_by": v.created_by.username if v.created_by_id else "",
+                "approved_by": v.approved_by.username if v.approved_by_id else "",
+                "lines": [{
+                    "account_code": ln.account.code, "account_name": ln.account.name,
+                    "debit": str(ln.debit), "credit": str(ln.credit), "description": ln.description,
+                } for ln in v.lines.all()],
+            } for v in result.select_related("cost_centre", "party", "created_by", "approved_by").prefetch_related("lines__account")], safe=False)
+        payload = _json(request)
+        module_by_voucher = {
+            "CAP": "capital", "PAY": "payments", "REC": "payments", "JRN": "ledger",
+            "SAL": "selling", "PUR": "buying", "INV": "stock", "EXP": "petty_cash", "RET": "returns",
+        }
+        v_type = payload.get("voucher_type")
+        meta = payload.get("metadata") or {}
+        is_contra = bool(meta.get("is_contra"))
+        is_treasury_rec = meta.get("treasury_kind") == "SCRAP_INCOME"
+        module_key = module_by_voucher.get(v_type)
+        has_access = bool(module_key and _has_module_access(membership, module_key))
+        if ((v_type == "PAY" and is_contra) or (v_type == "REC" and is_treasury_rec)) and _has_module_access(membership, "petty_cash"):
+            has_access = True
+        if not has_access:
+            raise PermissionDenied("Your role does not have permission to create this voucher type.")
+        cost_centre = _cost_centre_for(membership, payload.get("cost_centre", "HO"))
+        party = None
+        if payload.get("party_id"):
+            party = Party.objects.get(company=membership.company, pk=payload["party_id"], active=True)
+        idempotency_ref = payload.get("reference") or request.headers.get("Idempotency-Key") or None
+        voucher = create_draft(
+            company=membership.company, actor=request.user,
+            voucher_type=payload["voucher_type"], voucher_date=date.fromisoformat(payload["date"]),
+            cost_centre=cost_centre, narration=payload.get("narration", ""),
+            lines=payload["lines"], reference=idempotency_ref,
+            metadata=payload.get("metadata", {}), party=party,
+            gross_amount=payload.get("gross_amount", 0), base_amount=payload.get("base_amount", 0),
+            tax_amount=payload.get("tax_amount", 0), other_cuts=payload.get("other_cuts", 0),
+            payment_status=payload.get("payment_status", "UNPAID"),
+            utr_or_cheque=payload.get("utr_or_cheque", ""),
+            cleared_date=date.fromisoformat(payload["cleared_date"]) if payload.get("cleared_date") else None,
+            lot_allocations=payload.get("lot_allocations", []),
+        )
+        return JsonResponse({"id": voucher.id, "number": voucher.number, "status": voucher.status}, status=201)
+    except (Membership.DoesNotExist, CostCentre.DoesNotExist, Party.DoesNotExist, KeyError, ValueError, ValidationError, PermissionDenied) as exc:
+        return _error(exc if isinstance(exc, (ValidationError, PermissionDenied)) else ValidationError(str(exc)))
+
+
+@api_view(["POST"])
+@permission_classes([IsAuthenticated])
+def approve_voucher(request, voucher_id):
+    try:
+        voucher = Voucher.objects.get(pk=voucher_id)
+        membership = _membership(request.user, voucher.company_id)
+        if not _has_module_access(membership, "approvals"):
+            return _error(PermissionDenied("Your role does not have Maker-Checker approval access."))
+        posted = post_voucher(voucher_id=voucher_id, actor=request.user)
+        return JsonResponse({"id": posted.id, "number": posted.number, "status": posted.status})
+    except Voucher.DoesNotExist:
+        return JsonResponse({"error": "Voucher not found."}, status=404)
+    except (Membership.DoesNotExist, ValidationError, PermissionDenied) as exc:
+        return _error(exc if isinstance(exc, (ValidationError, PermissionDenied)) else PermissionDenied("You do not have access to this company."))
+
+
+@api_view(["POST"])
+@permission_classes([IsAuthenticated])
+def reject_voucher_view(request, voucher_id):
+    try:
+        voucher = Voucher.objects.get(pk=voucher_id)
+        membership = _membership(request.user, voucher.company_id)
+        if not _has_module_access(membership, "approvals"):
+            return _error(PermissionDenied("Your role does not have Maker-Checker approval access."))
+        rejected = reject_voucher(voucher_id=voucher_id, actor=request.user)
+        return JsonResponse({"id": rejected.id, "number": rejected.number, "status": rejected.status})
+    except Voucher.DoesNotExist:
+        return JsonResponse({"error": "Voucher not found."}, status=404)
+    except (Membership.DoesNotExist, ValidationError, PermissionDenied) as exc:
+        return _error(exc if isinstance(exc, (ValidationError, PermissionDenied)) else PermissionDenied("You do not have access to this company."))
+
+
+@api_view(["GET"])
+@permission_classes([IsAuthenticated])
+def ledger_entries(request, company_id):
+    try:
+        membership = _membership(request.user, company_id)
+        if not _has_module_access(membership, "ledger"):
+            return _error(PermissionDenied("Your role does not have General Ledger access."))
+        entries = GLEntry.objects.filter(company=membership.company).select_related("account", "cost_centre", "voucher")
+        if membership.role == Membership.Role.STAFF:
+            entries = entries.filter(voucher__created_by=request.user, cost_centre=membership.default_cost_centre)
+        centre = request.query_params.get("cost_centre")
+        if centre and membership.role != Membership.Role.STAFF:
+            entries = entries.filter(cost_centre__code=centre)
+        date_from, date_to = request.query_params.get("from"), request.query_params.get("to")
+        if date_from:
+            entries = entries.filter(voucher__voucher_date__gte=date.fromisoformat(date_from))
+        if date_to:
+            entries = entries.filter(voucher__voucher_date__lte=date.fromisoformat(date_to))
+        folder = request.query_params.get("folder", "ALL").upper()
+        if folder == "DEBTORS":
+            entries = entries.filter(account__code__startswith="1100")
+        elif folder == "CREDITORS":
+            entries = entries.filter(account__code__startswith="2100")
+        elif folder == "WORKERS":
+            entries = entries.filter(voucher__party__party_type=Party.PartyType.WORKER)
+        elif folder == "EXPENSES_TAX":
+            entries = entries.filter(
+                Q(account__account_type=Account.AccountType.EXPENSE)
+                | Q(account__code__startswith="13")
+                | Q(account__code__startswith="22")
+            )
+        elif folder == "BANK_CASH":
+            entries = entries.filter(account__is_cash_or_bank=True)
+        elif folder == "PARTNERS":
+            entries = entries.filter(account__account_type=Account.AccountType.EQUITY)
+        account_code = request.query_params.get("account")
+        if account_code:
+            entries = entries.filter(account__code=account_code)
+        payment_status = request.query_params.get("payment_status")
+        non_payment_q = (
+            Q(voucher__voucher_type__in=["CAP", "JRN", "INV"])
+            | Q(voucher__number__startswith="#CAP-")
+            | Q(voucher__number__startswith="#AST-")
+            | Q(voucher__number__startswith="#OPN-")
+            | Q(voucher__number__startswith="#JRN-")
+            | Q(voucher__number__startswith="CAP-")
+            | Q(voucher__number__startswith="AST-")
+            | Q(voucher__number__startswith="OPN-")
+            | Q(voucher__number__startswith="JRN-")
+        )
+        if payment_status in {"PAID", "UNPAID", "PARTIAL"}:
+            entries = entries.filter(voucher__payment_status=payment_status).exclude(non_payment_q)
+        totals = entries.aggregate(debit=Sum("debit"), credit=Sum("credit"))
+        debit, credit = totals["debit"] or Decimal("0.00"), totals["credit"] or Decimal("0.00")
+        summary = {"debit": debit, "credit": credit, "variance": debit - credit}
+
+        def _entry_status(voucher):
+            num = str(voucher.number or "").upper()
+            if voucher.voucher_type in {"CAP", "JRN", "INV"} or num.startswith(
+                ("#CAP-", "#AST-", "#OPN-", "#JRN-", "CAP-", "AST-", "OPN-", "JRN-")
+            ):
+                return "POSTED"
+            return voucher.payment_status
+
+        return JsonResponse({
+            "totals": {key: str(value) for key, value in summary.items()},
+            "entries": [{
+                "date": entry.voucher.voucher_date.isoformat(), "voucher": entry.voucher.number,
+                "voucher_type": entry.voucher.voucher_type,
+                "account": entry.account.name, "cost_centre": entry.cost_centre.code,
+                "debit": str(entry.debit), "credit": str(entry.credit),
+                "gross": str(entry.voucher.gross_amount), "base": str(entry.voucher.base_amount),
+                "tax": str(entry.voucher.tax_amount), "other_cuts": str(entry.voucher.other_cuts),
+                "payment_status": _entry_status(entry.voucher),
+                "party": entry.voucher.party.name if entry.voucher.party_id else "",
+                "narration": entry.voucher.narration,
+            } for entry in entries.order_by("-voucher__voucher_date", "-id")[:500]],
+        })
+    except Membership.DoesNotExist as exc:
+        return _error(PermissionDenied("You do not have access to this company."))
+
+
+@api_view(["GET"])
+@permission_classes([IsAuthenticated])
+def reports(request, company_id):
+    try:
+        membership = _membership(request.user, company_id)
+        report_module = "tax" if request.query_params.get("view") == "tax" else "reports"
+        if not _has_module_access(membership, report_module):
+            return _error(PermissionDenied("Your role does not have access to this report."))
+        entries = GLEntry.objects.filter(company=membership.company).select_related("account", "cost_centre", "voucher", "voucher__party")
+        period_entries = entries
+        vouchers_qs = Voucher.objects.filter(company=membership.company, status=Voucher.Status.POSTED)
+        if membership.role == Membership.Role.STAFF:
+            entries = entries.filter(voucher__created_by=request.user)
+            period_entries = entries
+            vouchers_qs = vouchers_qs.filter(created_by=request.user)
+        centre = request.query_params.get("cost_centre")
+        if centre and centre != "ALL" and membership.role != Membership.Role.STAFF:
+            entries = entries.filter(cost_centre__code=centre)
+            period_entries = period_entries.filter(cost_centre__code=centre)
+            vouchers_qs = vouchers_qs.filter(cost_centre__code=centre)
+        if request.query_params.get("from"):
+            start = date.fromisoformat(request.query_params["from"])
+            period_entries = period_entries.filter(voucher__voucher_date__gte=start)
+            vouchers_qs = vouchers_qs.filter(voucher_date__gte=start)
+        if request.query_params.get("to"):
+            end = date.fromisoformat(request.query_params["to"])
+            entries = entries.filter(voucher__voucher_date__lte=end)
+            period_entries = period_entries.filter(voucher__voucher_date__lte=end)
+            vouchers_qs = vouchers_qs.filter(voucher_date__lte=end)
+
+        per_account = entries.values("account__code", "account__name", "account__account_type").annotate(
+            debit=Sum("debit"), credit=Sum("credit")
+        ).order_by("account__code")
+        trial_balance = []
+        pnl = {"income": Decimal("0.00"), "expenses": Decimal("0.00"), "net": Decimal("0.00")}
+        period_pnl = {"income": Decimal("0.00"), "expenses": Decimal("0.00"), "net": Decimal("0.00")}
+        balance_sheet = {kind: Decimal("0.00") for kind in ("ASSET", "LIABILITY", "EQUITY")}
+        for row in per_account:
+            debit, credit = row["debit"] or Decimal("0.00"), row["credit"] or Decimal("0.00")
+            kind = row["account__account_type"]
+            normal_balance = debit - credit if kind in {"ASSET", "EXPENSE"} else credit - debit
+            trial_balance.append({
+                "code": row["account__code"], "account": row["account__name"],
+                "type": kind, "debit": str(debit), "credit": str(credit),
+                "balance": str(normal_balance),
+            })
+            if kind == "INCOME":
+                pnl["income"] += credit - debit
+            elif kind == "EXPENSE":
+                pnl["expenses"] += debit - credit
+            elif kind in balance_sheet:
+                balance_sheet[kind] += normal_balance
+        pnl["net"] = pnl["income"] - pnl["expenses"]
+        period_rows = period_entries.values("account__account_type").annotate(
+            debit=Sum("debit"), credit=Sum("credit")
+        )
+        for row in period_rows:
+            if row["account__account_type"] == "INCOME":
+                period_pnl["income"] += (row["credit"] or Decimal("0.00")) - (row["debit"] or Decimal("0.00"))
+            elif row["account__account_type"] == "EXPENSE":
+                period_pnl["expenses"] += (row["debit"] or Decimal("0.00")) - (row["credit"] or Decimal("0.00"))
+        period_pnl["net"] = period_pnl["income"] - period_pnl["expenses"]
+        balance_sheet["EQUITY"] += pnl["net"]
+        pnl_account_rows = period_entries.filter(
+            account__account_type__in=["INCOME", "EXPENSE"]
+        ).values("account__code", "account__name", "account__account_type").annotate(
+            debit=Sum("debit"), credit=Sum("credit")
+        ).order_by("account__code")
+        pnl_accounts = []
+        for row in pnl_account_rows:
+            kind = row["account__account_type"]
+            d_val = row["debit"] or Decimal("0.00")
+            c_val = row["credit"] or Decimal("0.00")
+            amt = (c_val - d_val) if kind == "INCOME" else (d_val - c_val)
+            pnl_accounts.append({
+                "code": row["account__code"],
+                "account": row["account__name"],
+                "type": kind,
+                "amount": str(amt),
+            })
+
+        centres_qs = CostCentre.objects.filter(company=membership.company).order_by("code")
+        if membership.role == Membership.Role.STAFF and membership.default_cost_centre_id:
+            centres_qs = centres_qs.filter(pk=membership.default_cost_centre_id)
+        elif centre and centre != "ALL":
+            centres_qs = centres_qs.filter(code=centre)
+        cc_map = {
+            cc.code: {"code": cc.code, "name": cc.name, "income": Decimal("0.00"), "expenses": Decimal("0.00")}
+            for cc in centres_qs
+        }
+        cc_rows = period_entries.filter(
+            account__account_type__in=["INCOME", "EXPENSE"]
+        ).values("cost_centre__code", "account__account_type").annotate(
+            debit=Sum("debit"), credit=Sum("credit")
+        )
+        for row in cc_rows:
+            c_code = row["cost_centre__code"]
+            if c_code not in cc_map:
+                continue
+            d_val = row["debit"] or Decimal("0.00")
+            c_val = row["credit"] or Decimal("0.00")
+            if row["account__account_type"] == "INCOME":
+                cc_map[c_code]["income"] += c_val - d_val
+            else:
+                cc_map[c_code]["expenses"] += d_val - c_val
+        cost_centre_pnl = [{
+            "code": item["code"],
+            "name": item["name"],
+            "income": str(item["income"]),
+            "expenses": str(item["expenses"]),
+            "net": str(item["income"] - item["expenses"]),
+        } for item in cc_map.values()]
+
+        tax_rows = period_entries.filter(
+            account__code__in=["1300", "1310", "1320", "1330", "2200", "2210", "2220", "2230"]
+        ).values("account__code").annotate(debit=Sum("debit"), credit=Sum("credit"))
+        tax_by_code = {
+            row["account__code"]: {
+                "debit": row["debit"] or Decimal("0.00"),
+                "credit": row["credit"] or Decimal("0.00"),
+            }
+            for row in tax_rows
+        }
+        out_hst = tax_by_code.get("2200", {}).get("credit", Decimal("0.00")) - tax_by_code.get("2200", {}).get("debit", Decimal("0.00"))
+        out_cgst = tax_by_code.get("2210", {}).get("credit", Decimal("0.00")) - tax_by_code.get("2210", {}).get("debit", Decimal("0.00"))
+        out_sgst = tax_by_code.get("2220", {}).get("credit", Decimal("0.00")) - tax_by_code.get("2220", {}).get("debit", Decimal("0.00"))
+        out_igst = tax_by_code.get("2230", {}).get("credit", Decimal("0.00")) - tax_by_code.get("2230", {}).get("debit", Decimal("0.00"))
+        in_hst = tax_by_code.get("1300", {}).get("debit", Decimal("0.00")) - tax_by_code.get("1300", {}).get("credit", Decimal("0.00"))
+        in_cgst = tax_by_code.get("1310", {}).get("debit", Decimal("0.00")) - tax_by_code.get("1310", {}).get("credit", Decimal("0.00"))
+        in_sgst = tax_by_code.get("1320", {}).get("debit", Decimal("0.00")) - tax_by_code.get("1320", {}).get("credit", Decimal("0.00"))
+        in_igst = tax_by_code.get("1330", {}).get("debit", Decimal("0.00")) - tax_by_code.get("1330", {}).get("credit", Decimal("0.00"))
+        total_out_tax = out_hst + out_cgst + out_sgst + out_igst
+        total_in_tax = in_hst + in_cgst + in_sgst + in_igst
+        tax_summary = {
+            "output_tax": str(total_out_tax),
+            "input_itc": str(total_in_tax),
+            "net_payable": str(max(Decimal("0.00"), total_out_tax - total_in_tax)),
+            "itc_carry_forward": str(max(Decimal("0.00"), total_in_tax - total_out_tax)),
+            "output_cgst": str(out_cgst),
+            "output_sgst": str(out_sgst),
+            "output_igst": str(out_igst),
+            "output_hst": str(out_hst),
+            "input_cgst": str(in_cgst),
+            "input_sgst": str(in_sgst),
+            "input_igst": str(in_igst),
+            "input_hst": str(in_hst),
+        }
+
+        month_buckets = {}
+        for row in period_entries.filter(
+            account__code__in=["1300", "1310", "1320", "1330", "2200", "2210", "2220", "2230"]
+        ).select_related("voucher"):
+            m_key = row.voucher.voucher_date.strftime("%Y-%m")
+            bkt = month_buckets.setdefault(m_key, {
+                "month": m_key, "output_cgst": Decimal("0.00"), "output_sgst": Decimal("0.00"),
+                "output_igst": Decimal("0.00"), "output_hst": Decimal("0.00"),
+                "input_cgst": Decimal("0.00"), "input_sgst": Decimal("0.00"),
+                "input_igst": Decimal("0.00"), "input_hst": Decimal("0.00"),
+            })
+            code = row.account.code
+            if code == "2210":
+                bkt["output_cgst"] += row.credit - row.debit
+            elif code == "2220":
+                bkt["output_sgst"] += row.credit - row.debit
+            elif code == "2230":
+                bkt["output_igst"] += row.credit - row.debit
+            elif code == "2200":
+                bkt["output_hst"] += row.credit - row.debit
+            elif code == "1310":
+                bkt["input_cgst"] += row.debit - row.credit
+            elif code == "1320":
+                bkt["input_sgst"] += row.debit - row.credit
+            elif code == "1330":
+                bkt["input_igst"] += row.debit - row.credit
+            elif code == "1300":
+                bkt["input_hst"] += row.debit - row.credit
+        monthly_tax = []
+        for m_key in sorted(month_buckets.keys(), reverse=True):
+            bkt = month_buckets[m_key]
+            m_out = bkt["output_cgst"] + bkt["output_sgst"] + bkt["output_igst"] + bkt["output_hst"]
+            m_in = bkt["input_cgst"] + bkt["input_sgst"] + bkt["input_igst"] + bkt["input_hst"]
+            monthly_tax.append({
+                "month": m_key,
+                "output_tax": str(m_out),
+                "input_itc": str(m_in),
+                "net_payable": str(max(Decimal("0.00"), m_out - m_in)),
+                "itc_carry_forward": str(max(Decimal("0.00"), m_in - m_out)),
+                "output_cgst": str(bkt["output_cgst"]),
+                "output_sgst": str(bkt["output_sgst"]),
+                "output_igst": str(bkt["output_igst"]),
+                "output_hst": str(bkt["output_hst"]),
+                "input_cgst": str(bkt["input_cgst"]),
+                "input_sgst": str(bkt["input_sgst"]),
+                "input_igst": str(bkt["input_igst"]),
+                "input_hst": str(bkt["input_hst"]),
+            })
+
+        return JsonResponse({
+            "currency": membership.company.currency,
+            "cost_centre": centre or "ALL",
+            "trial_balance": trial_balance,
+            "profit_and_loss": {key: str(value) for key, value in period_pnl.items()},
+            "pnl_accounts": pnl_accounts,
+            "cost_centre_pnl": cost_centre_pnl,
+            "balance_sheet": {key: str(value) for key, value in balance_sheet.items()},
+            "tax_summary": tax_summary,
+            "monthly_tax": monthly_tax,
+            "tax_register": [{
+                "date": voucher.voucher_date.isoformat(), "number": voucher.number,
+                "type": voucher.voucher_type,
+                "party": voucher.party.name if voucher.party_id else "",
+                "party_tax_id": voucher.party.tax_id if voucher.party_id else "",
+                "gross": str(voucher.gross_amount), "base": str(voucher.base_amount),
+                "tax": str(voucher.tax_amount), "other_cuts": str(voucher.other_cuts),
+                "status": voucher.payment_status,
+            } for voucher in vouchers_qs.filter(tax_amount__gt=0).select_related("party").order_by("voucher_date")],
+        })
+    except Membership.DoesNotExist as exc:
+        return _error(PermissionDenied("You do not have access to this company."))
+    except ValueError as exc:
+        return _error(ValidationError("Report date filters must use ISO YYYY-MM-DD dates."))
+
+
+@api_view(["GET", "POST"])
+@permission_classes([IsAuthenticated])
+def financial_years(request, company_id):
+    try:
+        membership = _membership(request.user, company_id)
+        if not _has_module_access(membership, "settings"):
+            return _error(PermissionDenied("Your role does not have Company Settings access."))
+        if request.method == "GET":
+            return JsonResponse([{
+                "id": year.id, "start_date": year.start_date.isoformat(),
+                "end_date": year.end_date.isoformat(), "is_locked": year.is_locked,
+                "locked_at": year.locked_at.isoformat() if year.locked_at else None,
+            } for year in FinancialYear.objects.filter(company=membership.company).order_by("start_date")], safe=False)
+        if membership.role not in {Membership.Role.ADMIN, Membership.Role.CA}:
+            return _error(PermissionDenied("Only Admin or CA can lock financial years."))
+        payload = _json(request)
+        start, end = date.fromisoformat(payload["start_date"]), date.fromisoformat(payload["end_date"])
+        if end < start:
+            raise ValidationError("Financial year end date must not precede its start date.")
+        year, _ = FinancialYear.objects.get_or_create(
+            company=membership.company, start_date=start, defaults={"end_date": end}
+        )
+        if year.end_date != end:
+            raise ValidationError("The financial year dates do not match the existing period.")
+        year.is_locked = bool(payload.get("is_locked", True))
+        year.locked_at = timezone.now() if year.is_locked else None
+        year.locked_by = request.user if year.is_locked else None
+        year.save(update_fields=["is_locked", "locked_at", "locked_by"])
+        AuditLog.objects.create(
+            company=membership.company, actor=request.user,
+            action="FINANCIAL_YEAR_LOCKED" if year.is_locked else "FINANCIAL_YEAR_UNLOCKED",
+            entity_type="FinancialYear", entity_id=str(year.pk),
+            details={"start_date": start.isoformat(), "end_date": end.isoformat()},
+        )
+        return JsonResponse({"id": year.id, "is_locked": year.is_locked})
+    except Membership.DoesNotExist as exc:
+        return _error(PermissionDenied("You do not have access to this company."))
+    except (KeyError, ValueError, ValidationError) as exc:
+        return _error(exc if isinstance(exc, ValidationError) else ValidationError("Financial year dates are invalid."))
+
+
+@api_view(["GET"])
+@permission_classes([IsAuthenticated])
+def audit_trail(request, company_id):
+    try:
+        membership = _membership(request.user, company_id)
+        if not _has_module_access(membership, "settings"):
+            return _error(PermissionDenied("Your role does not have Audit Trail access."))
+        logs = AuditLog.objects.filter(company=membership.company).select_related("actor")
+        if membership.role == Membership.Role.STAFF:
+            logs = logs.filter(actor=request.user)
+        return JsonResponse([{
+            "date": row.created_at.isoformat(), "actor": row.actor.username,
+            "action": row.action, "entity": row.entity_type, "entity_id": row.entity_id,
+            "details": row.details,
+        } for row in logs[:500]], safe=False)
+    except Membership.DoesNotExist as exc:
+        return _error(PermissionDenied("You do not have access to this company."))
+
+
+@api_view(["GET", "POST", "PATCH"])
+@permission_classes([IsAuthenticated])
+@transaction.atomic
+def company_users(request, company_id, user_id=None):
+    try:
+        company_membership = _membership(request.user, company_id)
+        if company_membership.role not in {Membership.Role.ADMIN, Membership.Role.OWNER} and not request.user.is_superuser:
+            return _error(PermissionDenied("Only company administrators can manage users."))
+        if request.method == "GET":
+            members = Membership.objects.filter(company_id=company_id).select_related(
+                "user", "default_cost_centre"
+            ).order_by("user__username")
+            return JsonResponse([{
+                "id": member.user_id, "username": member.user.username, "email": member.user.email,
+                "first_name": member.user.first_name, "last_name": member.user.last_name,
+                "phone": member.phone_number, "address": member.address,
+                "role": member.role,
+                "cost_centre": member.default_cost_centre.code if member.default_cost_centre else None,
+                "approval_limit": str(member.approval_limit), "permissions": member.permissions,
+                "active": member.active,
+            } for member in members], safe=False)
+
+        payload = _json(request)
+        if request.method == "PATCH":
+            target_user_id = user_id if user_id is not None else payload.get("user_id")
+            try:
+                member = Membership.objects.select_related("user", "default_cost_centre").get(
+                    user_id=target_user_id, company_id=company_id
+                )
+            except (KeyError, ValueError, TypeError, Membership.DoesNotExist) as exc:
+                raise ValidationError("Select an existing company user.") from exc
+            if "reset_password" in payload:
+                temporary_password = str(payload["reset_password"])
+                if len(temporary_password) < 7 or not temporary_password.startswith("UB@"):
+                    raise ValidationError("Temporary password must use the UB@ prefix and be at least 7 characters.")
+                member.user.set_password(temporary_password)
+                member.user.save(update_fields=["password"])
+                return JsonResponse({"message": f"Temporary password reset for {member.user.username}."})
+            role = str(payload.get("role", member.role))
+            permissions = payload.get("permissions", member.permissions)
+            if (
+                role not in Membership.Role.values or not isinstance(permissions, list)
+                or any(not isinstance(item, str) for item in permissions)
+                or set(permissions) - MODULE_PERMISSIONS
+            ):
+                raise ValidationError("Role or module permissions are invalid.")
+            cross_company_roles = {
+                Membership.Role.ADMIN, Membership.Role.OWNER, Membership.Role.CA,
+                Membership.Role.CEO, Membership.Role.GM,
+            }
+            if role not in cross_company_roles and Membership.objects.filter(
+                user=member.user, active=True
+            ).exclude(pk=member.pk).exists():
+                raise ValidationError("Only ADMIN, CA, CEO, and GM roles may have access to multiple companies.")
+            if member.user_id == request.user.id and payload.get("active") is False:
+                raise ValidationError("You cannot deactivate your own administrator account.")
+            active = payload.get("active", member.active)
+            if not isinstance(active, bool):
+                raise ValidationError("Membership active status must be true or false.")
+            if (
+                member.role == Membership.Role.ADMIN and member.active and payload.get("active") is False
+                and not Membership.objects.filter(
+                    company_id=company_id, role=Membership.Role.ADMIN, active=True
+                ).exclude(pk=member.pk).exists()
+            ):
+                raise ValidationError("A company must retain at least one active administrator.")
+            centre = None
+            if role == Membership.Role.STAFF:
+                try:
+                    centre = CostCentre.objects.get(company_id=company_id, code=payload.get(
+                        "cost_centre", member.default_cost_centre.code if member.default_cost_centre_id else ""
+                    ))
+                except CostCentre.DoesNotExist as exc:
+                    raise ValidationError("Staff must be assigned a company cost centre.") from exc
+            try:
+                limit = Decimal(str(payload.get("approval_limit", member.approval_limit)))
+            except (ValueError, TypeError, InvalidOperation) as exc:
+                raise ValidationError("Approval limit must be a non-negative amount.") from exc
+            if not limit.is_finite() or limit < 0:
+                raise ValidationError("Approval limit must be a non-negative amount.")
+            phone_number = _validate_phone(payload.get("phone", member.phone_number))
+            address = str(payload.get("address", member.address)).strip()
+            if len(address) > 300:
+                raise ValidationError("Address must be 300 characters or fewer.")
+            next_email = str(payload.get("email", member.user.email)).strip()
+            if next_email:
+                try:
+                    validate_email(next_email)
+                except ValidationError as exc:
+                    raise ValidationError("Enter a valid email address.") from exc
+            member.role = role
+            member.permissions = permissions
+            member.default_cost_centre = centre
+            member.phone_number = phone_number
+            member.address = address
+            member.approval_limit = limit
+            member.active = active
+            member.save(update_fields=[
+                "role", "permissions", "default_cost_centre", "phone_number", "address", "approval_limit", "active",
+            ])
+            member.user.first_name = str(payload.get("first_name", member.user.first_name)).strip()
+            member.user.last_name = str(payload.get("last_name", member.user.last_name)).strip()
+            if next_email:
+                member.user.email = next_email
+            member.user.save(update_fields=["first_name", "last_name", "email"])
+            AuditLog.objects.create(
+                company_id=company_id, actor=request.user, action="MEMBERSHIP_UPDATED",
+                entity_type="Membership", entity_id=str(member.pk),
+                details={"username": member.user.username, "role": role, "active": member.active},
+            )
+            return JsonResponse({
+                "id": member.user_id, "username": member.user.username, "role": member.role,
+                "first_name": member.user.first_name, "last_name": member.user.last_name,
+                "phone": member.phone_number, "address": member.address, "email": member.user.email,
+                "cost_centre": centre.code if centre else None,
+                "approval_limit": str(member.approval_limit), "permissions": member.permissions,
+                "active": member.active,
+            })
+        username = str(payload.get("username", "")).strip()
+        email = str(payload.get("email", "")).strip()
+        role = str(payload.get("role", Membership.Role.STAFF))
+        centre_code = payload.get("cost_centre")
+        permissions = payload.get("permissions", [])
+        full_name = str(payload.get("full_name", "")).strip()
+        phone_number = _validate_phone(payload.get("phone", ""))
+        address = str(payload.get("address", "")).strip()
+        if not username or not email or not full_name or role not in Membership.Role.values:
+            raise ValidationError("Enter a fixed user ID, full name, email, and valid role.")
+        if len(address) > 300:
+            raise ValidationError("Address must be 300 characters or fewer.")
+        try:
+            validate_email(email)
+        except ValidationError as exc:
+            raise ValidationError("Enter a valid email address.") from exc
+        if (
+            not isinstance(permissions, list) or any(not isinstance(item, str) for item in permissions)
+            or set(permissions) - MODULE_PERMISSIONS
+        ):
+            raise ValidationError("Permissions must be selected from the 17 company modules.")
+        centre = None
+        if role == Membership.Role.STAFF:
+            try:
+                centre = CostCentre.objects.get(company_id=company_id, code=centre_code)
+            except CostCentre.DoesNotExist as exc:
+                raise ValidationError("Staff must be assigned a cost centre.") from exc
+        user_model = get_user_model()
+        created = False
+        user = user_model.objects.filter(username__iexact=username).first()
+        temp_password = ""
+        if not user:
+            temp_password = str(payload.get("temporary_password") or "")
+            if not temp_password:
+                temp_password = f"UB@{get_random_string(4, allowed_chars='ABCDEFGHJKLMNPQRSTUVWXYZ23456789')}"
+            if len(temp_password) < 7 or not temp_password.startswith("UB@"):
+                raise ValidationError("Temporary password must use the UB@ prefix and be at least 7 characters.")
+            user = user_model(username=username, email=email, is_active=True)
+            name_parts = full_name.split(maxsplit=1)
+            user.first_name = name_parts[0] if name_parts else ""
+            user.last_name = name_parts[1] if len(name_parts) > 1 else ""
+            user.set_password(temp_password)
+            user.save()
+            created = True
+        elif Membership.objects.filter(user=user, company_id=company_id).exists():
+            return _error(ValidationError("That user ID already belongs to this company."))
+        elif role not in {
+            Membership.Role.ADMIN, Membership.Role.OWNER, Membership.Role.CA,
+            Membership.Role.CEO, Membership.Role.GM,
+        } and Membership.objects.filter(user=user, active=True).exists():
+            raise ValidationError("Only ADMIN, CA, CEO, and GM roles may have access to multiple companies.")
+        try:
+            approval_limit = Decimal(str(payload.get("approval_limit", "0.00")))
+        except (ValueError, TypeError, InvalidOperation) as exc:
+            raise ValidationError("Approval limit must be a valid non-negative amount.") from exc
+        if not approval_limit.is_finite() or approval_limit < 0:
+            raise ValidationError("Approval limit must be a valid non-negative amount.")
+        membership = Membership.objects.create(
+            user=user, company_id=company_id, role=role,
+            default_cost_centre=centre, phone_number=phone_number, address=address,
+            permissions=permissions, approval_limit=approval_limit,
+        )
+        return JsonResponse({
+            "id": membership.user_id, "username": user.username, "role": membership.role,
+            "first_name": user.first_name, "last_name": user.last_name, "email": user.email,
+            "phone": membership.phone_number, "address": membership.address,
+            "cost_centre": centre.code if centre else None,
+            "temporary_password": temp_password,
+            "message": "User created. Share the temporary password securely." if created else "Existing user access added to this company.",
+        }, status=201)
+    except Membership.DoesNotExist as exc:
+        return _error(PermissionDenied("Only company administrators can manage users."))
+    except (KeyError, ValueError, ValidationError) as exc:
+        return _error(exc if isinstance(exc, ValidationError) else ValidationError("User details are invalid or incomplete."))
+
+
+@api_view(["GET", "POST"])
+@permission_classes([IsAuthenticated])
+def approval_limits(request, company_id):
+    try:
+        membership = _membership(request.user, company_id)
+        if membership.role not in {Membership.Role.ADMIN, Membership.Role.OWNER}:
+            raise PermissionDenied("Only company administrators can manage approval limits.")
+        company = membership.company
+        if request.method == "GET":
+            return JsonResponse({
+                "currency": company.currency,
+                "limits": company.approval_limits,
+                "owner": "UNLIMITED",
+            })
+        payload = _json(request)
+        keys = ["MANAGER", "GM", "CEO", "CA"]
+        values = payload.get("limits", payload)
+        if not isinstance(values, dict):
+            raise ValidationError("Approval limits must be supplied as a role-to-amount map.")
+        normalized = {}
+        for role in keys:
+            try:
+                amount = Decimal(str(values[role]))
+            except (KeyError, ValueError, TypeError, InvalidOperation) as exc:
+                raise ValidationError(f"Enter a valid {role} approval limit.") from exc
+            if not amount.is_finite() or amount < 0:
+                raise ValidationError(f"The {role} approval limit cannot be negative.")
+            normalized[role] = str(amount.quantize(Decimal("0.01")))
+        company.approval_limits = normalized
+        company.save(update_fields=["approval_limits"])
+        AuditLog.objects.create(
+            company=company, actor=request.user, action="APPROVAL_LIMITS_UPDATED",
+            entity_type="Company", entity_id=str(company.id), details=normalized,
+        )
+        return JsonResponse({"currency": company.currency, "limits": normalized, "owner": "UNLIMITED"})
+    except Membership.DoesNotExist as exc:
+        return _error(PermissionDenied("You do not have access to this company."))
+    except (ValueError, ValidationError, PermissionDenied) as exc:
+        return _error(exc if isinstance(exc, (ValidationError, PermissionDenied)) else ValidationError("Approval limits are invalid."))
+
+
+@api_view(["GET", "POST"])
+@permission_classes([IsAuthenticated])
+@transaction.atomic
+def capital_register(request, company_id):
+    try:
+        membership = _membership(request.user, company_id)
+        if not _has_module_access(membership, "capital"):
+            raise PermissionDenied("Your role does not have capital and fixed asset access.")
+        company = membership.company
+        if request.method == "GET":
+            contributions = CapitalContribution.objects.filter(
+                partner__company=company
+            ).select_related("partner", "voucher").order_by("-voucher__voucher_date", "-id")
+            assets = FixedAsset.objects.filter(company=company).select_related(
+                "cost_centre", "voucher"
+            ).order_by("asset_name")
+            return JsonResponse({
+                "partners": [{
+                    "id": partner.id, "partner_name": partner.partner_name,
+                    "share_percentage": str(partner.share_percentage),
+                } for partner in CompanyPartner.objects.filter(company=company)],
+                "contributions": [{
+                    "id": row.id, "partner_name": row.partner.partner_name,
+                    "share_percentage": str(row.partner.share_percentage),
+                    "amount": str(row.amount), "voucher": row.voucher.number,
+                    "voucher_date": row.voucher.voucher_date.isoformat(),
+                    "status": row.voucher.status,
+                } for row in contributions[:200]],
+                "assets": [{
+                    "id": asset.id, "asset_name": asset.asset_name, "category": asset.category,
+                    "purchase_value": str(asset.purchase_value),
+                    "depreciation_rate": str(asset.depreciation_rate),
+                    "cost_centre": asset.cost_centre.code,
+                    "voucher": asset.voucher.number, "status": asset.voucher.status,
+                } for asset in assets],
+            })
+
+        payload = _json(request)
+        idempotency_ref = payload.get("reference") or request.headers.get("Idempotency-Key") or None
+        action = payload.get("action")
+        auto_post = membership.role == Membership.Role.ADMIN
+        amount = Decimal(str(payload.get("amount", payload.get("purchase_value", "0"))))
+        if not amount.is_finite() or amount <= 0:
+            raise ValidationError("Enter an amount greater than 0.00.")
+        voucher_date = date.fromisoformat(str(payload["voucher_date"]))
+        centre = _cost_centre_for(membership, payload.get("cost_centre", "HO"))
+        narration = str(payload.get("narration", "")).strip()
+        if not narration:
+            raise ValidationError("Voucher narration is required.")
+
+        if action == "partner_contribution":
+            partner_name = str(payload.get("partner_name", "")).strip()
+            if not partner_name:
+                raise ValidationError("Partner name is required.")
+            share = Decimal(str(payload.get("share_percentage", "0")))
+            if not share.is_finite() or share < 0 or share > 100:
+                raise ValidationError("Profit / equity share must be between 0 and 100.")
+            bank = _account(company, str(payload.get("bank_account", "")))
+            capital = _account(company, str(payload.get("capital_account", "3000")))
+            if not bank.is_cash_or_bank or capital.account_type != Account.AccountType.EQUITY:
+                raise ValidationError("Select a Bank / Cash account and an Equity capital account.")
+            with transaction.atomic():
+                partner, _ = CompanyPartner.objects.get_or_create(
+                    company=company, partner_name=partner_name,
+                    defaults={"share_percentage": share},
+                )
+                if partner.share_percentage != share:
+                    partner.share_percentage = share
+                    partner.save(update_fields=["share_percentage"])
+                voucher = create_draft(
+                    company=company, actor=request.user, voucher_type=Voucher.VoucherType.CAPITAL,
+                    voucher_date=voucher_date, cost_centre=centre, narration=narration,
+                    reference=idempotency_ref,
+                    metadata={"entry_kind": action, "partner": partner.partner_name},
+                    gross_amount=amount,
+                    lines=[
+                        {"account_code": bank.code, "debit": str(amount), "credit": "0"},
+                        {"account_code": capital.code, "debit": "0", "credit": str(amount)},
+                    ],
+                )
+                if auto_post:
+                    voucher = post_voucher(voucher_id=voucher.id, actor=request.user)
+                CapitalContribution.objects.create(partner=partner, voucher=voucher, amount=amount)
+        elif action == "fixed_asset":
+            asset_name = str(payload.get("asset_name", "")).strip()
+            category = str(payload.get("category", "")).strip()
+            if not asset_name or not category:
+                raise ValidationError("Asset name and category are required.")
+            depreciation = Decimal(str(payload.get("depreciation_rate", "0")))
+            if not depreciation.is_finite() or depreciation < 0 or depreciation > 100:
+                raise ValidationError("Depreciation rate must be between 0 and 100.")
+            bank = _account(company, str(payload.get("bank_account", "")))
+            asset_account = _account(company, str(payload.get("asset_account", "1500")))
+            if asset_account.account_type != Account.AccountType.ASSET or bank.account_type not in {
+                Account.AccountType.ASSET, Account.AccountType.LIABILITY, Account.AccountType.EQUITY,
+            }:
+                raise ValidationError("Select an Asset account and a valid Bank / Cash or opening-offset account.")
+            with transaction.atomic():
+                voucher = create_draft(
+                    company=company, actor=request.user, voucher_type=Voucher.VoucherType.JOURNAL,
+                    voucher_date=voucher_date, cost_centre=centre, narration=narration,
+                    reference=idempotency_ref,
+                    metadata={"entry_kind": action, "asset_name": asset_name, "category": category},
+                    gross_amount=amount,
+                    lines=[
+                        {"account_code": asset_account.code, "debit": str(amount), "credit": "0"},
+                        {"account_code": bank.code, "debit": "0", "credit": str(amount)},
+                    ],
+                )
+                if auto_post:
+                    voucher = post_voucher(voucher_id=voucher.id, actor=request.user)
+                FixedAsset.objects.create(
+                    company=company, voucher=voucher, cost_centre=centre,
+                    asset_name=asset_name, category=category, purchase_value=amount,
+                    depreciation_rate=depreciation, purchase_date=voucher_date,
+                )
+        elif action == "opening_balance":
+            debit = _account(company, str(payload.get("debit_account", "")))
+            credit = _account(company, str(payload.get("credit_account", "")))
+            if debit.pk == credit.pk:
+                raise ValidationError("Choose different debit and credit accounts.")
+            entry_type = str(payload.get("entry_type", "")).upper()
+            allowed_types = {
+                "LOAN_PAYABLE", "LOAN_RECEIVABLE", "CUSTOMER_OPENING",
+                "SUPPLIER_OPENING", "STOCK_OPENING",
+            }
+            if entry_type not in allowed_types:
+                raise ValidationError("Select a supported loan, party, or stock opening balance type.")
+            reference = str(payload.get("reference", "")).strip()
+            if not reference:
+                raise ValidationError("Enter the party, lender, or stock reference.")
+            if entry_type == "LOAN_PAYABLE" and (
+                debit.account_type != Account.AccountType.ASSET
+                or credit.account_type != Account.AccountType.LIABILITY
+            ):
+                raise ValidationError("Loan payable openings require an Asset debit and Liability credit.")
+            if entry_type == "LOAN_RECEIVABLE" and (
+                debit.account_type != Account.AccountType.ASSET
+                or credit.account_type != Account.AccountType.EQUITY
+            ):
+                raise ValidationError("Loan receivable openings require an Asset debit and Equity credit.")
+            if entry_type == "CUSTOMER_OPENING" and (
+                debit.account_type != Account.AccountType.ASSET or not debit.code.startswith("11")
+                or credit.account_type != Account.AccountType.EQUITY
+            ):
+                raise ValidationError("Customer opening balances require a receivable debit and Equity credit.")
+            if entry_type == "SUPPLIER_OPENING" and (
+                debit.account_type != Account.AccountType.EQUITY
+                or credit.account_type != Account.AccountType.LIABILITY or not credit.code.startswith("21")
+            ):
+                raise ValidationError("Supplier opening balances require an Equity debit and payable credit.")
+            if entry_type == "STOCK_OPENING" and (
+                debit.account_type != Account.AccountType.ASSET or not debit.code.startswith("12")
+                or credit.account_type != Account.AccountType.EQUITY
+            ):
+                raise ValidationError("Stock openings require an Inventory debit and Equity credit.")
+            with transaction.atomic():
+                voucher = create_draft(
+                    company=company, actor=request.user, voucher_type=Voucher.VoucherType.JOURNAL,
+                    voucher_date=voucher_date, cost_centre=centre, narration=narration,
+                    reference=idempotency_ref,
+                    metadata={"entry_kind": entry_type, "reference": reference},
+                    gross_amount=amount,
+                    lines=[
+                        {"account_code": debit.code, "debit": str(amount), "credit": "0"},
+                        {"account_code": credit.code, "debit": "0", "credit": str(amount)},
+                    ],
+                )
+                if auto_post:
+                    voucher = post_voucher(voucher_id=voucher.id, actor=request.user)
+        else:
+            raise ValidationError("Select a supported capital register entry type.")
+        AuditLog.objects.create(
+            company=company, actor=request.user,
+            action="CAPITAL_REGISTER_POSTED" if voucher.status == Voucher.Status.POSTED else "CAPITAL_REGISTER_DRAFT_CREATED",
+            entity_type="Voucher", entity_id=str(voucher.id),
+            details={"entry_type": action, "voucher": voucher.number, "amount": str(amount), "status": voucher.status},
+        )
+        return JsonResponse({"id": voucher.id, "number": voucher.number, "status": voucher.status}, status=201)
+    except Membership.DoesNotExist as exc:
+        return _error(PermissionDenied("You do not have access to this company."))
+    except (KeyError, ValueError, InvalidOperation, CompanyPartner.DoesNotExist, ValidationError, PermissionDenied) as exc:
+        return _error(exc if isinstance(exc, (ValidationError, PermissionDenied)) else ValidationError("Capital register entry is invalid."))
+
+
+@api_view(["GET", "POST"])
+@permission_classes([IsAuthenticated])
+@transaction.atomic
+def inventory_lots(request, company_id):
+    try:
+        membership = _membership(request.user, company_id)
+        if request.method == "POST":
+            payload = _json(request)
+            voucher_type = payload.get("voucher_type", "INV")
+            if voucher_type not in {"INV", "PUR"}:
+                raise ValidationError("Lot receipts must use an Inventory or Purchase voucher.")
+            if not _has_module_access(membership, "buying" if voucher_type == "PUR" else "stock"):
+                return _error(PermissionDenied("Your role does not have access to this receipt workflow."))
+            line_rows = payload.get("items")
+            if isinstance(line_rows, list) and line_rows:
+                rec_date = date.fromisoformat(payload["received_date"])
+                party = None
+                if payload.get("party_id"):
+                    party = Party.objects.get(
+                        company=membership.company, pk=payload["party_id"],
+                        party_type=Party.PartyType.SUPPLIER, active=True,
+                    )
+                if voucher_type == "PUR" and not party:
+                    raise ValidationError("A purchase receipt must reference a supplier.")
+                created_lots = []
+                lot_allocations = []
+                total_base = Decimal("0.00")
+                total_qty = Decimal("0.000")
+                line_meta = []
+                seen_lot_nums = set()
+                for row in line_rows:
+                    item = InventoryItem.objects.get(company=membership.company, pk=row["item_id"])
+                    lot_number = str(row["lot_number"]).strip()
+                    quantity = Decimal(str(row["quantity"]))
+                    unit_cost = Decimal(str(row["unit_cost"]))
+                    if (
+                        not lot_number or lot_number in seen_lot_nums
+                        or not quantity.is_finite() or quantity <= 0
+                        or not unit_cost.is_finite() or unit_cost <= 0
+                    ):
+                        raise ValidationError("Each row needs a unique lot number and positive quantity and unit cost.")
+                    if InventoryLot.objects.filter(company=membership.company, lot_number=lot_number).exists():
+                        raise ValidationError(f"Lot number {lot_number} already exists; receive a distinct lot.")
+                    seen_lot_nums.add(lot_number)
+                    lot = InventoryLot.objects.create(
+                        company=membership.company, item=item, lot_number=lot_number,
+                        received_date=rec_date, available_quantity=Decimal("0.000"),
+                        unit_cost=unit_cost, batch_specs=str(row.get("batch_specs", "")),
+                        created_by=request.user,
+                    )
+                    line_total = (quantity * unit_cost).quantize(Decimal("0.01"))
+                    total_base += line_total
+                    total_qty += quantity
+                    created_lots.append(lot)
+                    lot_allocations.append({"lot_id": lot.id, "quantity": str(quantity), "direction": "IN"})
+                    line_meta.append({
+                        "item_id": item.id, "item_name": item.name, "sku": item.sku, "unit": item.unit,
+                        "lot_id": lot.id, "lot_number": lot_number, "quantity": str(quantity),
+                        "unit_cost": str(unit_cost), "line_total": str(line_total),
+                        "batch_specs": str(row.get("batch_specs", "")),
+                    })
+                tax_amount = Decimal(str(payload.get("tax_amount", "0"))).quantize(Decimal("0.01"))
+                if not tax_amount.is_finite() or tax_amount < 0:
+                    raise ValidationError("Purchase tax amount is invalid.")
+                tax_lines = payload.get("tax_lines", [])
+                if not isinstance(tax_lines, list) or any(not isinstance(line, dict) for line in tax_lines):
+                    raise ValidationError("Purchase tax lines must be a list.")
+                allowed_tax_accounts = {"1300"} if membership.company.tax_regime == Company.TaxRegime.HST_VAT else {"1310", "1320", "1330"}
+                tax_total = Decimal("0.00")
+                for tax_line in tax_lines:
+                    account_code = tax_line.get("account_code")
+                    amount = Decimal(str(tax_line.get("amount", "0"))).quantize(Decimal("0.01"))
+                    if account_code not in allowed_tax_accounts or not amount.is_finite() or amount < 0:
+                        raise ValidationError("Purchase tax must use a supported input tax account and non-negative amount.")
+                    tax_total += amount
+                if tax_total != tax_amount:
+                    raise ValidationError("Input tax lines must exactly equal the purchase tax amount.")
+                gross = total_base + tax_amount
+                voucher_lines = [{"account_code": "1200", "debit": str(total_base), "credit": "0"}]
+                voucher_lines.extend({
+                    "account_code": row["account_code"], "debit": str(row["amount"]), "credit": "0",
+                } for row in tax_lines if Decimal(str(row["amount"])) > 0)
+                voucher_lines.append({"account_code": "2100", "debit": "0", "credit": str(gross)})
+                idempotency_ref = payload.get("reference") or request.headers.get("Idempotency-Key") or None
+                narration = str(payload.get("narration") or "").strip() or (
+                    f"Purchase {len(created_lots)} lots ({created_lots[0].lot_number}{'...' if len(created_lots) > 1 else ''})"
+                )
+                voucher = create_draft(
+                    company=membership.company, actor=request.user, voucher_type=voucher_type,
+                    voucher_date=rec_date,
+                    cost_centre=_cost_centre_for(membership, payload.get("cost_centre", "FACTORY")),
+                    narration=narration, lines=voucher_lines, party=party, reference=idempotency_ref,
+                    gross_amount=gross, base_amount=total_base, tax_amount=tax_amount,
+                    metadata={
+                        "total_quantity": str(total_qty), "stock_direction": "IN",
+                        "due_date": payload.get("due_date") or rec_date.isoformat(),
+                        "tax_rate": str(payload.get("tax_rate", "0")),
+                        "tax_type": str(payload.get("tax_type", "CGST_SGST")),
+                        "line_items": line_meta,
+                    },
+                    lot_allocations=lot_allocations,
+                )
+                return JsonResponse({
+                    "lot_ids": [lt.id for lt in created_lots],
+                    "voucher_id": voucher.id, "number": voucher.number,
+                }, status=201)
+
+            item = InventoryItem.objects.get(company=membership.company, pk=payload["item_id"])
+            lot_number = str(payload["lot_number"]).strip()
+            quantity = Decimal(str(payload["quantity"]))
+            unit_cost = Decimal(str(payload["unit_cost"]))
+            if not lot_number or not quantity.is_finite() or quantity <= 0 or not unit_cost.is_finite() or unit_cost <= 0:
+                raise ValidationError("Enter a unique lot number and positive received quantity and unit cost.")
+            if InventoryLot.objects.filter(company=membership.company, lot_number=lot_number).exists():
+                raise ValidationError("Lot numbers are unique; receive a different lot instead of pooling stock.")
+            lot = InventoryLot.objects.create(
+                company=membership.company, item=item, lot_number=lot_number,
+                received_date=date.fromisoformat(payload["received_date"]),
+                available_quantity=Decimal("0.000"), unit_cost=unit_cost,
+                batch_specs=str(payload.get("batch_specs", "")),
+                created_by=request.user,
+            )
+            total = (quantity * unit_cost).quantize(Decimal("0.01"))
+            party = None
+            tax_amount = Decimal("0.00")
+            tax_lines = []
+            if payload.get("party_id"):
+                party = Party.objects.get(
+                    company=membership.company, pk=payload["party_id"],
+                    party_type=Party.PartyType.SUPPLIER, active=True,
+                )
+            if voucher_type == "PUR":
+                if not party:
+                    raise ValidationError("A purchase receipt must reference a supplier.")
+                tax_amount = Decimal(str(payload.get("tax_amount", "0"))).quantize(Decimal("0.01"))
+                if not tax_amount.is_finite() or tax_amount < 0:
+                    raise ValidationError("Purchase tax amount is invalid.")
+                tax_lines = payload.get("tax_lines", [])
+                if not isinstance(tax_lines, list) or any(not isinstance(line, dict) for line in tax_lines):
+                    raise ValidationError("Purchase tax lines must be a list.")
+                allowed_tax_accounts = {"1300"} if membership.company.tax_regime == Company.TaxRegime.HST_VAT else {"1310", "1320", "1330"}
+                tax_total = Decimal("0.00")
+                for tax_line in tax_lines:
+                    account_code = tax_line.get("account_code")
+                    amount = Decimal(str(tax_line.get("amount", "0"))).quantize(Decimal("0.01"))
+                    if account_code not in allowed_tax_accounts or not amount.is_finite() or amount < 0:
+                        raise ValidationError("Purchase tax must use a supported input tax account and non-negative amount.")
+                    tax_total += amount
+                if tax_total != tax_amount:
+                    raise ValidationError("Input tax lines must exactly equal the purchase tax amount.")
+            gross = total + tax_amount
+            voucher_lines = [{"account_code": "1200", "debit": str(total), "credit": "0"}]
+            voucher_lines.extend({
+                "account_code": row["account_code"], "debit": str(row["amount"]), "credit": "0",
+            } for row in tax_lines if Decimal(str(row["amount"])) > 0)
+            voucher_lines.append({"account_code": "2100", "debit": "0", "credit": str(gross)})
+            idempotency_ref = payload.get("reference") or request.headers.get("Idempotency-Key") or None
+            voucher = create_draft(
+                company=membership.company, actor=request.user, voucher_type=voucher_type,
+                voucher_date=date.fromisoformat(payload["received_date"]),
+                cost_centre=_cost_centre_for(membership, payload.get("cost_centre", "FACTORY")),
+                narration=f"{'Purchase' if voucher_type == 'PUR' else 'Stock receipt'} {lot_number}: {item.name}",
+                lines=voucher_lines, party=party, reference=idempotency_ref,
+                gross_amount=gross, base_amount=total, tax_amount=tax_amount,
+                metadata={"item_id": item.id, "quantity": str(quantity), "stock_direction": "IN"},
+                lot_allocations=[{"lot_id": lot.id, "quantity": str(quantity), "direction": "IN"}],
+            )
+            return JsonResponse({"lot_id": lot.id, "voucher_id": voucher.id, "number": voucher.number}, status=201)
+        if not any(_has_module_access(membership, module) for module in ("stock", "selling", "returns", "buying", "production")):
+            return _error(PermissionDenied("Your role does not have inventory access."))
+        lots = InventoryLot.objects.filter(company=membership.company).select_related("item")
+        return JsonResponse([{
+            "id": lot.id, "sku": lot.item.sku, "item": lot.item.name,
+            "item_id": lot.item_id, "unit": lot.item.unit, "unit_cost": str(lot.unit_cost),
+            "lot_number": lot.lot_number, "received_date": lot.received_date.isoformat(),
+            "available_quantity": str(lot.available_quantity),
+            "batch_specs": lot.batch_specs or lot.item.batch_specs,
+        } for lot in lots.order_by("received_date", "lot_number")], safe=False)
+    except Membership.DoesNotExist as exc:
+        return _error(PermissionDenied("You do not have access to this company."))
+    except (InventoryItem.DoesNotExist, Party.DoesNotExist, KeyError, ValueError, InvalidOperation, ValidationError, PermissionDenied) as exc:
+        return _error(exc if isinstance(exc, (ValidationError, PermissionDenied)) else ValidationError(str(exc)))
+
+
+BACKUP_MODELS = [
+    CostCentre, Account, FinancialYear, Membership, Party, InventoryItem, InventoryLot,
+    CompanyPartner, BillOfMaterials, BOMLine, Voucher, CapitalContribution, FixedAsset,
+    VoucherLine, GLEntry, VoucherLotAllocation,
+    StockMovement, ProductionOrder, ProductionMaterial, PayrollRun, PayrollLine,
+    BankReconciliation, PendingSignup, AuditLog,
+]
+
+
+@api_view(["GET"])
+@permission_classes([IsAuthenticated])
+def company_backup(request, company_id):
+    try:
+        membership = _membership(request.user, company_id)
+        if membership.role not in {Membership.Role.ADMIN, Membership.Role.CA}:
+            return _error(PermissionDenied("Only Admin or CA can create a company backup."))
+        user_model = get_user_model()
+        objects = []
+        for model in BACKUP_MODELS:
+            queryset = model.objects.filter(company=membership.company) if any(
+                field.name == "company" for field in model._meta.fields
+            ) else model.objects.none()
+            if model is VoucherLine:
+                queryset = VoucherLine.objects.filter(voucher__company=membership.company)
+            elif model is GLEntry:
+                queryset = GLEntry.objects.filter(company=membership.company)
+            elif model is VoucherLotAllocation:
+                queryset = VoucherLotAllocation.objects.filter(voucher__company=membership.company)
+            elif model is BOMLine:
+                queryset = BOMLine.objects.filter(bom__company=membership.company)
+            elif model is ProductionMaterial:
+                queryset = ProductionMaterial.objects.filter(order__company=membership.company)
+            elif model is PayrollLine:
+                queryset = PayrollLine.objects.filter(run__company=membership.company)
+            elif model is CapitalContribution:
+                queryset = CapitalContribution.objects.filter(partner__company=membership.company)
+            objects.extend(json.loads(serializers.serialize("json", queryset)))
+        user_model = get_user_model()
+        referenced_user_ids = set()
+        for fixture in objects:
+            model = apps.get_model(fixture["model"])
+            for field in model._meta.fields:
+                if field.is_relation and field.remote_field.model == user_model and field.name in fixture["fields"]:
+                    referenced_user_ids.add(fixture["fields"][field.name])
+        payload = {
+            "format": "unitbiz-company-backup-v1",
+            "company": {"id": membership.company_id, **model_to_dict(membership.company)},
+            "users": {str(user.id): user.username for user in user_model.objects.filter(pk__in=referenced_user_ids)},
+            "objects": objects,
+        }
+        name = f"{membership.company.code or membership.company_id}_UnitBiz_Backup_{date.today().isoformat()}.json"
+        return HttpResponse(
+            json.dumps(payload, ensure_ascii=True, separators=(",", ":")),
+            content_type="application/json",
+            headers={"Content-Disposition": f'attachment; filename="{name}"'},
+        )
+    except Membership.DoesNotExist as exc:
+        return _error(PermissionDenied("You do not have access to this company."))
+
+
+@api_view(["POST"])
+@permission_classes([IsAuthenticated])
+def company_restore(request, company_id):
+    try:
+        membership = _membership(request.user, company_id)
+        if membership.role not in {Membership.Role.ADMIN, Membership.Role.CA}:
+            return _error(PermissionDenied("Only Admin or CA can restore company data."))
+        backup_file = request.FILES.get("file")
+        if not backup_file or backup_file.size > 50 * 1024 * 1024:
+            raise ValidationError("Select a JSON backup no larger than 50 MB.")
+        try:
+            payload = json.loads(backup_file.read().decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise ValidationError("Backup file is not valid UTF-8 JSON.") from exc
+        if payload.get("format") != "unitbiz-company-backup-v1":
+            raise ValidationError("Unsupported UnitBiz backup format.")
+        source_company = payload.get("company", {})
+        company_matches = (
+            source_company.get("code") == membership.company.code
+            if source_company.get("code")
+            else source_company.get("name") == membership.company.name
+        )
+        if not company_matches:
+            raise ValidationError("Backup company code does not match the selected company.")
+        if not isinstance(payload.get("objects"), list) or not isinstance(payload.get("users"), dict):
+            raise ValidationError("Backup data is incomplete.")
+
+        user_model = get_user_model()
+        user_ids = {}
+        for old_id, username in payload["users"].items():
+            user = user_model.objects.filter(username=username).first()
+            if not user:
+                raise ValidationError(f"Backup requires existing user '{username}' before restore.")
+            user_ids[str(old_id)] = user.pk
+        fixtures = payload["objects"]
+        allowed_models = {model._meta.label_lower: model for model in BACKUP_MODELS}
+        for fixture in fixtures:
+            if fixture.get("model") not in allowed_models or not isinstance(fixture.get("fields"), dict):
+                raise ValidationError("Backup includes an unsupported model record.")
+            model = allowed_models[fixture["model"]]
+            fields = fixture["fields"]
+            if "company" in fields:
+                fields["company"] = membership.company_id
+            for field in model._meta.fields:
+                if (
+                    field.is_relation and field.remote_field.model == user_model
+                    and field.name in fields and fields[field.name] is not None
+                ):
+                    old_user_id = str(fields[field.name])
+                    if old_user_id not in user_ids:
+                        raise ValidationError(
+                            f"Backup {fixture['model']} references user field {field.name} "
+                            f"with ID {old_user_id}, which is missing from its manifest."
+                        )
+                    fields[field.name] = user_ids[old_user_id]
+
+        try:
+            with transaction.atomic():
+                company = membership.company
+                AuditLog.objects.filter(company=company).delete()
+                PendingSignup.objects.filter(company=company).delete()
+                BankReconciliation.objects.filter(company=company).delete()
+                FixedAsset.objects.filter(company=company).delete()
+                CapitalContribution.objects.filter(partner__company=company).delete()
+                CompanyPartner.objects.filter(company=company).delete()
+                PayrollLine.objects.filter(run__company=company).delete()
+                PayrollRun.objects.filter(company=company).delete()
+                ProductionMaterial.objects.filter(order__company=company).delete()
+                ProductionOrder.objects.filter(company=company).delete()
+                BOMLine.objects.filter(bom__company=company).delete()
+                BillOfMaterials.objects.filter(company=company).delete()
+                StockMovement.objects.filter(company=company).delete()
+                VoucherLotAllocation.objects.filter(voucher__company=company).delete()
+                GLEntry.objects.filter(company=company).delete()
+                VoucherLine.objects.filter(voucher__company=company).delete()
+                Voucher.objects.filter(company=company).delete()
+                InventoryLot.objects.filter(company=company).delete()
+                InventoryItem.objects.filter(company=company).delete()
+                Party.objects.filter(company=company).delete()
+                FinancialYear.objects.filter(company=company).delete()
+                Membership.objects.filter(company=company).delete()
+                Account.objects.filter(company=company).delete()
+                CostCentre.objects.filter(company=company).delete()
+                company_data = source_company
+                company.name = company_data["name"]
+                company.country = company_data["country"]
+                company.currency = company_data["currency"]
+                company.numbering_format = company_data["numbering_format"]
+                company.tax_regime = company_data["tax_regime"]
+                company.fy_start_month = company_data["fy_start_month"]
+                company.approval_limits = company_data.get("approval_limits", company.approval_limits)
+                company.save()
+                for fixture in fixtures:
+                    model = allowed_models[fixture["model"]]
+                    if model.objects.filter(pk=fixture["pk"]).exists():
+                        raise ValidationError(
+                            f"Restore cannot safely reuse {model._meta.object_name} ID {fixture['pk']}; another company owns it."
+                        )
+                restored = serializers.deserialize("json", json.dumps(fixtures))
+                for item in restored:
+                    item.save()
+                if not Membership.objects.filter(
+                    company=company, user=request.user, role=Membership.Role.ADMIN, active=True
+                ).exists():
+                    raise ValidationError("The backup must preserve the restoring administrator's company access.")
+        except IntegrityError as exc:
+            raise ValidationError("Backup references conflict with existing database records.") from exc
+        return JsonResponse({"message": "Company data restored successfully from the verified backup."})
+    except Membership.DoesNotExist as exc:
+        return _error(PermissionDenied("You do not have access to this company."))
+    except (KeyError, ValueError, ValidationError) as exc:
+        return _error(exc if isinstance(exc, ValidationError) else ValidationError("Backup data could not be restored."))
+
+
+@api_view(["GET", "POST"])
+@permission_classes([IsAuthenticated])
+def pending_signups(request, company_id):
+    try:
+        company = Company.objects.get(pk=company_id)
+        if request.method == "GET":
+            membership = _membership(request.user, company_id)
+            if membership.role not in {Membership.Role.ADMIN, Membership.Role.OWNER}:
+                return _error(PermissionDenied("Only company administrators can review signup requests."))
+            return JsonResponse([{
+                "id": item.id, "username": item.username, "email": item.email,
+                "request_type": item.request_type,
+                "requested_role": item.requested_role,
+                "requested_cost_centre": item.requested_cost_centre.code if item.requested_cost_centre else "",
+                "profile_data": item.profile_data,
+                "created_at": item.created_at.isoformat(),
+            } for item in PendingSignup.objects.filter(company=company, status=PendingSignup.Status.PENDING)], safe=False)
+
+        payload = _json(request)
+        username = str(payload.get("username", "")).strip()
+        email = str(payload.get("email", "")).strip()
+        password = str(payload.get("password", ""))
+        user_model = get_user_model()
+        candidate = user_model(username=username, email=email)
+        validate_password(password, candidate)
+        if user_model.objects.filter(username__iexact=username).exists():
+            raise ValidationError("That user ID is already registered.")
+        if PendingSignup.objects.filter(company=company, username__iexact=username, status="PENDING").exists():
+            raise ValidationError("A signup request for that user ID is already pending.")
+        centre = None
+        if payload.get("cost_centre"):
+            centre = CostCentre.objects.get(company=company, code=payload["cost_centre"])
+        signup = PendingSignup.objects.create(
+            company=company, username=username, email=email,
+            password_hash=make_password(password), requested_role=Membership.Role.STAFF,
+            requested_cost_centre=centre,
+        )
+        return JsonResponse({"id": signup.id, "message": "Signup request submitted for company Admin approval."}, status=201)
+    except Company.DoesNotExist as exc:
+        return JsonResponse({"error": "Company not found."}, status=404)
+    except Membership.DoesNotExist as exc:
+        return _error(PermissionDenied("Admin membership is required to review signups."))
+    except (KeyError, ValueError, ValidationError, CostCentre.DoesNotExist) as exc:
+        return _error(exc if isinstance(exc, ValidationError) else ValidationError("Signup request details are invalid."))
+
+
+@api_view(["POST"])
+@permission_classes([IsAuthenticated])
+def review_signup(request, company_id, signup_id):
+    try:
+        reviewer = _membership(request.user, company_id)
+        if reviewer.role not in {Membership.Role.ADMIN, Membership.Role.OWNER}:
+            return _error(PermissionDenied("Only company administrators can review signup requests."))
+        signup = PendingSignup.objects.select_for_update().get(
+            pk=signup_id, company_id=company_id, status=PendingSignup.Status.PENDING
+        )
+        action = _json(request).get("action")
+        if action == "REJECT":
+            signup.status = PendingSignup.Status.REJECTED
+            signup.reviewed_by = request.user
+            signup.save(update_fields=["status", "reviewed_by"])
+            if signup.request_type == PendingSignup.RequestType.PROFILE_UPDATE:
+                AuditLog.objects.create(
+                    company_id=company_id, actor=request.user, action="PROFILE_UPDATE_REJECTED",
+                    entity_type="Membership", entity_id=str(signup.pk),
+                    details={"username": signup.username},
+                )
+            return JsonResponse({"status": signup.status})
+        if signup.request_type == PendingSignup.RequestType.PROFILE_UPDATE:
+            if action != "APPROVE":
+                raise ValidationError("Review action must be APPROVE or REJECT.")
+            pdata = signup.profile_data or {}
+            with transaction.atomic():
+                user_model = get_user_model()
+                target_user = user_model.objects.filter(
+                    pk=pdata.get("user_id")
+                ).first() or user_model.objects.filter(username__iexact=signup.username).first()
+                if not target_user:
+                    raise ValidationError("Target user account no longer exists.")
+                target_user.first_name = str(pdata.get("first_name", target_user.first_name)).strip()
+                target_user.last_name = str(pdata.get("last_name", target_user.last_name)).strip()
+                if pdata.get("email"):
+                    target_user.email = str(pdata["email"]).strip()
+                target_user.save(update_fields=["first_name", "last_name", "email"])
+                Membership.objects.filter(user=target_user, company_id=company_id).update(
+                    phone_number=_validate_phone(pdata.get("phone", "")),
+                    address=str(pdata.get("address", "")).strip(),
+                )
+                signup.status = PendingSignup.Status.APPROVED
+                signup.reviewed_by = request.user
+                signup.save(update_fields=["status", "reviewed_by"])
+                AuditLog.objects.create(
+                    company_id=company_id, actor=request.user, action="PROFILE_UPDATE_APPROVED",
+                    entity_type="Membership", entity_id=str(target_user.pk),
+                    details={"username": target_user.username, "email": target_user.email},
+                )
+            return JsonResponse({"status": signup.status, "username": signup.username})
+        if action != "APPROVE" or not signup.requested_cost_centre_id:
+            raise ValidationError("Approve only after a cost centre is assigned, or reject the request.")
+        with transaction.atomic():
+            user_model = get_user_model()
+            if user_model.objects.filter(username__iexact=signup.username).exists():
+                raise ValidationError("This user ID has since been registered.")
+            user = user_model(username=signup.username, email=signup.email, password=signup.password_hash, is_active=True)
+            user.save()
+            Membership.objects.create(
+                user=user, company_id=company_id, role=Membership.Role.STAFF,
+                default_cost_centre=signup.requested_cost_centre,
+            )
+            signup.status = PendingSignup.Status.APPROVED
+            signup.reviewed_by = request.user
+            signup.save(update_fields=["status", "reviewed_by"])
+        return JsonResponse({"status": signup.status, "username": signup.username})
+    except Membership.DoesNotExist as exc:
+        return _error(PermissionDenied("Only company Admin can review signup requests."))
+    except PendingSignup.DoesNotExist as exc:
+        return JsonResponse({"error": "Pending signup request not found."}, status=404)
+    except (ValueError, ValidationError) as exc:
+        return _error(exc if isinstance(exc, ValidationError) else ValidationError("Review action is invalid."))
+
+
+@api_view(["GET", "POST"])
+@permission_classes([IsAuthenticated])
+def cross_company_access(request, company_id):
+    try:
+        source = _membership(request.user, company_id)
+        eligible_roles = {
+            Membership.Role.ADMIN, Membership.Role.OWNER, Membership.Role.CA,
+            Membership.Role.CEO, Membership.Role.GM,
+        }
+        if source.role not in eligible_roles:
+            return _error(PermissionDenied("Cross-company access is restricted to ADMIN, CA, CEO, and GM roles."))
+        if request.method == "GET":
+            accessible = [{
+                "id": member.company_id, "code": member.company.code, "name": member.company.name,
+                "role": member.role,
+            } for member in Membership.objects.filter(user=request.user, active=True).select_related("company")]
+            available = [{
+                "id": company.id, "code": company.code, "name": company.name,
+            } for company in Company.objects.exclude(memberships__user=request.user).order_by("name")]
+            return JsonResponse({"accessible": accessible, "available": available})
+        target_id = _json(request).get("company_id")
+        try:
+            target = Company.objects.get(pk=target_id)
+        except Company.DoesNotExist as exc:
+            raise ValidationError("Target company does not exist.") from exc
+        membership, created = Membership.objects.get_or_create(
+            user=request.user, company=target, defaults={"role": source.role}
+        )
+        if not created and not membership.active:
+            membership.active = True
+            membership.role = source.role
+            membership.save(update_fields=["active", "role"])
+        return JsonResponse({"company": target.name, "role": membership.role}, status=201 if created else 200)
+    except Membership.DoesNotExist as exc:
+        return _error(PermissionDenied("Executive membership is required."))
+    except (ValueError, ValidationError) as exc:
+        return _error(exc if isinstance(exc, ValidationError) else ValidationError("Cross-company request is invalid."))
+
+
+@api_view(["GET", "POST"])
+@permission_classes([IsAuthenticated])
+def payroll(request, company_id):
+    try:
+        membership = _membership(request.user, company_id)
+        if not _has_module_access(membership, "petty_cash"):
+            return _error(PermissionDenied("Your role does not have salary and petty cash access."))
+        if request.method == "GET":
+            runs = PayrollRun.objects.filter(company=membership.company).select_related("cost_centre", "created_by")
+            if membership.role == Membership.Role.STAFF:
+                runs = runs.filter(created_by=request.user)
+            serialized = []
+            for run in runs.order_by("-period_end", "-id"):
+                lines_qs = list(run.lines.select_related("worker", "paid_voucher", "paid_voucher__approved_by"))
+                bank_sum = Decimal("0.00")
+                cash_sum = Decimal("0.00")
+                worker_rows = []
+                sheet_title = ""
+                for line in lines_qs:
+                    meta = (line.paid_voucher.metadata or {}) if line.paid_voucher_id else {}
+                    if not sheet_title and meta.get("sheet_title"):
+                        sheet_title = str(meta.get("sheet_title"))
+                    net_val = line.gross_amount - line.tax_amount - line.other_cuts
+                    p_mode = str(meta.get("payout_mode") or ("CASH" if meta.get("pay_from_account") == "1010" else "BANK")).upper()
+                    if p_mode == "CASH":
+                        cash_sum += net_val
+                    else:
+                        bank_sum += net_val
+                    worker_rows.append({
+                        "id": line.id, "worker": line.worker.name, "worker_id": line.worker_id,
+                        "gross": str(line.gross_amount), "tax": str(line.tax_amount),
+                        "other_cuts": str(line.other_cuts),
+                        "net": str(net_val),
+                        "voucher": line.paid_voucher.number if line.paid_voucher_id else "",
+                        "voucher_id": line.paid_voucher_id,
+                        "voucher_status": line.paid_voucher.status if line.paid_voucher_id else "",
+                        "approved_by": line.paid_voucher.approved_by.username if (line.paid_voucher_id and line.paid_voucher.approved_by_id) else "",
+                        "paid_date": line.paid_voucher.posted_at.date().isoformat() if (line.paid_voucher_id and line.paid_voucher.posted_at) else "",
+                        "payout_mode": p_mode,
+                        "account_details": meta.get("account_details", ""),
+                        "salary_type": meta.get("salary_type", "MONTHLY"),
+                        "working_days": meta.get("working_days", "0"),
+                        "daily_rate": meta.get("daily_rate", "0"),
+                        "vacation_pay": meta.get("vacation_pay", "0"),
+                        "ded1_label": meta.get("ded1_label", "PF"),
+                        "pf": meta.get("pf", str(line.tax_amount)),
+                        "ded2_label": meta.get("ded2_label", "PT"),
+                        "pt": meta.get("pt", "0"),
+                        "ded3_label": meta.get("ded3_label", "ESI"),
+                        "esi": meta.get("esi", "0"),
+                        "advance_deduction": meta.get("advance_deduction", "0"),
+                        "other_deductions": meta.get("other_deductions", str(line.other_cuts)),
+                    })
+                serialized.append({
+                    "id": run.id, "period_start": run.period_start.isoformat(),
+                    "period_end": run.period_end.isoformat(), "cost_centre": run.cost_centre.code,
+                    "cost_centre_name": run.cost_centre.name,
+                    "title": sheet_title or f"Salary Sheet ({run.period_start.isoformat()} to {run.period_end.isoformat()})",
+                    "created_by": run.created_by.username if run.created_by_id else "",
+                    "status": run.status,
+                    "bank_sum": str(bank_sum),
+                    "cash_sum": str(cash_sum),
+                    "workers": worker_rows,
+                })
+            return JsonResponse(serialized, safe=False)
+
+        payload = _json(request)
+        centre = _cost_centre_for(membership, payload.get("cost_centre", "HO"))
+        period_start, period_end = date.fromisoformat(payload["period_start"]), date.fromisoformat(payload["period_end"])
+        if period_end < period_start:
+            raise ValidationError("Payroll period end must be on or after its start date.")
+        workers = payload.get("workers", [])
+        if not isinstance(workers, list) or not workers or any(not isinstance(item, dict) for item in workers):
+            raise ValidationError("Add at least one worker to the salary sheet.")
+        default_account_code = str(payload.get("pay_from_account", "1010"))
+        default_cash_account = _account(membership.company, default_account_code)
+        if not default_cash_account.is_cash_or_bank:
+            raise ValidationError("Payroll must be paid from an active Cash or Bank account.")
+        bank_account_fallback = Account.objects.filter(
+            company=membership.company, is_cash_or_bank=True, active=True
+        ).exclude(code="1010").first() or default_cash_account
+        sheet_title = str(payload.get("title", "")).strip()
+        with transaction.atomic():
+            idem_key = payload.get("reference") or request.headers.get("Idempotency-Key") or None
+            run = PayrollRun.objects.create(
+                company=membership.company, period_start=period_start, period_end=period_end,
+                cost_centre=centre, created_by=request.user,
+            )
+            for idx, entry in enumerate(workers):
+                worker_query = Party.objects.filter(
+                    company=membership.company, pk=entry["worker_id"],
+                    party_type=Party.PartyType.WORKER, active=True,
+                )
+                worker = worker_query.first()
+                if not worker:
+                    raise ValidationError("Select an active worker you are allowed to access.")
+                gross = Decimal(str(entry["gross_amount"]))
+                tax = Decimal(str(entry.get("tax_amount", "0")))
+                cuts = Decimal(str(entry.get("other_cuts", "0")))
+                net = gross - tax - cuts
+                if not all(value.is_finite() for value in (gross, tax, cuts)) or gross <= 0 or tax < 0 or cuts < 0 or net < 0:
+                    raise ValidationError(f"Salary amounts for {worker.name} are invalid.")
+                payout_mode = str(entry.get("payout_mode", "")).upper()
+                if payout_mode == "CASH":
+                    line_account = _account(membership.company, "1010")
+                elif payout_mode in {"BANK", "UPI"}:
+                    line_account = _account(membership.company, str(entry.get("pay_from_account") or bank_account_fallback.code))
+                else:
+                    line_account = default_cash_account
+                    payout_mode = "CASH" if line_account.code == "1010" else "BANK"
+                line = PayrollLine.objects.create(
+                    run=run, worker=worker, gross_amount=gross,
+                    tax_amount=tax, other_cuts=cuts,
+                )
+                voucher_lines = [
+                    {"account_code": "5200", "debit": str(gross), "credit": "0", "description": f"Salary: {worker.name}"},
+                ]
+                if net > 0:
+                    voucher_lines.append({
+                        "account_code": line_account.code, "debit": "0", "credit": str(net),
+                        "description": f"Net salary ({payout_mode}): {worker.name}",
+                    })
+                if tax > 0:
+                    voucher_lines.append({
+                        "account_code": "2200", "debit": "0", "credit": str(tax),
+                        "description": f"Salary statutory tax withheld: {worker.name}",
+                    })
+                if cuts > 0:
+                    voucher_lines.append({
+                        "account_code": "1400", "debit": "0", "credit": str(cuts),
+                        "description": f"Staff advances / deductions recovered: {worker.name}",
+                    })
+                voucher_meta = {
+                    "payroll_line_id": line.id,
+                    "pay_from_account": line_account.code,
+                    "payout_mode": payout_mode,
+                    "unit_cash_check": line_account.code == "1010",
+                    "sheet_title": sheet_title,
+                    "account_details": str(entry.get("account_details", "")),
+                    "salary_type": str(entry.get("salary_type", "MONTHLY")),
+                    "working_days": str(entry.get("working_days", "0")),
+                    "daily_rate": str(entry.get("daily_rate", "0")),
+                    "vacation_pay": str(entry.get("vacation_pay", "0")),
+                    "ded1_label": str(entry.get("ded1_label", "PF")),
+                    "pf": str(entry.get("pf", str(tax))),
+                    "ded2_label": str(entry.get("ded2_label", "PT")),
+                    "pt": str(entry.get("pt", "0")),
+                    "ded3_label": str(entry.get("ded3_label", "ESI")),
+                    "esi": str(entry.get("esi", "0")),
+                    "advance_deduction": str(entry.get("advance_deduction", "0")),
+                    "other_deductions": str(entry.get("other_deductions", str(cuts))),
+                }
+                voucher = create_draft(
+                    company=membership.company, actor=request.user, voucher_type="SAL",
+                    voucher_date=period_end, cost_centre=centre,
+                    narration=f"Salary {period_start.isoformat()} to {period_end.isoformat()} - {worker.name}",
+                    reference=f"{idem_key}:{idx}" if idem_key else None,
+                    party=worker, gross_amount=gross, base_amount=gross - tax - cuts,
+                    tax_amount=tax, other_cuts=cuts, payment_status="UNPAID",
+                    metadata=voucher_meta,
+                    lines=voucher_lines,
+                )
+                line.paid_voucher = voucher
+                line.save(update_fields=["paid_voucher"])
+        return JsonResponse({"id": run.id, "workers": len(workers), "status": run.status}, status=201)
+    except Membership.DoesNotExist as exc:
+        return _error(PermissionDenied("You do not have access to this company."))
+    except (Party.DoesNotExist, Account.DoesNotExist, KeyError, ValueError, InvalidOperation, ValidationError, PermissionDenied) as exc:
+        return _error(exc if isinstance(exc, (ValidationError, PermissionDenied)) else ValidationError(str(exc)))
+
+
+@api_view(["POST"])
+@permission_classes([IsAuthenticated])
+@transaction.atomic
+def payroll_pay(request, company_id, run_id):
+    try:
+        membership = _membership(request.user, company_id)
+        if not membership.can_approve or not _has_module_access(membership, "approvals"):
+            return _error(PermissionDenied("Only Accountant, CA, or Admin can pay a salary sheet."))
+        run = PayrollRun.objects.select_related("company").get(pk=run_id, company=membership.company)
+        payload = _json(request)
+        line_ids = payload.get("line_ids")
+        if line_ids is not None and (
+            not isinstance(line_ids, list) or any(not isinstance(line_id, int) for line_id in line_ids)
+        ):
+            raise ValidationError("Selected salary line IDs must be a list of integers.")
+        lines = run.lines.select_related("paid_voucher").filter(paid_voucher__status=Voucher.Status.DRAFT)
+        if line_ids is not None:
+            lines = lines.filter(pk__in=line_ids)
+        lines = list(lines)
+        if not lines:
+            raise ValidationError("No unpaid salary vouchers are selected.")
+        for line in lines:
+            posted = post_voucher(voucher_id=line.paid_voucher_id, actor=request.user)
+            posted.payment_status = "PAID"
+            posted.save(update_fields=["payment_status"])
+        if not run.lines.filter(Q(paid_voucher__isnull=True) | Q(paid_voucher__status=Voucher.Status.DRAFT)).exists():
+            run.status = PayrollRun.Status.PAID
+            run.save(update_fields=["status"])
+        return JsonResponse({"paid": len(lines), "numbers": [line.paid_voucher.number for line in lines]})
+    except (Membership.DoesNotExist, PayrollRun.DoesNotExist) as exc:
+        return _error(PermissionDenied("Payroll run is not available to this company."))
+    except (KeyError, ValueError, ValidationError, PermissionDenied) as exc:
+        return _error(exc if isinstance(exc, (ValidationError, PermissionDenied)) else ValidationError("Salary payment request is invalid."))
+
+
+@api_view(["GET", "POST"])
+@permission_classes([IsAuthenticated])
+def bank_reconciliation(request, company_id):
+    try:
+        membership = _membership(request.user, company_id)
+        if not _has_module_access(membership, "payments"):
+            return _error(PermissionDenied("Your role does not have Payments access."))
+        if request.method == "GET":
+            rows = BankReconciliation.objects.filter(company=membership.company).select_related(
+                "voucher", "voucher__party", "bank_account", "reconciled_by"
+            ).order_by("-voucher__voucher_date")
+            return JsonResponse([{
+                "id": row.id, "voucher_id": row.voucher_id,
+                "number": row.voucher.number, "date": row.voucher.voucher_date.isoformat(),
+                "party": row.voucher.party.name if row.voucher.party_id else "",
+                "amount": str(row.voucher.gross_amount or row.voucher.lines.aggregate(total=Sum("debit"))["total"] or 0),
+                "bank_account": row.bank_account.name, "utr_or_cheque": row.utr_or_cheque,
+                "cleared_date": row.cleared_date.isoformat() if row.cleared_date else "",
+                "status": row.status,
+            } for row in rows], safe=False)
+        if not membership.can_approve:
+            return _error(PermissionDenied("Only Accountant, CA, or Admin can reconcile bank transactions."))
+        payload = _json(request)
+        voucher = Voucher.objects.get(company=membership.company, pk=payload["voucher_id"], status=Voucher.Status.POSTED)
+        bank = Account.objects.get(
+            company=membership.company, code=payload["bank_account"], is_cash_or_bank=True, active=True
+        )
+        if not GLEntry.objects.filter(voucher=voucher, account=bank).exists():
+            raise ValidationError("Selected cash / bank account is not part of this posted voucher.")
+        utr = str(payload["utr_or_cheque"]).strip()
+        if not utr:
+            raise ValidationError("UTR or cheque number is required to reconcile a transaction.")
+        cleared_date = date.fromisoformat(payload["cleared_date"]) if payload.get("cleared_date") else None
+        reconciliation, _ = BankReconciliation.objects.update_or_create(
+            company=membership.company, voucher=voucher,
+            defaults={
+                "bank_account": bank, "utr_or_cheque": utr, "cleared_date": cleared_date,
+                "status": BankReconciliation.Status.CLEARED if cleared_date else BankReconciliation.Status.PENDING,
+                "reconciled_by": request.user,
+            },
+        )
+        voucher.utr_or_cheque = utr
+        voucher.cleared_date = cleared_date
+        voucher.save(update_fields=["utr_or_cheque", "cleared_date"])
+        AuditLog.objects.create(
+            company=membership.company, actor=request.user, action="BANK_RECONCILED",
+            entity_type="Voucher", entity_id=str(voucher.pk),
+            details={"utr_or_cheque": utr, "status": reconciliation.status},
+        )
+        return JsonResponse({"id": reconciliation.id, "status": reconciliation.status})
+    except Membership.DoesNotExist as exc:
+        return _error(PermissionDenied("You do not have access to this company."))
+    except (Voucher.DoesNotExist, Account.DoesNotExist) as exc:
+        return _error(ValidationError("Select a posted voucher and matching company bank account."))
+    except (KeyError, ValueError, ValidationError, PermissionDenied) as exc:
+        return _error(exc if isinstance(exc, (ValidationError, PermissionDenied)) else ValidationError("Reconciliation details are invalid."))
+
+
+@api_view(["GET", "POST"])
+@permission_classes([IsAuthenticated])
+def inventory_items(request, company_id):
+    try:
+        membership = _membership(request.user, company_id)
+        if request.method == "GET":
+            if not any(_has_module_access(membership, module) for module in ("stock", "selling", "returns", "buying", "production")):
+                return _error(PermissionDenied("Your role does not have inventory access."))
+            items = InventoryItem.objects.filter(company=membership.company).annotate(
+                available_stock=Sum("lots__available_quantity")
+            )
+            return JsonResponse([{
+                "id": item.id, "sku": item.sku, "name": item.name,
+                "unit": item.unit, "batch_specs": item.batch_specs,
+                "available_stock": str(item.available_stock or Decimal("0.000")),
+            } for item in items.order_by("sku")], safe=False)
+        if not _has_module_access(membership, "stock"):
+            return _error(PermissionDenied("Your role does not have Stock access."))
+        payload = _json(request)
+        item = InventoryItem.objects.create(
+            company=membership.company, sku=str(payload["sku"]).strip(),
+            name=str(payload["name"]).strip(), unit=str(payload.get("unit", "pcs")).strip(),
+            batch_specs=str(payload.get("batch_specs", "")).strip(), created_by=request.user,
+        )
+        AuditLog.objects.create(
+            company=membership.company, actor=request.user, action="STOCK_ITEM_CREATED",
+            entity_type="InventoryItem", entity_id=str(item.pk), details={"sku": item.sku},
+        )
+        return JsonResponse({"id": item.id, "sku": item.sku, "name": item.name}, status=201)
+    except Membership.DoesNotExist as exc:
+        return _error(PermissionDenied("You do not have access to this company."))
+    except (KeyError, ValueError, ValidationError) as exc:
+        return _error(ValidationError("Provide a unique SKU and item name."))
+
+
+@api_view(["GET", "POST"])
+@permission_classes([IsAuthenticated])
+def parties(request, company_id):
+    try:
+        membership = _membership(request.user, company_id)
+        party_module = {
+            Party.PartyType.CUSTOMER: "customers",
+            Party.PartyType.SUPPLIER: "suppliers",
+            Party.PartyType.WORKER: "petty_cash",
+        }
+        if request.method == "GET":
+            rows = Party.objects.filter(company=membership.company, active=True)
+            party_type = request.query_params.get("type")
+            if party_type:
+                if not _has_module_access(membership, party_module.get(party_type, "")):
+                    return _error(PermissionDenied("Your role does not have access to this party directory."))
+                rows = rows.filter(party_type=party_type)
+            else:
+                allowed_types = [kind for kind, module in party_module.items() if _has_module_access(membership, module)]
+                rows = rows.filter(party_type__in=allowed_types)
+            return JsonResponse([{
+                "id": party.id, "party_type": party.party_type, "name": party.name,
+                "email": party.email, "phone": party.phone, "tax_id": party.tax_id,
+            } for party in rows], safe=False)
+        payload = _json(request)
+        party_type = payload.get("party_type")
+        if party_type not in Party.PartyType.values:
+            raise ValidationError("Select Customer, Supplier, or Staff / Worker.")
+        if not _has_module_access(membership, party_module[party_type]):
+            return _error(PermissionDenied("Your role does not have access to this party directory."))
+        party = Party.objects.create(
+            company=membership.company, party_type=party_type,
+            name=str(payload["name"]).strip(), email=str(payload.get("email", "")).strip(),
+            phone=str(payload.get("phone", "")).strip(), tax_id=str(payload.get("tax_id", "")).strip(),
+            created_by=request.user,
+        )
+        AuditLog.objects.create(
+            company=membership.company, actor=request.user, action="PARTY_CREATED",
+            entity_type="Party", entity_id=str(party.pk), details={"type": party.party_type, "name": party.name},
+        )
+        return JsonResponse({"id": party.id, "name": party.name, "party_type": party.party_type}, status=201)
+    except Membership.DoesNotExist as exc:
+        return _error(PermissionDenied("You do not have access to this company."))
+    except (KeyError, ValueError, ValidationError) as exc:
+        return _error(exc if isinstance(exc, ValidationError) else ValidationError("Party details are incomplete."))
+
+
+@api_view(["GET"])
+@permission_classes([IsAuthenticated])
+def stock_movements(request, company_id):
+    try:
+        membership = _membership(request.user, company_id)
+        if not _has_module_access(membership, "stock_ledger"):
+            return _error(PermissionDenied("Your role does not have Stock Movement Ledger access."))
+        movements = StockMovement.objects.filter(company=membership.company).select_related("lot", "lot__item", "voucher", "voucher__cost_centre")
+        lot_id = request.query_params.get("lot")
+        if lot_id:
+            movements = movements.filter(lot_id=lot_id)
+        rows, lot_balances = [], {}
+        for movement in movements.order_by("lot_id", "voucher__voucher_date", "created_at", "id"):
+            balance = lot_balances.get(movement.lot_id, Decimal("0.000"))
+            balance += movement.quantity_in - movement.quantity_out
+            lot_balances[movement.lot_id] = balance
+            rows.append({
+                "id": movement.id, "lot": movement.lot.lot_number,
+                "item": movement.lot.item.name, "date": movement.voucher.voucher_date.isoformat(),
+                "voucher": movement.voucher.number, "cost_centre": movement.voucher.cost_centre.code,
+                "quantity_in": str(movement.quantity_in), "quantity_out": str(movement.quantity_out),
+                "balance": str(balance),
+            })
+        return JsonResponse(rows, safe=False)
+    except Membership.DoesNotExist as exc:
+        return _error(PermissionDenied("You do not have access to this company."))
+
+
+@api_view(["GET", "POST"])
+@permission_classes([IsAuthenticated])
+def boms(request, company_id):
+    try:
+        membership = _membership(request.user, company_id)
+        if not _has_module_access(membership, "production"):
+            return _error(PermissionDenied("Your role does not have Factory Production access."))
+        if request.method == "GET":
+            rows = BillOfMaterials.objects.filter(company=membership.company).select_related("output_item", "cost_centre")
+            return JsonResponse([{
+                "id": bom.id, "code": bom.code, "name": bom.name,
+                "output_item": bom.output_item.name, "output_sku": bom.output_item.sku,
+                "cost_centre": bom.cost_centre.code,
+                "lines": [{
+                    "item_id": line.item_id, "item": line.item.name,
+                    "sku": line.item.sku, "quantity": str(line.quantity),
+                } for line in bom.lines.select_related("item")],
+            } for bom in rows], safe=False)
+        payload = _json(request)
+        output = InventoryItem.objects.get(company=membership.company, pk=payload["output_item_id"])
+        centre = _cost_centre_for(membership, payload.get("cost_centre", "FACTORY"))
+        if centre.code != "FACTORY":
+            raise ValidationError("Factory BOMs must be tagged to the Factory cost centre.")
+        lines = payload.get("lines", [])
+        if not lines:
+            raise ValidationError("A BOM requires at least one component item.")
+        with transaction.atomic():
+            bom = BillOfMaterials.objects.create(
+                company=membership.company, code=str(payload["code"]).strip(),
+                name=str(payload["name"]).strip(), output_item=output,
+                cost_centre=centre, created_by=request.user,
+            )
+            for entry in lines:
+                item = InventoryItem.objects.get(company=membership.company, pk=entry["item_id"])
+                qty = Decimal(str(entry["quantity"]))
+                if not qty.is_finite() or qty <= 0:
+                    raise ValidationError("BOM component quantities must be positive.")
+                BOMLine.objects.create(bom=bom, item=item, quantity=qty)
+            AuditLog.objects.create(
+                company=membership.company, actor=request.user, action="BOM_CREATED",
+                entity_type="BillOfMaterials", entity_id=str(bom.pk), details={"code": bom.code},
+            )
+        return JsonResponse({"id": bom.id, "code": bom.code}, status=201)
+    except Membership.DoesNotExist as exc:
+        return _error(PermissionDenied("You do not have access to this company."))
+    except (InventoryItem.DoesNotExist, KeyError, ValueError, InvalidOperation, ValidationError, PermissionDenied) as exc:
+        return _error(exc if isinstance(exc, (ValidationError, PermissionDenied)) else ValidationError(str(exc)))
+
+
+@api_view(["GET", "POST"])
+@permission_classes([IsAuthenticated])
+def production_orders(request, company_id):
+    try:
+        membership = _membership(request.user, company_id)
+        if not _has_module_access(membership, "production"):
+            return _error(PermissionDenied("Your role does not have Factory Production access."))
+        if request.method == "GET":
+            orders = ProductionOrder.objects.filter(company=membership.company).select_related("bom", "bom__output_item", "cost_centre")
+            if membership.role == Membership.Role.STAFF:
+                orders = orders.filter(created_by=request.user)
+            return JsonResponse([{
+                "id": order.id, "order_number": order.order_number, "bom": order.bom.code,
+                "output_item": order.bom.output_item.name, "output_lot": order.output_lot,
+                "output_quantity": str(order.output_quantity), "status": order.status,
+                "cost_centre": order.cost_centre.code,
+            } for order in orders], safe=False)
+
+        payload = _json(request)
+        bom = BillOfMaterials.objects.get(company=membership.company, pk=payload["bom_id"])
+        centre = _cost_centre_for(membership, payload.get("cost_centre", "FACTORY"))
+        if centre.code != "FACTORY" or bom.cost_centre_id != centre.id:
+            raise ValidationError("Production order and BOM must use the Factory cost centre.")
+        output_qty = Decimal(str(payload["output_quantity"]))
+        if not output_qty.is_finite() or output_qty <= 0:
+            raise ValidationError("Production output quantity must be positive.")
+        materials = payload.get("materials", [])
+        if not materials:
+            raise ValidationError("Select exact component quantities from distinct FIFO lots.")
+        required = {}
+        for line in bom.lines.all():
+            required[line.item_id] = required.get(line.item_id, Decimal("0")) + line.quantity * output_qty
+        selected = {}
+        selected_lots = []
+        total_cost = Decimal("0.00")
+        for material in materials:
+            lot = InventoryLot.objects.get(
+                company=membership.company, pk=material["lot_id"]
+            )
+            quantity = Decimal(str(material["quantity"]))
+            if not quantity.is_finite() or quantity <= 0 or lot.item_id not in required:
+                raise ValidationError("Selected lot does not match a BOM component.")
+            if lot.available_quantity < quantity:
+                raise ValidationError(f"Lot {lot.lot_number} has only {lot.available_quantity} available.")
+            selected[lot.item_id] = selected.get(lot.item_id, Decimal("0")) + quantity
+            selected_lots.append((lot, quantity))
+            total_cost += (lot.unit_cost * quantity)
+        if any(selected.get(item_id, Decimal("0")) != quantity for item_id, quantity in required.items()):
+            raise ValidationError("Manually selected quantities must exactly match the BOM requirement.")
+        total_cost = total_cost.quantize(Decimal("0.01"))
+        if total_cost <= 0:
+            raise ValidationError("Component lots must have a positive unit cost before production can be posted.")
+
+        with transaction.atomic():
+            order = ProductionOrder.objects.create(
+                company=membership.company,
+                order_number=str(payload["order_number"]).strip(),
+                bom=bom, output_lot=str(payload["output_lot"]).strip(),
+                output_quantity=output_qty, cost_centre=centre, created_by=request.user,
+            )
+            for lot, quantity in selected_lots:
+                ProductionMaterial.objects.create(order=order, lot=lot, quantity=quantity)
+            output_lot, created = InventoryLot.objects.get_or_create(
+                company=membership.company, lot_number=order.output_lot,
+                defaults={
+                    "item": bom.output_item, "created_by": request.user,
+                    "received_date": date.today(), "available_quantity": Decimal("0.000"),
+                    "unit_cost": total_cost / output_qty,
+                    "batch_specs": f"Production order {order.order_number}",
+                },
+            )
+            if not created:
+                raise ValidationError("Production output lot already exists; output lots are never pooled.")
+            idempotency_ref = payload.get("reference") or request.headers.get("Idempotency-Key") or None
+            voucher = create_draft(
+                company=membership.company, actor=request.user, voucher_type="INV",
+                voucher_date=date.today(), cost_centre=centre,
+                narration=f"Factory production {order.order_number}",
+                reference=idempotency_ref,
+                metadata={"production_order_id": order.id},
+                lines=[
+                    {"account_code": "1200", "debit": str(total_cost), "credit": "0"},
+                    {"account_code": "1200", "debit": "0", "credit": str(total_cost)},
+                ],
+                lot_allocations=[
+                    *[{"lot_id": lot.id, "quantity": str(quantity), "direction": "OUT"} for lot, quantity in selected_lots],
+                    {"lot_id": output_lot.id, "quantity": str(output_qty), "direction": "IN"},
+                ],
+            )
+        return JsonResponse({"id": order.id, "voucher_id": voucher.id, "number": voucher.number}, status=201)
+    except Membership.DoesNotExist as exc:
+        return _error(PermissionDenied("You do not have access to this company."))
+    except (BillOfMaterials.DoesNotExist, InventoryLot.DoesNotExist, KeyError, ValueError, InvalidOperation, ValidationError, PermissionDenied) as exc:
+        return _error(exc if isinstance(exc, (ValidationError, PermissionDenied)) else ValidationError(str(exc)))
+
+
+@api_view(["GET", "POST"])
+@permission_classes([IsAuthenticated])
+def treasury(request, company_id):
+    try:
+        membership = _membership(request.user, company_id)
+        if not (_has_module_access(membership, "petty_cash") or _has_module_access(membership, "approvals")):
+            return _error(PermissionDenied("Your role does not have Treasury & Petty Cash access."))
+        company = membership.company
+        if request.method == "GET":
+            centres = CostCentre.objects.filter(company=company).order_by("code")
+            if membership.role == Membership.Role.STAFF and membership.default_cost_centre_id:
+                centres = centres.filter(pk=membership.default_cost_centre_id)
+            cash_rows = GLEntry.objects.filter(
+                company=company, account__code="1010"
+            ).values("cost_centre_id").annotate(debit=Sum("debit"), credit=Sum("credit"))
+            cash_map = {
+                r["cost_centre_id"]: (r["debit"] or Decimal("0.00"), r["credit"] or Decimal("0.00"))
+                for r in cash_rows
+            }
+            unit_balances = []
+            for cc in centres:
+                c_in, c_out = cash_map.get(cc.id, (Decimal("0.00"), Decimal("0.00")))
+                unit_balances.append({
+                    "cost_centre_id": cc.id,
+                    "code": cc.code,
+                    "name": cc.name,
+                    "cash_in": str(c_in),
+                    "cash_spent": str(c_out),
+                    "available_cash": str(c_in - c_out),
+                })
+            bank_accounts = []
+            for acc in Account.objects.filter(company=company, is_cash_or_bank=True, active=True).exclude(code="1010").order_by("code"):
+                totals = GLEntry.objects.filter(company=company, account=acc).aggregate(
+                    debit=Sum("debit"), credit=Sum("credit")
+                )
+                bal = (totals["debit"] or Decimal("0.00")) - (totals["credit"] or Decimal("0.00"))
+                bank_accounts.append({
+                    "code": acc.code,
+                    "name": acc.name,
+                    "balance": str(bal),
+                })
+            adv_rows = GLEntry.objects.filter(
+                company=company, account__code="1400", voucher__party__isnull=False
+            ).values("voucher__party_id").annotate(debit=Sum("debit"), credit=Sum("credit"))
+            worker_advances = {
+                str(r["voucher__party_id"]): str(max(Decimal("0.00"), (r["debit"] or Decimal("0.00")) - (r["credit"] or Decimal("0.00"))))
+                for r in adv_rows
+            }
+            tx_qs = Voucher.objects.filter(company=company).filter(
+                Q(voucher_type="EXP")
+                | Q(number__startswith="TMP-PCR-") | Q(number__startswith="#PCR-")
+                | Q(number__startswith="TMP-CWD-") | Q(number__startswith="#CWD-")
+                | Q(number__startswith="TMP-LMP-") | Q(number__startswith="#LMP-")
+                | Q(number__startswith="TMP-EXP-") | Q(number__startswith="#EXP-")
+            ).select_related("cost_centre", "party", "created_by", "approved_by").order_by("-voucher_date", "-id")
+            if membership.role == Membership.Role.STAFF and membership.default_cost_centre_id:
+                tx_qs = tx_qs.filter(cost_centre=membership.default_cost_centre)
+            transactions = []
+            for v in tx_qs[:300]:
+                meta = v.metadata or {}
+                t_kind = meta.get("treasury_kind") or (
+                    "BANK_WITHDRAWAL" if meta.get("is_contra") else "WORKER_ADVANCE" if v.party_id else "PETTY_EXPENSE"
+                )
+                is_plus = t_kind in {"BANK_WITHDRAWAL", "SCRAP_INCOME", "LUMPSUM_REQUEST"}
+                transactions.append({
+                    "id": v.id,
+                    "number": v.number,
+                    "date": v.voucher_date.isoformat(),
+                    "status": v.status,
+                    "cost_centre": v.cost_centre.code,
+                    "cost_centre_name": v.cost_centre.name,
+                    "treasury_kind": t_kind,
+                    "expense_head": meta.get("expense_head") or v.narration or v.voucher_type,
+                    "payee": (v.party.name if v.party_id else "") or meta.get("payee", ""),
+                    "payment_mode": meta.get("payment_mode", "CASH"),
+                    "direction": "PLUS" if is_plus else "MINUS",
+                    "amount": str(v.gross_amount),
+                    "narration": v.narration,
+                    "created_by": v.created_by.username if v.created_by_id else "",
+                    "approved_by": v.approved_by.username if v.approved_by_id else "",
+                })
+            return JsonResponse({
+                "unit_balances": unit_balances,
+                "bank_accounts": bank_accounts,
+                "worker_advances": worker_advances,
+                "transactions": transactions,
+            })
+
+        if not _has_module_access(membership, "petty_cash"):
+            return _error(PermissionDenied("Your role does not have Treasury & Petty Cash creation access."))
+        payload = _json(request)
+        action = str(payload.get("action", "")).upper()
+        centre = _cost_centre_for(membership, payload.get("cost_centre", "HO"))
+        v_date = date.fromisoformat(str(payload.get("date") or date.today().isoformat()))
+        amount = Decimal(str(payload.get("amount", "0"))).quantize(Decimal("0.01"))
+        if not amount.is_finite() or amount <= 0:
+            raise ValidationError("Enter an amount greater than 0.00.")
+        bank_code = str(payload.get("bank_account", "1000"))
+        bank_acc = _account(company, bank_code)
+        if not bank_acc.is_cash_or_bank:
+            raise ValidationError("Select an active Bank / Cash account.")
+        expense_head = str(payload.get("expense_head", "")).strip()
+        payee_name = str(payload.get("payee", "")).strip()
+        narration = str(payload.get("narration", "")).strip()
+        payment_mode = str(payload.get("payment_mode", "CASH")).upper()
+        party = None
+        if payload.get("party_id"):
+            party = Party.objects.get(company=company, pk=payload["party_id"], active=True)
+        idem_ref = payload.get("reference") or request.headers.get("Idempotency-Key") or None
+
+        if action in {"COUNTER_EXPENSE", "WORKER_ADVANCE"}:
+            is_adv = action == "WORKER_ADVANCE"
+            if is_adv and not party:
+                raise ValidationError("Select the Staff / Worker receiving this advance.")
+            pay_code = "1010" if payment_mode == "CASH" else bank_acc.code
+            voucher_type = "EXP"
+            doc_prefix = "PCR"
+            debit_code = "1400" if is_adv else "5100"
+            lines = [
+                {"account_code": debit_code, "debit": str(amount), "credit": "0", "description": expense_head or ("Staff advance" if is_adv else "Petty cash expense")},
+                {"account_code": pay_code, "debit": "0", "credit": str(amount), "description": f"Paid via {payment_mode}"},
+            ]
+            meta = {
+                "doc_prefix": doc_prefix,
+                "treasury_kind": "WORKER_ADVANCE" if is_adv else "PETTY_EXPENSE",
+                "expense_head": expense_head or ("Worker / Staff Salary Advance" if is_adv else "Petty Cash Expense"),
+                "payee": party.name if party else payee_name,
+                "payment_mode": payment_mode,
+                "unit_cash_check": pay_code == "1010",
+            }
+            payee_label = meta["payee"]
+            desc = narration or (f"{meta['expense_head']} - {payee_label}" if payee_label else meta["expense_head"])
+        elif action == "LUMPSUM_REQUEST":
+            voucher_type = "EXP"
+            lines = [
+                {"account_code": "1010", "debit": str(amount), "credit": "0", "description": f"Lumpsum cash funding to {centre.name}"},
+                {"account_code": bank_acc.code, "debit": "0", "credit": str(amount), "description": f"Treasury transfer from {bank_acc.name}"},
+            ]
+            meta = {
+                "doc_prefix": "LMP",
+                "treasury_kind": "LUMPSUM_REQUEST",
+                "expense_head": "Monthly Lumpsum Fund Request",
+                "payee": centre.name,
+                "payment_mode": "BANK",
+                "is_contra": True,
+            }
+            desc = narration or f"Lumpsum Petty Cash Fund Request — {centre.name}"
+        elif action == "BANK_WITHDRAWAL":
+            voucher_type = "PAY"
+            lines = [
+                {"account_code": "1010", "debit": str(amount), "credit": "0", "description": f"Cash withdrawn to {centre.name} counter"},
+                {"account_code": bank_acc.code, "debit": "0", "credit": str(amount), "description": f"Bank cash withdrawal from {bank_acc.name}"},
+            ]
+            meta = {
+                "doc_prefix": "CWD",
+                "is_contra": True,
+                "treasury_kind": "BANK_WITHDRAWAL",
+                "expense_head": "Bank Cash Withdrawal (+)",
+                "payee": payee_name or f"{centre.name} Cash Counter",
+                "payment_mode": "BANK",
+            }
+            desc = narration or f"Bank Cash Withdrawal (+): {centre.name}"
+        elif action == "CASH_DEPOSIT":
+            voucher_type = "PAY"
+            lines = [
+                {"account_code": bank_acc.code, "debit": str(amount), "credit": "0", "description": f"Counter cash deposited to {bank_acc.name}"},
+                {"account_code": "1010", "debit": "0", "credit": str(amount), "description": f"Cash deposited from {centre.name} counter"},
+            ]
+            meta = {
+                "doc_prefix": "CWD",
+                "is_contra": True,
+                "treasury_kind": "CASH_DEPOSIT",
+                "expense_head": "Deposit Counter Cash to Bank (-)",
+                "payee": bank_acc.name,
+                "payment_mode": "CASH",
+                "unit_cash_check": True,
+            }
+            desc = narration or f"Cash Deposit to Bank: {centre.name}"
+        elif action == "SCRAP_INCOME":
+            voucher_type = "REC"
+            lines = [
+                {"account_code": "1010", "debit": str(amount), "credit": "0", "description": f"Scrap / Misc cash received at {centre.name}"},
+                {"account_code": "4000", "debit": "0", "credit": str(amount), "description": "Scrap / Waste cash income"},
+            ]
+            meta = {
+                "doc_prefix": "PCR",
+                "treasury_kind": "SCRAP_INCOME",
+                "expense_head": "Scrap / Waste Cash Received (+)",
+                "payee": payee_name or "Scrap Buyer",
+                "payment_mode": "CASH",
+            }
+            desc = narration or f"Scrap / Waste Cash Receipt ({payee_name or 'Cash'})"
+        else:
+            raise ValidationError("Unsupported treasury action.")
+
+        voucher = create_draft(
+            company=company, actor=request.user, voucher_type=voucher_type,
+            voucher_date=v_date, cost_centre=centre, narration=desc,
+            lines=lines, party=party, reference=idem_ref,
+            gross_amount=amount, base_amount=amount,
+            payment_status="UNPAID", metadata=meta,
+        )
+        return JsonResponse({"id": voucher.id, "number": voucher.number, "status": voucher.status}, status=201)
+    except (Membership.DoesNotExist, CostCentre.DoesNotExist, Party.DoesNotExist, KeyError, ValueError, InvalidOperation, ValidationError, PermissionDenied) as exc:
+        return _error(exc if isinstance(exc, (ValidationError, PermissionDenied)) else ValidationError(str(exc)))

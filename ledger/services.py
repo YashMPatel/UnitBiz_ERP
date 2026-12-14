@@ -1,0 +1,366 @@
+from decimal import Decimal, ROUND_HALF_UP
+
+from django.core.exceptions import ObjectDoesNotExist, PermissionDenied, ValidationError
+from django.db import transaction
+from django.db.models import Q, Sum
+from django.utils import timezone
+
+from .models import (
+    Account, AuditLog, Company, FinancialYear, GLEntry, InventoryLot, Membership,
+    StockMovement, Voucher, VoucherLine, VoucherLotAllocation,
+)
+
+CENT = Decimal("0.01")
+
+
+def _money(value):
+    try:
+        amount = Decimal(str(value)).quantize(CENT, rounding=ROUND_HALF_UP)
+    except (ValueError, TypeError, ArithmeticError) as exc:
+        raise ValidationError("Amounts must be valid decimal numbers.") from exc
+    if not amount.is_finite() or amount < 0:
+        raise ValidationError("Amounts must be finite and non-negative.")
+    return amount
+
+
+def _check_fiscal_year(company, voucher_date):
+    year = FinancialYear.objects.select_for_update().filter(
+        company=company, start_date__lte=voucher_date, end_date__gte=voucher_date
+    ).first()
+    if year and year.is_locked:
+        raise ValidationError("This financial year is locked; backdated vouchers cannot be changed.")
+
+
+@transaction.atomic
+def create_draft(
+    *, company, actor, voucher_type, voucher_date, cost_centre, narration, lines,
+    reference=None, metadata=None, party=None, gross_amount=0, base_amount=0,
+    tax_amount=0, other_cuts=0, payment_status="UNPAID", utr_or_cheque="",
+    cleared_date=None, lot_allocations=None,
+):
+    membership = Membership.objects.select_for_update().filter(
+        company=company, user=actor, active=True
+    ).first()
+    if not membership:
+        raise PermissionDenied("You do not have access to this company.")
+    if membership.role == Membership.Role.STAFF and (
+        not membership.default_cost_centre_id or membership.default_cost_centre_id != cost_centre.id
+    ):
+        raise PermissionDenied("Your assigned cost centre is locked.")
+    if cost_centre.company_id != company.id:
+        raise ValidationError("Cost centre must belong to this company.")
+    if party is not None and party.company_id != company.id:
+        raise ValidationError("Party must belong to this company.")
+    company = Company.objects.select_for_update().get(pk=company.pk)
+    _check_fiscal_year(company, voucher_date)
+    if not lines or len(lines) < 2:
+        raise ValidationError("A voucher requires at least two ledger lines.")
+    if not isinstance(lines, list) or any(not isinstance(row, dict) for row in lines):
+        raise ValidationError("Voucher lines must be a list of ledger line objects.")
+    if metadata is not None and not isinstance(metadata, dict):
+        raise ValidationError("Voucher metadata must be a JSON object.")
+    if payment_status not in {"PAID", "UNPAID", "PARTIAL"}:
+        raise ValidationError("Payment status must be PAID, UNPAID, or PARTIAL.")
+    if lot_allocations is not None and (
+        not isinstance(lot_allocations, list) or any(not isinstance(row, dict) for row in lot_allocations)
+    ):
+        raise ValidationError("Lot allocations must be a list of allocation objects.")
+
+    type_code = Voucher.VoucherType(voucher_type).value
+    lot_allocations = lot_allocations or []
+    if voucher_type in {"INV", "RET"} and not lot_allocations:
+        raise ValidationError("Inventory and return vouchers must include exact lot allocations.")
+    if voucher_type == "SAL" and not (metadata or {}).get("payroll_line_id") and not lot_allocations:
+        raise ValidationError("Sales vouchers must include exact lot allocations.")
+    if lot_allocations and (metadata or {}).get("item_id"):
+        try:
+            expected_quantity = Decimal(str(metadata.get("quantity", "0")))
+            allocated_quantity = sum(
+                (Decimal(str(row.get("quantity", "0"))) for row in lot_allocations),
+                Decimal("0.000"),
+            )
+        except (ValueError, TypeError, ArithmeticError) as exc:
+            raise ValidationError("Lot quantities must be valid decimals.") from exc
+        expected_direction = metadata.get("stock_direction")
+        if not expected_quantity.is_finite() or expected_quantity <= 0 or allocated_quantity != expected_quantity:
+            raise ValidationError("Lot quantities must equal the transaction item quantity exactly.")
+        if any(row.get("direction") != expected_direction for row in lot_allocations):
+            raise ValidationError("Lot direction must match the transaction stock movement.")
+    elif lot_allocations and (metadata or {}).get("total_quantity"):
+        try:
+            expected_quantity = Decimal(str(metadata.get("total_quantity", "0")))
+            allocated_quantity = sum(
+                (Decimal(str(row.get("quantity", "0"))) for row in lot_allocations),
+                Decimal("0.000"),
+            )
+        except (ValueError, TypeError, ArithmeticError) as exc:
+            raise ValidationError("Lot quantities must be valid decimals.") from exc
+        expected_direction = metadata.get("stock_direction")
+        if not expected_quantity.is_finite() or expected_quantity <= 0 or allocated_quantity != expected_quantity:
+            raise ValidationError("Lot quantities must equal the transaction total item quantity exactly.")
+        if expected_direction and any(row.get("direction") != expected_direction for row in lot_allocations):
+            raise ValidationError("Lot direction must match the transaction stock movement.")
+    if reference and Voucher.objects.filter(company=company, reference=reference).exists():
+        raise ValidationError("Duplicate submission blocked: this transaction reference has already been used.")
+    doc_prefix = (metadata or {}).get("doc_prefix")
+    if doc_prefix in {"PCR", "CWD", "LMP"}:
+        type_code = doc_prefix
+        next_number = Voucher.objects.filter(company=company).filter(
+            Q(number__startswith=f"TMP-{type_code}-") | Q(number__startswith=f"#{type_code}-")
+        ).count() + 1
+    elif voucher_type == "SAL" and not (metadata or {}).get("payroll_line_id"):
+        type_code = "INV"
+        next_number = Voucher.objects.filter(
+            company=company, voucher_type="SAL"
+        ).filter(Q(number__startswith="TMP-INV-") | Q(number__startswith="#INV-")).count() + 1
+    elif voucher_type == "SAL":
+        type_code = "SAL"
+        next_number = Voucher.objects.filter(
+            company=company, voucher_type="SAL"
+        ).filter(Q(number__startswith="TMP-SAL-") | Q(number__startswith="#SAL-")).count() + 1
+    elif voucher_type == "INV":
+        type_code = "STK"
+        next_number = Voucher.objects.filter(company=company, voucher_type="INV").count() + 1
+    else:
+        next_number = Voucher.objects.filter(company=company, voucher_type=voucher_type).count() + 1
+    number = f"TMP-{type_code}-{next_number:04d}"
+    voucher = Voucher.objects.create(
+        company=company,
+        voucher_type=voucher_type,
+        number=number,
+        reference=reference,
+        voucher_date=voucher_date,
+        narration=narration,
+        metadata=metadata or {},
+        party=party,
+        gross_amount=_money(gross_amount),
+        base_amount=_money(base_amount),
+        tax_amount=_money(tax_amount),
+        other_cuts=_money(other_cuts),
+        payment_status=payment_status,
+        utr_or_cheque=utr_or_cheque,
+        cleared_date=cleared_date,
+        cost_centre=cost_centre,
+        created_by=actor,
+    )
+    debit_total = Decimal("0.00")
+    credit_total = Decimal("0.00")
+    for row in lines:
+        try:
+            account = Account.objects.get(company=company, code=row["account_code"], active=True)
+        except Account.DoesNotExist as exc:
+            raise ValidationError("Select an active account from this company.") from exc
+        debit, credit = _money(row.get("debit", 0)), _money(row.get("credit", 0))
+        if (debit > 0) == (credit > 0):
+            raise ValidationError("Each voucher line must have either a debit or a credit.")
+        debit_total += debit
+        credit_total += credit
+        VoucherLine.objects.create(
+            voucher=voucher, account=account, debit=debit, credit=credit,
+            description=row.get("description", ""),
+        )
+    for allocation in lot_allocations:
+        try:
+            lot = InventoryLot.objects.get(company=company, pk=allocation["lot_id"])
+            quantity = Decimal(str(allocation["quantity"]))
+            direction = allocation["direction"]
+        except (InventoryLot.DoesNotExist, KeyError, ValueError, TypeError, ArithmeticError) as exc:
+            raise ValidationError("Select valid stock lots and positive quantities.") from exc
+        if not quantity.is_finite() or quantity <= 0 or direction not in VoucherLotAllocation.Direction.values:
+            raise ValidationError("Stock allocation quantity and direction are invalid.")
+        VoucherLotAllocation.objects.create(
+            voucher=voucher, lot=lot, quantity=quantity, direction=direction
+        )
+    if debit_total != credit_total:
+        raise ValidationError(f"Unbalanced voucher: debits {debit_total} do not equal credits {credit_total}.")
+    AuditLog.objects.create(
+        company=company, actor=actor, action="DRAFT_CREATED",
+        entity_type="Voucher", entity_id=str(voucher.pk),
+        details={"number": voucher.number, "type": voucher.voucher_type},
+    )
+    return voucher
+
+
+@transaction.atomic
+def post_voucher(*, voucher_id, actor):
+    voucher = Voucher.objects.select_for_update().select_related("company", "cost_centre").get(pk=voucher_id)
+    Company.objects.select_for_update().get(pk=voucher.company_id)
+    membership = Membership.objects.filter(company=voucher.company, user=actor, active=True).first()
+    if not membership or not membership.can_approve:
+        raise PermissionDenied("Your company role does not have voucher approval authority.")
+    if voucher.status != Voucher.Status.DRAFT:
+        raise ValidationError("Only draft vouchers can be approved; posted or rejected vouchers cannot be re-approved.")
+    if voucher.created_by_id == actor.id and membership.role == Membership.Role.STAFF:
+        raise PermissionDenied("Staff cannot approve their own drafts.")
+    _check_fiscal_year(voucher.company, voucher.voucher_date)
+    lines = list(voucher.lines.select_related("account"))
+    debit_total = sum((line.debit for line in lines), Decimal("0.00"))
+    credit_total = sum((line.credit for line in lines), Decimal("0.00"))
+    if len(lines) < 2 or debit_total != credit_total or debit_total <= 0:
+        raise ValidationError("Voucher must have at least two lines and balance exactly to 0.00 variance.")
+    approval_amount = voucher.gross_amount or debit_total
+    role_limit = membership.company.approval_limits.get(membership.role)
+    if membership.role not in {Membership.Role.ADMIN, Membership.Role.OWNER}:
+        if role_limit is not None:
+            effective_limit = Decimal(str(role_limit))
+            if effective_limit <= 0 or approval_amount > effective_limit:
+                raise PermissionDenied(
+                    f"Voucher amount {approval_amount} exceeds your role approval limit {effective_limit}."
+                )
+        elif membership.approval_limit > 0 and approval_amount > membership.approval_limit:
+            raise PermissionDenied(
+                f"Voucher amount {approval_amount} exceeds your approval limit {membership.approval_limit}."
+            )
+    entry_kind = voucher.metadata.get("entry_kind")
+    doc_prefix = (voucher.metadata or {}).get("doc_prefix")
+    register_prefix = {
+        "partner_contribution": "CAP",
+        "fixed_asset": "AST",
+        "LOAN_PAYABLE": "OPN",
+        "LOAN_RECEIVABLE": "OPN",
+        "CUSTOMER_OPENING": "OPN",
+        "SUPPLIER_OPENING": "OPN",
+        "STOCK_OPENING": "OPN",
+    }.get(entry_kind)
+    if register_prefix:
+        serial = Voucher.objects.filter(
+            company=voucher.company, status=Voucher.Status.POSTED,
+            number__startswith=f"#{register_prefix}-",
+        ).count() + 1
+        voucher.number = f"#{register_prefix}-{serial:04d}"
+    elif doc_prefix in {"PCR", "CWD", "LMP"}:
+        serial = Voucher.objects.filter(
+            company=voucher.company, status=Voucher.Status.POSTED,
+            number__startswith=f"#{doc_prefix}-",
+        ).count() + 1
+        voucher.number = f"#{doc_prefix}-{serial:04d}"
+    elif voucher.voucher_type == "SAL" and not (voucher.metadata or {}).get("payroll_line_id"):
+        serial = Voucher.objects.filter(
+            company=voucher.company, status=Voucher.Status.POSTED,
+            number__startswith="#INV-",
+        ).count() + 1
+        voucher.number = f"#INV-{serial:04d}"
+    elif voucher.voucher_type == "SAL":
+        serial = Voucher.objects.filter(
+            company=voucher.company, status=Voucher.Status.POSTED,
+            number__startswith="#SAL-",
+        ).count() + 1
+        voucher.number = f"#SAL-{serial:04d}"
+    elif voucher.voucher_type == "INV":
+        serial = Voucher.objects.filter(
+            company=voucher.company, status=Voucher.Status.POSTED,
+            number__startswith="#STK-",
+        ).count() + 1
+        voucher.number = f"#STK-{serial:04d}"
+    else:
+        serial = Voucher.objects.filter(
+            company=voucher.company, voucher_type=voucher.voucher_type, status=Voucher.Status.POSTED
+        ).count() + 1
+        voucher.number = f"#{voucher.voucher_type}-{serial:04d}"
+    allocations = list(voucher.lot_allocations.select_related("lot").order_by("lot__received_date", "lot__lot_number"))
+    for allocation in allocations:
+        lot = InventoryLot.objects.select_for_update().get(pk=allocation.lot_id, company=voucher.company)
+        if allocation.direction == VoucherLotAllocation.Direction.OUT:
+            if lot.available_quantity < allocation.quantity:
+                raise ValidationError(
+                    f"Insufficient quantity in lot {lot.lot_number}; available {lot.available_quantity}."
+                )
+            lot.available_quantity -= allocation.quantity
+            quantity_in, quantity_out = Decimal("0.000"), allocation.quantity
+        else:
+            lot.available_quantity += allocation.quantity
+            quantity_in, quantity_out = allocation.quantity, Decimal("0.000")
+        lot.save(update_fields=["available_quantity"])
+        StockMovement.objects.create(
+            company=voucher.company, lot=lot, voucher=voucher,
+            quantity_in=quantity_in, quantity_out=quantity_out, created_by=actor,
+        )
+    for line in lines:
+        if line.account.is_cash_or_bank and line.credit:
+            totals = GLEntry.objects.filter(company=voucher.company, account=line.account).aggregate(
+                debit=Sum("debit"), credit=Sum("credit")
+            )
+            balance = (totals["debit"] or Decimal("0.00")) - (totals["credit"] or Decimal("0.00"))
+            if balance < line.credit:
+                raise ValidationError(
+                    f"Insufficient live {line.account.name} balance to pay {line.credit}."
+                )
+            if line.account.code == "1010" and (voucher.metadata or {}).get("unit_cash_check"):
+                cc_totals = GLEntry.objects.filter(
+                    company=voucher.company, account=line.account, cost_centre=voucher.cost_centre
+                ).aggregate(debit=Sum("debit"), credit=Sum("credit"))
+                cc_balance = (cc_totals["debit"] or Decimal("0.00")) - (cc_totals["credit"] or Decimal("0.00"))
+                if cc_balance < line.credit:
+                    raise ValidationError(
+                        f"Insufficient {voucher.cost_centre.name} Cash Counter balance ({cc_balance}) to pay {line.credit}. Withdraw cash from Bank first."
+                    )
+        GLEntry.objects.create(
+            company=voucher.company, voucher=voucher, line=line, account=line.account,
+            cost_centre=voucher.cost_centre, debit=line.debit, credit=line.credit,
+        )
+    voucher.status = Voucher.Status.POSTED
+    voucher.approved_by = actor
+    voucher.posted_at = timezone.now()
+    update_fields = ["number", "status", "approved_by", "posted_at"]
+    if voucher.voucher_type in {
+        Voucher.VoucherType.PAYMENT, Voucher.VoucherType.RECEIPT, Voucher.VoucherType.EXPENSE,
+    }:
+        voucher.payment_status = "PAID"
+        update_fields.append("payment_status")
+    voucher.save(update_fields=update_fields)
+    production_order_id = voucher.metadata.get("production_order_id")
+    if production_order_id:
+        from .models import ProductionOrder
+
+        order = ProductionOrder.objects.select_for_update().get(
+            pk=production_order_id, company=voucher.company
+        )
+        order.status = ProductionOrder.Status.COMPLETED
+        order.completed_by = actor
+        order.save(update_fields=["status", "completed_by"])
+    payroll_line_id = voucher.metadata.get("payroll_line_id")
+    if payroll_line_id:
+        from .models import PayrollLine, PayrollRun
+
+        payroll_line = PayrollLine.objects.select_for_update().select_related("run").get(
+            pk=payroll_line_id, run__company=voucher.company
+        )
+        if not payroll_line.run.lines.filter(
+            Q(paid_voucher__isnull=True) | Q(paid_voucher__status=Voucher.Status.DRAFT)
+        ).exists():
+            payroll_line.run.status = PayrollRun.Status.PAID
+            payroll_line.run.save(update_fields=["status"])
+    AuditLog.objects.create(
+        company=voucher.company, actor=actor, action="VOUCHER_POSTED",
+        entity_type="Voucher", entity_id=str(voucher.pk),
+        details={"number": voucher.number, "type": voucher.voucher_type},
+    )
+    return voucher
+
+
+@transaction.atomic
+def reject_voucher(*, voucher_id, actor):
+    voucher = Voucher.objects.select_for_update().select_related("company").get(pk=voucher_id)
+    membership = Membership.objects.filter(company=voucher.company, user=actor, active=True).first()
+    if not membership or not membership.can_approve:
+        raise PermissionDenied("Your company role does not have voucher rejection authority.")
+    if voucher.status != Voucher.Status.DRAFT:
+        raise ValidationError("Only draft vouchers can be rejected; posted or rejected vouchers cannot be modified.")
+    voucher.status = Voucher.Status.REJECTED
+    voucher.approved_by = actor
+    voucher.save(update_fields=["status", "approved_by"])
+    AuditLog.objects.create(
+        company=voucher.company, actor=actor, action="VOUCHER_REJECTED",
+        entity_type="Voucher", entity_id=str(voucher.pk),
+        details={"number": voucher.number, "type": voucher.voucher_type},
+    )
+    return voucher
+
+
+def ledger_totals(company):
+    totals = GLEntry.objects.filter(company=company).aggregate(
+        debit=Sum("debit"), credit=Sum("credit")
+    )
+    debit = totals["debit"] or Decimal("0.00")
+    credit = totals["credit"] or Decimal("0.00")
+    return {"debit": debit, "credit": credit, "variance": debit - credit}

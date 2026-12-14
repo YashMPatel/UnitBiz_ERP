@@ -1,0 +1,1062 @@
+from datetime import date
+from decimal import Decimal
+
+from django.contrib.auth import get_user_model
+from django.core.exceptions import PermissionDenied, ValidationError
+from django.test import TestCase
+from django.core.files.uploadedfile import SimpleUploadedFile
+from rest_framework.test import APIClient
+
+from .models import (
+    Account, CapitalContribution, Company, CompanyPartner, CostCentre, FinancialYear,
+    FixedAsset, GLEntry, InventoryItem, InventoryLot, Membership, Party, PayrollLine,
+    PendingSignup, Voucher, VoucherLine,
+)
+from .services import create_draft, ledger_totals, post_voucher
+
+
+class UnifiedLedgerTests(TestCase):
+    def setUp(self):
+        user_model = get_user_model()
+        self.admin = user_model.objects.create_user(username="admin", password="test-pass")
+        self.staff = user_model.objects.create_user(username="staff", password="test-pass")
+        self.company = Company.objects.create(name="Ledger Test", country="India", currency="INR", tax_regime="GST")
+        self.ho = CostCentre.objects.create(company=self.company, code="HO", name="Head Office")
+        self.factory = CostCentre.objects.create(company=self.company, code="FACTORY", name="Factory")
+        self.admin_member = Membership.objects.create(user=self.admin, company=self.company, role="ADMIN")
+        Membership.objects.create(user=self.staff, company=self.company, role="STAFF", default_cost_centre=self.factory)
+        self.bank = Account.objects.create(company=self.company, code="1000", name="Bank", account_type="ASSET", is_cash_or_bank=True)
+        self.capital = Account.objects.create(company=self.company, code="3000", name="Partner Capital", account_type="EQUITY")
+
+    def draft(self, actor=None, centre=None, amount="0.00", credit_amount=None, voucher_date=None):
+        amount = Decimal(amount)
+        credit_amount = Decimal(credit_amount) if credit_amount is not None else amount
+        return create_draft(
+            company=self.company, actor=actor or self.staff, voucher_type="CAP",
+            voucher_date=voucher_date or date(2026, 4, 1), cost_centre=centre or self.factory,
+            narration="Opening capital contribution",
+            lines=[
+                {"account_code": "1000", "debit": str(amount), "credit": "0"},
+                {"account_code": "3000", "debit": "0", "credit": str(credit_amount)},
+            ],
+        )
+
+    def test_company_starts_with_zero_ledger_and_balanced_post_creates_unified_gl(self):
+        self.assertEqual(ledger_totals(self.company)["debit"], Decimal("0.00"))
+        voucher = self.draft(amount="2500.00")
+        self.assertEqual(voucher.number, "TMP-CAP-0001")
+        self.assertEqual(GLEntry.objects.count(), 0)
+        post_voucher(voucher_id=voucher.id, actor=self.admin)
+        self.assertEqual(voucher.__class__.objects.get(pk=voucher.id).number, "#CAP-0001")
+        totals = ledger_totals(self.company)
+        self.assertEqual(totals["debit"], totals["credit"])
+        self.assertEqual(totals["variance"], Decimal("0.00"))
+
+    def test_unbalanced_voucher_is_rejected_without_persisting_draft(self):
+        with self.assertRaises(ValidationError):
+            self.draft(amount="100.00", credit_amount="50.00")
+        self.assertEqual(Voucher.objects.count(), 0)
+        self.assertEqual(GLEntry.objects.count(), 0)
+
+    def test_staff_cost_centre_lock_is_enforced_server_side(self):
+        with self.assertRaises(PermissionDenied):
+            self.draft(actor=self.staff, centre=self.ho, amount="100.00")
+
+    def test_only_accounting_roles_can_approve_drafts(self):
+        voucher = self.draft(amount="75.00")
+        with self.assertRaises(PermissionDenied):
+            post_voucher(voucher_id=voucher.id, actor=self.staff)
+        self.assertEqual(GLEntry.objects.count(), 0)
+
+    def test_accountant_approval_limit_is_enforced(self):
+        accountant = get_user_model().objects.create_user(username="limited-ca", password="test-pass")
+        membership = Membership.objects.create(
+            user=accountant, company=self.company, role=Membership.Role.ACCOUNTANT,
+            permissions=["approvals"], approval_limit=Decimal("100.00"),
+        )
+        voucher = self.draft(actor=self.admin, centre=self.ho, amount="101.00")
+        with self.assertRaises(PermissionDenied):
+            post_voucher(voucher_id=voucher.id, actor=membership.user)
+        self.assertEqual(GLEntry.objects.count(), 0)
+
+    def test_locked_financial_year_blocks_backdated_voucher(self):
+        FinancialYear.objects.create(
+            company=self.company, start_date=date(2026, 4, 1), end_date=date(2027, 3, 31), is_locked=True
+        )
+        with self.assertRaises(ValidationError):
+            self.draft(actor=self.admin, centre=self.ho, amount="100.00")
+        self.assertEqual(Voucher.objects.count(), 0)
+
+    def test_cash_payment_cannot_exceed_live_bank_balance(self):
+        voucher = create_draft(
+            company=self.company, actor=self.staff, voucher_type="PAY",
+            voucher_date=date(2026, 4, 1), cost_centre=self.factory,
+            narration="Supplier payment",
+            lines=[
+                {"account_code": "3000", "debit": "50.00", "credit": "0"},
+                {"account_code": "1000", "debit": "0", "credit": "50.00"},
+            ],
+        )
+        with self.assertRaises(ValidationError):
+            post_voucher(voucher_id=voucher.id, actor=self.admin)
+        self.assertEqual(GLEntry.objects.count(), 0)
+
+    def test_fifo_allocation_changes_stock_only_when_balanced_voucher_posts(self):
+        extra_accounts = [
+            ("1100", "Receivables", "ASSET"), ("1200", "Inventory", "ASSET"),
+            ("2200", "GST Payable", "LIABILITY"), ("4000", "Sales", "INCOME"),
+            ("5300", "COGS", "EXPENSE"),
+        ]
+        for code, name, kind in extra_accounts:
+            Account.objects.create(company=self.company, code=code, name=name, account_type=kind)
+        item = InventoryItem.objects.create(
+            company=self.company, sku="ITEM-1", name="Test item", created_by=self.staff
+        )
+        lot = InventoryLot.objects.create(
+            company=self.company, item=item, lot_number="LOT-1",
+            received_date=date(2026, 1, 1), available_quantity=Decimal("2.000"),
+            unit_cost=Decimal("5.0000"), created_by=self.staff,
+        )
+        voucher = create_draft(
+            company=self.company, actor=self.staff, voucher_type="SAL",
+            voucher_date=date(2026, 4, 1), cost_centre=self.factory,
+            narration="FIFO sale", metadata={"item_id": item.id, "quantity": "1", "stock_direction": "OUT"},
+            gross_amount="22", base_amount="20", tax_amount="2",
+            lines=[
+                {"account_code": "1100", "debit": "22", "credit": "0"},
+                {"account_code": "4000", "debit": "0", "credit": "20"},
+                {"account_code": "2200", "debit": "0", "credit": "2"},
+                {"account_code": "5300", "debit": "5", "credit": "0"},
+                {"account_code": "1200", "debit": "0", "credit": "5"},
+            ],
+            lot_allocations=[{"lot_id": lot.id, "quantity": "1", "direction": "OUT"}],
+        )
+        self.assertEqual(GLEntry.objects.count(), 0)
+        self.assertEqual(lot.available_quantity, Decimal("2.000"))
+        post_voucher(voucher_id=voucher.id, actor=self.admin)
+        lot.refresh_from_db()
+        self.assertEqual(lot.available_quantity, Decimal("1.000"))
+        self.assertEqual(voucher.stock_movements.count(), 1)
+        self.assertEqual(ledger_totals(self.company)["variance"], Decimal("0.00"))
+
+    def test_fifo_posting_failure_rolls_back_gl_and_stock(self):
+        Account.objects.create(company=self.company, code="1100", name="Receivables", account_type="ASSET")
+        Account.objects.create(company=self.company, code="1200", name="Inventory", account_type="ASSET")
+        Account.objects.create(company=self.company, code="4000", name="Sales", account_type="INCOME")
+        item = InventoryItem.objects.create(
+            company=self.company, sku="ITEM-2", name="Test item", created_by=self.staff
+        )
+        lot = InventoryLot.objects.create(
+            company=self.company, item=item, lot_number="LOT-2",
+            received_date=date(2026, 1, 1), available_quantity=Decimal("0.500"),
+            unit_cost=Decimal("2.0000"), created_by=self.staff,
+        )
+        voucher = create_draft(
+            company=self.company, actor=self.staff, voucher_type="SAL",
+            voucher_date=date(2026, 4, 1), cost_centre=self.factory, narration="Overdraw lot",
+            metadata={"item_id": item.id, "quantity": "1", "stock_direction": "OUT"},
+            lines=[
+                {"account_code": "1100", "debit": "10", "credit": "0"},
+                {"account_code": "4000", "debit": "0", "credit": "10"},
+            ],
+            lot_allocations=[{"lot_id": lot.id, "quantity": "1", "direction": "OUT"}],
+        )
+        with self.assertRaises(ValidationError):
+            post_voucher(voucher_id=voucher.id, actor=self.admin)
+        lot.refresh_from_db()
+        self.assertEqual(lot.available_quantity, Decimal("0.500"))
+        self.assertEqual(GLEntry.objects.count(), 0)
+
+    def test_purchase_bill_creates_distinct_lot_that_moves_on_approval(self):
+        for code, name, kind in [
+            ("1200", "Inventory", "ASSET"), ("2100", "Payables", "LIABILITY"),
+            ("1310", "CGST Input", "ASSET"), ("1320", "SGST Input", "ASSET"),
+        ]:
+            Account.objects.create(company=self.company, code=code, name=name, account_type=kind)
+        item = InventoryItem.objects.create(
+            company=self.company, sku="PUR-1", name="Purchased item", created_by=self.staff
+        )
+        supplier = Party.objects.create(
+            company=self.company, party_type="SUPPLIER", name="Supplier One", created_by=self.staff
+        )
+        client = APIClient()
+        client.force_authenticate(self.staff)
+        response = client.post(f"/api/companies/{self.company.id}/lots/", {
+            "voucher_type": "PUR", "party_id": supplier.id, "item_id": item.id,
+            "lot_number": "PUR-LOT-1", "received_date": "2026-04-10",
+            "quantity": "2", "unit_cost": "5.00", "tax_amount": "1.00",
+            "tax_lines": [
+                {"account_code": "1310", "amount": "0.50"},
+                {"account_code": "1320", "amount": "0.50"},
+            ],
+            "cost_centre": "FACTORY",
+        }, format="json")
+        self.assertEqual(response.status_code, 201, response.content)
+        lot = InventoryLot.objects.get(pk=response.json()["lot_id"])
+        voucher = Voucher.objects.get(pk=response.json()["voucher_id"])
+        self.assertEqual(voucher.voucher_type, Voucher.VoucherType.PURCHASE)
+        self.assertEqual(lot.available_quantity, Decimal("0.000"))
+        self.assertEqual(GLEntry.objects.count(), 0)
+        post_voucher(voucher_id=voucher.id, actor=self.admin)
+        lot.refresh_from_db()
+        self.assertEqual(lot.available_quantity, Decimal("2.000"))
+        self.assertEqual(ledger_totals(self.company)["variance"], Decimal("0.00"))
+
+    def test_salary_sheet_creates_balanced_drafts_without_zero_lines_or_gl(self):
+        for code, name, kind, is_cash in [
+            ("1010", "Cash", "ASSET", True), ("1400", "Staff Advances", "ASSET", False),
+            ("2200", "Tax payable", "LIABILITY", False), ("5200", "Wages", "EXPENSE", False),
+        ]:
+            Account.objects.create(
+                company=self.company, code=code, name=name, account_type=kind, is_cash_or_bank=is_cash
+            )
+        worker = Party.objects.create(
+            company=self.company, party_type="WORKER", name="Worker One", created_by=self.staff
+        )
+        client = APIClient()
+        client.force_authenticate(self.staff)
+        response = client.post(f"/api/companies/{self.company.id}/payroll/", {
+            "period_start": "2026-04-01", "period_end": "2026-04-30",
+            "cost_centre": "FACTORY", "pay_from_account": "1010",
+            "workers": [{
+                "worker_id": worker.id, "gross_amount": "100.00",
+                "tax_amount": "10.00", "other_cuts": "15.00",
+            }],
+        }, format="json")
+        self.assertEqual(response.status_code, 201, response.content)
+        line = PayrollLine.objects.get()
+        voucher = line.paid_voucher
+        self.assertEqual(voucher.status, Voucher.Status.DRAFT)
+        self.assertEqual(voucher.lines.count(), 4)
+        self.assertEqual(sum(row.debit for row in voucher.lines.all()), Decimal("100.00"))
+        self.assertEqual(sum(row.credit for row in voucher.lines.all()), Decimal("100.00"))
+        self.assertFalse(voucher.lines.filter(debit=0, credit=0).exists())
+        self.assertEqual(GLEntry.objects.count(), 0)
+
+    def test_company_backup_restore_round_trip_preserves_company_membership(self):
+        self.company.code = "TEST01"
+        self.company.save(update_fields=["code"])
+        Account.objects.create(company=self.company, code="1500", name="Fixed Assets", account_type="ASSET")
+        partner = CompanyPartner.objects.create(
+            company=self.company, partner_name="Backup Partner", share_percentage=Decimal("40.00")
+        )
+        contribution_voucher = self.draft(actor=self.admin, centre=self.ho, amount="50.00")
+        CapitalContribution.objects.create(partner=partner, voucher=contribution_voucher, amount=Decimal("50.00"))
+        asset_voucher = create_draft(
+            company=self.company, actor=self.admin, voucher_type="JRN",
+            voucher_date=date(2026, 4, 2), cost_centre=self.ho, narration="Asset register backup",
+            lines=[
+                {"account_code": "1500", "debit": "75.00", "credit": "0"},
+                {"account_code": "1000", "debit": "0", "credit": "75.00"},
+            ],
+        )
+        FixedAsset.objects.create(
+            company=self.company, voucher=asset_voucher, cost_centre=self.ho,
+            asset_name="Backup machine", category="Machinery", purchase_value=Decimal("75.00"),
+            depreciation_rate=Decimal("10.00"), purchase_date=date(2026, 4, 2),
+        )
+        client = APIClient()
+        client.force_authenticate(self.admin)
+        backup = client.get(f"/api/companies/{self.company.id}/backup/")
+        self.assertEqual(backup.status_code, 200, backup.content)
+        uploaded = SimpleUploadedFile("company.json", backup.content, content_type="application/json")
+        restored = client.post(f"/api/companies/{self.company.id}/restore/", {"file": uploaded}, format="multipart")
+        self.assertEqual(restored.status_code, 200, restored.content)
+        self.assertTrue(Membership.objects.filter(
+            company=self.company, user=self.admin, role=Membership.Role.ADMIN, active=True
+        ).exists())
+        self.assertEqual(CompanyPartner.objects.filter(company=self.company).count(), 1)
+        self.assertEqual(CapitalContribution.objects.filter(partner__company=self.company).count(), 1)
+        self.assertEqual(FixedAsset.objects.filter(company=self.company).count(), 1)
+
+
+class DemoSignupApiTests(TestCase):
+    def test_signup_creates_company_with_zero_opening_ledger(self):
+        response = APIClient().post("/api/auth/signup/", {
+            "username": "newadmin", "email": "newadmin@example.com",
+            "password": "New-Strong-Passphrase-2030!",
+            "name": "UnitBiz Test Inc", "code": "UBTEST",
+            "country": "Canada", "currency": "CAD", "tax_regime": "HST_VAT",
+            "numbering_format": "INTERNATIONAL", "fy_start_month": "1",
+        }, format="json")
+        self.assertEqual(response.status_code, 201, response.content)
+        company = Company.objects.get(code="UBTEST")
+        self.assertEqual(company.gl_entries.count(), 0)
+        self.assertEqual(company.cost_centres.count(), 3)
+        self.assertEqual(company.accounts.count(), 23)
+
+    def test_request_company_access_is_queued_for_admin_review(self):
+        company = Company.objects.create(
+            name="Access Request Test", code="ACCESS1", country="India", currency="INR", tax_regime="GST"
+        )
+        CostCentre.objects.create(company=company, code="TRADING", name="Trading")
+        response = APIClient().post("/api/auth/request-access/", {
+            "company_code": "access1", "username": "newstaff", "email": "newstaff@example.com",
+            "password": "New-Strong-Passphrase-2031!", "cost_centre": "TRADING",
+        }, format="json")
+        self.assertEqual(response.status_code, 201, response.content)
+        signup = PendingSignup.objects.get(company=company)
+        self.assertEqual(signup.status, PendingSignup.Status.PENDING)
+        self.assertEqual(signup.requested_cost_centre.code, "TRADING")
+        self.assertNotEqual(signup.password_hash, "New-Strong-Passphrase-2031!")
+        admin = get_user_model().objects.create_user(username="company-admin", password="test-pass")
+        Membership.objects.create(user=admin, company=company, role=Membership.Role.ADMIN)
+        client = APIClient()
+        client.force_authenticate(admin)
+        reviewed = client.post(
+            f"/api/companies/{company.id}/signups/{signup.id}/review/",
+            {"action": "APPROVE"}, format="json",
+        )
+        self.assertEqual(reviewed.status_code, 200, reviewed.content)
+        created_user = get_user_model().objects.get(username="newstaff")
+        self.assertTrue(Membership.objects.filter(
+            user=created_user, company=company, default_cost_centre=signup.requested_cost_centre
+        ).exists())
+
+    def test_staff_api_cannot_change_assigned_cost_centre(self):
+        user_model = get_user_model()
+        staff = user_model.objects.create_user(username="lockedstaff", password="test-pass")
+        company = Company.objects.create(name="API Test", country="India", currency="INR", tax_regime="GST")
+        factory = CostCentre.objects.create(company=company, code="FACTORY", name="Factory")
+        CostCentre.objects.create(company=company, code="HO", name="Head Office")
+        Membership.objects.create(
+            user=staff, company=company, role="STAFF",
+            default_cost_centre=factory, permissions=["capital"],
+        )
+        Account.objects.create(company=company, code="1000", name="Bank", account_type="ASSET")
+        Account.objects.create(company=company, code="3000", name="Capital", account_type="EQUITY")
+        client = APIClient()
+        client.force_authenticate(staff)
+        response = client.post(f"/api/companies/{company.id}/vouchers/", {
+            "voucher_type": "CAP", "date": "2026-04-01", "cost_centre": "HO",
+            "narration": "Staff draft",
+            "lines": [
+                {"account_code": "1000", "debit": "25.00", "credit": "0"},
+                {"account_code": "3000", "debit": "0", "credit": "25.00"},
+            ],
+        }, format="json")
+        self.assertEqual(response.status_code, 201, response.content)
+        voucher = Voucher.objects.get(pk=response.json()["id"])
+        self.assertEqual(voucher.cost_centre, factory)
+        self.assertEqual(voucher.number, "TMP-CAP-0001")
+        self.assertEqual(GLEntry.objects.filter(company=company).count(), 0)
+
+
+class JwtAndCapitalRegisterApiTests(TestCase):
+    def setUp(self):
+        user_model = get_user_model()
+        self.admin = user_model.objects.create_user(username="register-admin", password="Strong-test-pass-2026!")
+        self.company = Company.objects.create(
+            name="Register Test", code="REGTEST", country="India", currency="INR", tax_regime="GST"
+        )
+        self.centres = {
+            code: CostCentre.objects.create(company=self.company, code=code, name=name)
+            for code, name in [("HO", "Head Office"), ("TRADING", "Trading"), ("FACTORY", "Factory")]
+        }
+        Membership.objects.create(user=self.admin, company=self.company, role=Membership.Role.ADMIN)
+        for code, name, kind, is_bank in [
+            ("1000", "Bank", "ASSET", True), ("1010", "Cash", "ASSET", True),
+            ("1100", "Receivables", "ASSET", False), ("1200", "Inventory", "ASSET", False),
+            ("1500", "Fixed Assets", "ASSET", False), ("2000", "Loans Payable", "LIABILITY", False),
+            ("2100", "Payables", "LIABILITY", False), ("3000", "Partner Capital", "EQUITY", False),
+        ]:
+            Account.objects.create(
+                company=self.company, code=code, name=name, account_type=kind, is_cash_or_bank=is_bank,
+            )
+
+    def authenticated_client(self):
+        client = APIClient()
+        response = client.post("/api/auth/login/", {
+            "username": "register-admin", "password": "Strong-test-pass-2026!",
+        }, format="json")
+        self.assertEqual(response.status_code, 200, response.content)
+        client.credentials(HTTP_AUTHORIZATION=f"Bearer {response.json()['access']}")
+        return client
+
+    def test_jwt_authenticates_all_company_rbac_routes_and_missing_token_is_401(self):
+        path = f"/api/ledger/companies/{self.company.id}"
+        anonymous = APIClient()
+        self.assertEqual(anonymous.get(f"{path}/users/").status_code, 401)
+        login = APIClient().post("/api/auth/login/", {
+            "username": "register-admin", "password": "Strong-test-pass-2026!",
+        }, format="json")
+        refreshed = APIClient().post("/api/token/refresh/", {
+            "refresh": login.json()["refresh"],
+        }, format="json")
+        self.assertEqual(refreshed.status_code, 200, refreshed.content)
+        self.assertIn("access", refreshed.json())
+        client = self.authenticated_client()
+        self.assertEqual(client.get(f"{path}/users/").status_code, 200)
+        self.assertEqual(client.get(f"{path}/approval-limits/").status_code, 200)
+        self.assertEqual(client.get(f"{path}/signups/").status_code, 200)
+        self.assertEqual(client.get(f"{path}/cross-company-access/").status_code, 200)
+
+    def test_admin_register_entries_post_with_permanent_numbers_and_balanced_ledger(self):
+        client = self.authenticated_client()
+        contribution = client.post(f"/api/companies/{self.company.id}/capital-register/", {
+            "action": "partner_contribution", "partner_name": "Manish Patel",
+            "share_percentage": "60", "amount": "2500.00", "bank_account": "1000",
+            "capital_account": "3000", "voucher_date": "2026-04-01",
+            "cost_centre": "HO", "narration": "Verified partner contribution",
+        }, format="json")
+        self.assertEqual(contribution.status_code, 201, contribution.content)
+        record = CapitalContribution.objects.get()
+        self.assertEqual(record.partner.partner_name, "Manish Patel")
+        self.assertEqual(record.partner.share_percentage, Decimal("60"))
+        self.assertEqual(record.voucher.status, Voucher.Status.POSTED)
+        self.assertEqual(record.voucher.number, "#CAP-0001")
+        self.assertEqual(record.voucher.lines.count(), 2)
+        self.assertEqual(GLEntry.objects.filter(company=self.company, voucher=record.voucher).count(), 2)
+
+        asset = client.post(f"/api/companies/{self.company.id}/capital-register/", {
+            "action": "fixed_asset", "asset_name": "Factory Computer", "category": "Computers",
+            "purchase_value": "5000.00", "depreciation_rate": "20", "asset_account": "1500",
+            "bank_account": "3000", "voucher_date": "2026-04-02", "cost_centre": "FACTORY",
+            "narration": "Approved asset opening value",
+        }, format="json")
+        self.assertEqual(asset.status_code, 201, asset.content)
+        fixed_asset = FixedAsset.objects.get()
+        self.assertEqual(fixed_asset.cost_centre.code, "FACTORY")
+        self.assertEqual(fixed_asset.voucher.status, Voucher.Status.POSTED)
+        self.assertEqual(fixed_asset.voucher.number, "#AST-0001")
+        self.assertEqual(GLEntry.objects.filter(company=self.company, voucher=fixed_asset.voucher).count(), 2)
+
+        opening = client.post(f"/api/companies/{self.company.id}/capital-register/", {
+            "action": "opening_balance", "entry_type": "LOAN_PAYABLE", "reference": "Equipment lender",
+            "amount": "1000.00", "debit_account": "1000", "credit_account": "2000",
+            "voucher_date": "2026-04-03", "cost_centre": "HO", "narration": "Verified opening loan",
+        }, format="json")
+        self.assertEqual(opening.status_code, 201, opening.content)
+        opening_voucher = Voucher.objects.get(metadata__entry_kind="LOAN_PAYABLE")
+        self.assertEqual(opening_voucher.status, Voucher.Status.POSTED)
+        self.assertEqual(opening_voucher.number, "#OPN-0001")
+        self.assertEqual(GLEntry.objects.filter(company=self.company).count(), 6)
+        register = client.get(f"/api/companies/{self.company.id}/capital-register/")
+        self.assertEqual(register.status_code, 200, register.content)
+        self.assertEqual(len(register.json()["contributions"]), 1)
+        self.assertEqual(len(register.json()["assets"]), 1)
+        self.assertEqual(register.json()["contributions"][0]["status"], Voucher.Status.POSTED)
+        self.assertEqual(register.json()["assets"][0]["status"], Voucher.Status.POSTED)
+
+    def test_admin_register_posting_failure_rolls_back_temporary_voucher(self):
+        client = self.authenticated_client()
+        failed = client.post(f"/api/companies/{self.company.id}/capital-register/", {
+            "action": "fixed_asset", "asset_name": "Unfunded Vehicle", "category": "Vehicles",
+            "purchase_value": "5000.00", "depreciation_rate": "20", "asset_account": "1500",
+            "bank_account": "1000", "voucher_date": "2026-04-02", "cost_centre": "FACTORY",
+            "narration": "Insufficient bank balance",
+        }, format="json")
+        self.assertEqual(failed.status_code, 400, failed.content)
+        self.assertFalse(Voucher.objects.filter(company=self.company, metadata__entry_kind="fixed_asset").exists())
+        self.assertFalse(FixedAsset.objects.filter(company=self.company).exists())
+        self.assertEqual(GLEntry.objects.filter(company=self.company).count(), 0)
+
+    def test_staff_cannot_use_executive_cross_company_access(self):
+        staff = get_user_model().objects.create_user(username="locked-staff", password="Strong-test-pass-2026!")
+        Membership.objects.create(
+            user=staff, company=self.company, role=Membership.Role.STAFF,
+            default_cost_centre=self.centres["FACTORY"],
+        )
+        client = APIClient()
+        response = client.post("/api/auth/login/", {
+            "username": "locked-staff", "password": "Strong-test-pass-2026!",
+        }, format="json")
+        client.credentials(HTTP_AUTHORIZATION=f"Bearer {response.json()['access']}")
+        denied = client.get(f"/api/companies/{self.company.id}/cross-company-access/")
+        self.assertEqual(denied.status_code, 403)
+
+    def test_staff_membership_cannot_be_granted_to_a_second_company(self):
+        staff = get_user_model().objects.create_user(username="one-company-staff", password="Strong-test-pass-2026!")
+        Membership.objects.create(
+            user=staff, company=self.company, role=Membership.Role.STAFF,
+            default_cost_centre=self.centres["FACTORY"],
+        )
+        other = Company.objects.create(
+            name="Second Company", code="SECOND1", country="India", currency="INR", tax_regime="GST"
+        )
+        CostCentre.objects.create(company=other, code="HO", name="Head Office")
+        Membership.objects.create(user=self.admin, company=other, role=Membership.Role.ADMIN)
+        client = self.authenticated_client()
+        response = client.post(f"/api/companies/{other.id}/users/", {
+            "username": "one-company-staff", "full_name": "Staff Person",
+            "email": "staff@example.com", "role": "STAFF",
+            "cost_centre": "HO", "temporary_password": "UB@ABCD",
+            "permissions": ["selling"],
+        }, format="json")
+        self.assertEqual(response.status_code, 400, response.content)
+        self.assertEqual(Membership.objects.filter(user=staff, active=True).count(), 1)
+
+    def test_role_approval_limit_is_enforced_during_posting(self):
+        admin_client = self.authenticated_client()
+        saved = admin_client.post(f"/api/companies/{self.company.id}/approval-limits/", {
+            "limits": {"MANAGER": "25000", "GM": "100000", "CEO": "500000", "CA": "0"},
+        }, format="json")
+        self.assertEqual(saved.status_code, 200, saved.content)
+        ca = get_user_model().objects.create_user(username="limited-ca", password="Strong-test-pass-2026!")
+        Membership.objects.create(user=ca, company=self.company, role=Membership.Role.CA, permissions=["approvals"])
+        voucher = create_draft(
+            company=self.company, actor=self.admin, voucher_type="CAP",
+            voucher_date=date(2026, 4, 1), cost_centre=self.centres["HO"], narration="Test approval threshold",
+            lines=[
+                {"account_code": "1000", "debit": "50", "credit": "0"},
+                {"account_code": "3000", "debit": "0", "credit": "50"},
+            ],
+        )
+        ca_client = APIClient()
+        ca_client.force_authenticate(ca)
+        response = ca_client.post(f"/api/vouchers/{voucher.id}/approve/", {}, format="json")
+        self.assertEqual(response.status_code, 403, response.content)
+
+    def test_admin_profile_updates_immediately_and_staff_queues_for_approval(self):
+        admin_client = self.authenticated_client()
+        bad_phone = admin_client.put(f"/api/auth/profile/?company_id={self.company.id}", {
+            "full_name": "Chief Admin",
+            "phone": "12345",
+            "email": "chief@example.com",
+        }, format="json")
+        self.assertEqual(bad_phone.status_code, 400)
+
+        admin_res = admin_client.put(f"/api/auth/profile/?company_id={self.company.id}", {
+            "full_name": "Chief Admin",
+            "phone": "9876543210",
+            "email": "chief@example.com",
+            "address": "HQ Tower, Mumbai",
+        }, format="json")
+        self.assertEqual(admin_res.status_code, 200, admin_res.content)
+        self.assertFalse(admin_res.json()["pending_approval"])
+        self.admin.refresh_from_db()
+        self.assertEqual(self.admin.first_name, "Chief")
+        self.assertEqual(self.admin.last_name, "Admin")
+        self.assertEqual(self.admin.email, "chief@example.com")
+
+        staff = get_user_model().objects.create_user(username="profile-staff", password="Strong-test-pass-2026!")
+        Membership.objects.create(
+            user=staff, company=self.company, role=Membership.Role.STAFF,
+            default_cost_centre=self.centres["FACTORY"],
+        )
+        staff_client = APIClient()
+        staff_client.force_authenticate(staff)
+        staff_res = staff_client.put(f"/api/auth/profile/?company_id={self.company.id}", {
+            "full_name": "Factory Lead",
+            "phone": "9999900000",
+            "email": "factory.lead@example.com",
+            "address": "Plant 2, Pune",
+        }, format="json")
+        self.assertEqual(staff_res.status_code, 200, staff_res.content)
+        self.assertTrue(staff_res.json()["pending_approval"])
+        staff.refresh_from_db()
+        self.assertNotEqual(staff.first_name, "Factory")
+
+        queue = admin_client.get(f"/api/companies/{self.company.id}/signups/")
+        self.assertEqual(queue.status_code, 200)
+        pending_items = [item for item in queue.json() if item["request_type"] == "PROFILE_UPDATE"]
+        self.assertEqual(len(pending_items), 1)
+        approve = admin_client.post(
+            f"/api/companies/{self.company.id}/signups/{pending_items[0]['id']}/review/",
+            {"action": "APPROVE"},
+            format="json",
+        )
+        self.assertEqual(approve.status_code, 200, approve.content)
+        staff.refresh_from_db()
+        self.assertEqual(staff.first_name, "Factory")
+        self.assertEqual(staff.last_name, "Lead")
+        self.assertEqual(staff.email, "factory.lead@example.com")
+        staff_member = Membership.objects.get(user=staff, company=self.company)
+        self.assertEqual(staff_member.phone_number, "9999900000")
+        self.assertEqual(staff_member.address, "Plant 2, Pune")
+
+        # Verify PATCH /users/<user_id>/ enforces 10-digit phone and saves email & address
+        bad_patch = admin_client.patch(f"/api/companies/{self.company.id}/users/{staff.id}/", {
+            "phone": "+91 9999900000",
+        }, format="json")
+        self.assertEqual(bad_patch.status_code, 400)
+        good_patch = admin_client.patch(f"/api/companies/{self.company.id}/users/{staff.id}/", {
+            "role": "STAFF",
+            "cost_centre": "FACTORY",
+            "phone": "9876501234",
+            "email": "updated.lead@example.com",
+            "address": "Unit 4 Industrial Estate, Ahmedabad",
+            "permissions": ["buying", "stock"],
+        }, format="json")
+        self.assertEqual(good_patch.status_code, 200, good_patch.content)
+        self.assertEqual(good_patch.json()["phone"], "9876501234")
+        self.assertEqual(good_patch.json()["email"], "updated.lead@example.com")
+        self.assertEqual(good_patch.json()["address"], "Unit 4 Industrial Estate, Ahmedabad")
+
+    def test_change_password_and_gl_capital_status_and_reports_bifurcation(self):
+        client = self.authenticated_client()
+        bad_pw = client.post("/api/auth/change-password/", {
+            "current_password": "wrong-password",
+            "new_password": "NewStrongPass#2026",
+        }, format="json")
+        self.assertEqual(bad_pw.status_code, 400)
+        good_pw = client.post("/api/auth/change-password/", {
+            "current_password": "Strong-test-pass-2026!",
+            "new_password": "NewStrongPass#2026",
+        }, format="json")
+        self.assertEqual(good_pw.status_code, 200, good_pw.content)
+        self.admin.refresh_from_db()
+        self.assertTrue(self.admin.check_password("NewStrongPass#2026"))
+
+        # Post a capital contribution and ensure GL returns POSTED (never UNPAID)
+        cap = client.post(f"/api/companies/{self.company.id}/capital-register/", {
+            "action": "partner_contribution",
+            "partner_name": "Partner A",
+            "share_percentage": "100",
+            "amount": "50000.00",
+            "bank_account": "1000",
+            "capital_account": "3000",
+            "voucher_date": "2026-04-01",
+            "cost_centre": "HO",
+            "narration": "Initial capital",
+        }, format="json")
+        self.assertEqual(cap.status_code, 201, cap.content)
+        gl_all = client.get(f"/api/companies/{self.company.id}/ledger/")
+        self.assertEqual(gl_all.status_code, 200)
+        self.assertTrue(all(row["payment_status"] == "POSTED" for row in gl_all.json()["entries"]))
+        gl_unpaid = client.get(f"/api/companies/{self.company.id}/ledger/?payment_status=UNPAID")
+        self.assertEqual(gl_unpaid.status_code, 200)
+        self.assertEqual(len(gl_unpaid.json()["entries"]), 0)
+
+        rep = client.get(f"/api/companies/{self.company.id}/reports/?view=reports")
+        self.assertEqual(rep.status_code, 200)
+        body = rep.json()
+        self.assertIn("pnl_accounts", body)
+        self.assertIn("cost_centre_pnl", body)
+        self.assertGreaterEqual(len(body["cost_centre_pnl"]), 2)
+
+
+class FullBusinessCycleE2ETest(TestCase):
+    def _setup_company_and_roles(self, code="E2EIND", username_prefix="e2e"):
+        signup = APIClient().post("/api/auth/signup/", {
+            "username": f"{username_prefix}_admin",
+            "email": f"{username_prefix}_admin@example.com",
+            "password": "Strong-E2E-Password-2026!",
+            "name": f"{code} Industries Ltd",
+            "code": code,
+            "country": "India",
+            "currency": "INR",
+            "tax_regime": "GST",
+            "numbering_format": "INDIAN",
+            "fy_start_month": "4",
+        }, format="json")
+        self.assertEqual(signup.status_code, 201, signup.content)
+        company = Company.objects.get(code=code)
+        centres = {cc.code: cc for cc in company.cost_centres.all()}
+        user_model = get_user_model()
+        admin = user_model.objects.get(username=f"{username_prefix}_admin")
+        factory_staff = user_model.objects.create_user(username=f"{username_prefix}_factory_staff", password="Strong-E2E-Password-2026!")
+        sales_staff = user_model.objects.create_user(username=f"{username_prefix}_sales_staff", password="Strong-E2E-Password-2026!")
+        accountant = user_model.objects.create_user(username=f"{username_prefix}_accountant", password="Strong-E2E-Password-2026!")
+
+        Membership.objects.create(
+            user=factory_staff, company=company, role=Membership.Role.STAFF,
+            default_cost_centre=centres["FACTORY"],
+            permissions=["buying", "suppliers", "stock", "stock_ledger", "production", "petty_cash"],
+        )
+        Membership.objects.create(
+            user=sales_staff, company=company, role=Membership.Role.STAFF,
+            default_cost_centre=centres["TRADING"],
+            permissions=["selling", "customers", "returns", "stock", "stock_ledger"],
+        )
+        Membership.objects.create(
+            user=accountant, company=company, role=Membership.Role.ACCOUNTANT,
+            approval_limit=Decimal("500000.00"),
+            permissions=["approvals", "petty_cash", "payments", "ledger", "reports", "tax", "stock_ledger"],
+        )
+
+        def auth_as(u):
+            c = APIClient()
+            res = c.post("/api/auth/login/", {"username": u.username, "password": "Strong-E2E-Password-2026!"}, format="json")
+            self.assertEqual(res.status_code, 200, res.content)
+            c.credentials(HTTP_AUTHORIZATION=f"Bearer {res.json()['access']}")
+            return c
+
+        return admin, company, auth_as(admin), auth_as(accountant), auth_as(sales_staff), auth_as(factory_staff), centres
+
+    def test_full_maker_checker_business_cycle_and_accounting_invariants(self):
+        # 0. Sign up company with clean 0.00 opening balance
+        admin, company, admin_c, acc_c, sales_c, factory_c, _ = self._setup_company_and_roles()
+
+        # 1. Admin posts Partner Capital (#CAP-0001 = 100,000) + Fixed Asset (#AST-0001 = 20,000)
+        cap_res = admin_c.post(f"/api/companies/{company.id}/capital-register/", {
+            "action": "partner_contribution",
+            "partner_name": "Founder Partner",
+            "share_percentage": "100",
+            "amount": "100000.00",
+            "bank_account": "1000",
+            "capital_account": "3000",
+            "voucher_date": "2026-04-01",
+            "cost_centre": "HO",
+            "narration": "Initial capital",
+        }, format="json", HTTP_IDEMPOTENCY_KEY="e2e-cap-1")
+        self.assertEqual(cap_res.status_code, 201, cap_res.content)
+        self.assertEqual(cap_res.json()["number"], "#CAP-0001")
+
+        ast_res = admin_c.post(f"/api/companies/{company.id}/capital-register/", {
+            "action": "fixed_asset",
+            "asset_name": "CNC Machine",
+            "category": "Machinery",
+            "depreciation_rate": "10",
+            "purchase_value": "20000.00",
+            "bank_account": "1000",
+            "asset_account": "1500",
+            "voucher_date": "2026-04-02",
+            "cost_centre": "HO",
+            "narration": "Factory CNC purchase",
+        }, format="json", HTTP_IDEMPOTENCY_KEY="e2e-ast-1")
+        self.assertEqual(ast_res.status_code, 201, ast_res.content)
+        self.assertEqual(ast_res.json()["number"], "#AST-0001")
+
+        # 2. factory_staff creates items, supplier, and TMP-PUR-0001 / TMP-PUR-0002
+        rm_res = factory_c.post(f"/api/companies/{company.id}/items/", {
+            "sku": "RM-01", "name": "Steel Sheet", "unit": "Kg", "batch_specs": "Grade 304",
+        }, format="json")
+        self.assertEqual(rm_res.status_code, 201, rm_res.content)
+        rm_id = rm_res.json()["id"]
+
+        fg_res = factory_c.post(f"/api/companies/{company.id}/items/", {
+            "sku": "FG-01", "name": "Finished Panel", "unit": "Nos", "batch_specs": "Standard",
+        }, format="json")
+        self.assertEqual(fg_res.status_code, 201, fg_res.content)
+        fg_id = fg_res.json()["id"]
+
+        sup_res = factory_c.post(f"/api/companies/{company.id}/parties/", {
+            "party_type": "SUPPLIER", "name": "Vendor A", "tax_id": "24AAAAA0000A1Z5",
+        }, format="json")
+        self.assertEqual(sup_res.status_code, 201, sup_res.content)
+        sup_id = sup_res.json()["id"]
+
+        pur1 = factory_c.post(f"/api/companies/{company.id}/lots/", {
+            "voucher_type": "PUR", "party_id": sup_id, "item_id": rm_id,
+            "lot_number": "LOT-001", "received_date": "2026-04-03",
+            "quantity": "10", "unit_cost": "100.00", "tax_amount": "180.00",
+            "tax_lines": [
+                {"account_code": "1310", "amount": "90.00"},
+                {"account_code": "1320", "amount": "90.00"},
+            ],
+            "cost_centre": "FACTORY",
+        }, format="json", HTTP_IDEMPOTENCY_KEY="e2e-pur-1")
+        self.assertEqual(pur1.status_code, 201, pur1.content)
+        self.assertEqual(pur1.json()["number"], "TMP-PUR-0001")
+
+        # Duplicate Idempotency-Key must be blocked
+        dup_pur = factory_c.post(f"/api/companies/{company.id}/lots/", {
+            "voucher_type": "PUR", "party_id": sup_id, "item_id": rm_id,
+            "lot_number": "LOT-DUP", "received_date": "2026-04-03",
+            "quantity": "10", "unit_cost": "100.00", "tax_amount": "0.00",
+            "tax_lines": [], "cost_centre": "FACTORY",
+        }, format="json", HTTP_IDEMPOTENCY_KEY="e2e-pur-1")
+        self.assertEqual(dup_pur.status_code, 400)
+
+        pur2 = factory_c.post(f"/api/companies/{company.id}/lots/", {
+            "voucher_type": "PUR", "party_id": sup_id, "item_id": rm_id,
+            "lot_number": "LOT-002", "received_date": "2026-04-04",
+            "quantity": "10", "unit_cost": "120.00", "tax_amount": "0.00",
+            "tax_lines": [], "cost_centre": "FACTORY",
+        }, format="json", HTTP_IDEMPOTENCY_KEY="e2e-pur-2")
+        self.assertEqual(pur2.status_code, 201, pur2.content)
+        self.assertEqual(pur2.json()["number"], "TMP-PUR-0002")
+
+        gl_before_pur = GLEntry.objects.filter(company=company).count()
+        self.assertEqual(InventoryLot.objects.get(pk=pur1.json()["lot_id"]).available_quantity, Decimal("0.000"))
+
+        # Accountant approves both purchases
+        app_pur1 = acc_c.post(f"/api/vouchers/{pur1.json()['voucher_id']}/approve/", {}, format="json")
+        self.assertEqual(app_pur1.status_code, 200, app_pur1.content)
+        self.assertEqual(app_pur1.json()["number"], "#PUR-0001")
+        app_pur2 = acc_c.post(f"/api/vouchers/{pur2.json()['voucher_id']}/approve/", {}, format="json")
+        self.assertEqual(app_pur2.status_code, 200, app_pur2.content)
+        self.assertEqual(app_pur2.json()["number"], "#PUR-0002")
+
+        # Anti-double-approval guard: re-approving #PUR-0001 fails with 400 and adds zero GL rows
+        gl_after_pur = GLEntry.objects.filter(company=company).count()
+        self.assertGreater(gl_after_pur, gl_before_pur)
+        reapprove = acc_c.post(f"/api/vouchers/{pur1.json()['voucher_id']}/approve/", {}, format="json")
+        self.assertEqual(reapprove.status_code, 400)
+        self.assertEqual(GLEntry.objects.filter(company=company).count(), gl_after_pur)
+
+        # Rejected voucher cannot be approved later
+        rej_draft = factory_c.post(f"/api/companies/{company.id}/vouchers/", {
+            "voucher_type": "EXP", "date": "2026-04-05", "cost_centre": "FACTORY",
+            "narration": "To reject", "gross_amount": "10", "base_amount": "10",
+            "lines": [
+                {"account_code": "5100", "debit": "10.00", "credit": "0"},
+                {"account_code": "1000", "debit": "0", "credit": "10.00"},
+            ],
+        }, format="json")
+        self.assertEqual(rej_draft.status_code, 201)
+        rej_res = acc_c.post(f"/api/vouchers/{rej_draft.json()['id']}/reject/", {}, format="json")
+        self.assertEqual(rej_res.status_code, 200)
+        self.assertEqual(rej_res.json()["status"], "REJECTED")
+        self.assertEqual(acc_c.post(f"/api/vouchers/{rej_draft.json()['id']}/approve/", {}, format="json").status_code, 400)
+
+        # 3. Factory BOM consumes 8 units of LOT-001 and produces 4 units of FG-LOT-01 (unit cost = 200)
+        bom_res = factory_c.post(f"/api/companies/{company.id}/boms/", {
+            "code": "BOM-01", "name": "Panel BOM", "output_item_id": fg_id,
+            "cost_centre": "FACTORY",
+            "lines": [{"item_id": rm_id, "quantity": "2"}],
+        }, format="json")
+        self.assertEqual(bom_res.status_code, 201, bom_res.content)
+        order_res = factory_c.post(f"/api/companies/{company.id}/production-orders/", {
+            "bom_id": bom_res.json()["id"], "order_number": "PO-001",
+            "output_lot": "FG-LOT-01", "output_quantity": "4",
+            "materials": [{"lot_id": pur1.json()["lot_id"], "quantity": "8"}],
+            "cost_centre": "FACTORY",
+        }, format="json", HTTP_IDEMPOTENCY_KEY="e2e-prod-1")
+        self.assertEqual(order_res.status_code, 201, order_res.content)
+        app_prod = acc_c.post(f"/api/vouchers/{order_res.json()['voucher_id']}/approve/", {}, format="json")
+        self.assertEqual(app_prod.status_code, 200, app_prod.content)
+        fg_lot = InventoryLot.objects.get(company=company, lot_number="FG-LOT-01")
+        self.assertEqual(fg_lot.available_quantity, Decimal("4.000"))
+        self.assertEqual(InventoryLot.objects.get(pk=pur1.json()["lot_id"]).available_quantity, Decimal("2.000"))
+
+        # 4. sales_staff (locked to TRADING) creates TMP-INV-0001 selling 2 units of FG-LOT-01 @ 500 + 18% GST
+        cust_res = sales_c.post(f"/api/companies/{company.id}/parties/", {
+            "party_type": "CUSTOMER", "name": "Buyer A", "tax_id": "24BBBBB0000B1Z5",
+        }, format="json")
+        self.assertEqual(cust_res.status_code, 201, cust_res.content)
+        cust_id = cust_res.json()["id"]
+
+        inv1 = sales_c.post(f"/api/companies/{company.id}/vouchers/", {
+            "voucher_type": "SAL", "date": "2026-04-10", "cost_centre": "TRADING",
+            "party_id": cust_id, "narration": "Sale of 2 Finished Panels",
+            "gross_amount": "1180.00", "base_amount": "1000.00", "tax_amount": "180.00",
+            "payment_status": "UNPAID",
+            "metadata": {"item_id": fg_id, "quantity": "2", "stock_direction": "OUT"},
+            "lot_allocations": [{"lot_id": fg_lot.id, "quantity": "2", "direction": "OUT"}],
+            "lines": [
+                {"account_code": "1100", "debit": "1180.00", "credit": "0"},
+                {"account_code": "4000", "debit": "0", "credit": "1000.00"},
+                {"account_code": "2210", "debit": "0", "credit": "90.00"},
+                {"account_code": "2220", "debit": "0", "credit": "90.00"},
+                {"account_code": "5300", "debit": "400.00", "credit": "0"},
+                {"account_code": "1200", "debit": "0", "credit": "400.00"},
+            ],
+        }, format="json", HTTP_IDEMPOTENCY_KEY="e2e-inv-1")
+        self.assertEqual(inv1.status_code, 201, inv1.content)
+        self.assertEqual(inv1.json()["number"], "TMP-INV-0001")
+        app_inv1 = acc_c.post(f"/api/vouchers/{inv1.json()['id']}/approve/", {}, format="json")
+        self.assertEqual(app_inv1.status_code, 200, app_inv1.content)
+        self.assertEqual(app_inv1.json()["number"], "#INV-0001")
+        fg_lot.refresh_from_db()
+        self.assertEqual(fg_lot.available_quantity, Decimal("2.000"))
+
+        # 5. Credit Note returns 1 unit back to FG-LOT-01 (500 + 90 GST = 590, COGS rev 200)
+        ret1 = sales_c.post(f"/api/companies/{company.id}/vouchers/", {
+            "voucher_type": "RET", "date": "2026-04-12", "cost_centre": "TRADING",
+            "party_id": cust_id, "narration": "Credit Note for 1 Panel",
+            "gross_amount": "590.00", "base_amount": "500.00", "tax_amount": "90.00",
+            "metadata": {"item_id": fg_id, "quantity": "1", "stock_direction": "IN"},
+            "lot_allocations": [{"lot_id": fg_lot.id, "quantity": "1", "direction": "IN"}],
+            "lines": [
+                {"account_code": "4000", "debit": "500.00", "credit": "0"},
+                {"account_code": "1100", "debit": "0", "credit": "590.00"},
+                {"account_code": "2210", "debit": "45.00", "credit": "0"},
+                {"account_code": "2220", "debit": "45.00", "credit": "0"},
+                {"account_code": "1200", "debit": "200.00", "credit": "0"},
+                {"account_code": "5300", "debit": "0", "credit": "200.00"},
+            ],
+        }, format="json", HTTP_IDEMPOTENCY_KEY="e2e-ret-1")
+        self.assertEqual(ret1.status_code, 201, ret1.content)
+        self.assertEqual(ret1.json()["number"], "TMP-RET-0001")
+        app_ret1 = acc_c.post(f"/api/vouchers/{ret1.json()['id']}/approve/", {}, format="json")
+        self.assertEqual(app_ret1.status_code, 200, app_ret1.content)
+        fg_lot.refresh_from_db()
+        self.assertEqual(fg_lot.available_quantity, Decimal("3.000"))
+
+        # 6. Bank -> Cash Contra (20,000), Petty Cash Expense (500 in FACTORY), Salary Sheet (5,000 gross / 500 tax / 4,500 net)
+        contra = factory_c.post(f"/api/companies/{company.id}/vouchers/", {
+            "voucher_type": "PAY", "date": "2026-04-13", "cost_centre": "FACTORY",
+            "narration": "Bank to Cash Contra", "gross_amount": "20000.00", "base_amount": "20000.00",
+            "metadata": {"is_contra": True},
+            "lines": [
+                {"account_code": "1010", "debit": "20000.00", "credit": "0"},
+                {"account_code": "1000", "debit": "0", "credit": "20000.00"},
+            ],
+        }, format="json", HTTP_IDEMPOTENCY_KEY="e2e-contra-1")
+        self.assertEqual(contra.status_code, 201, contra.content)
+        self.assertEqual(acc_c.post(f"/api/vouchers/{contra.json()['id']}/approve/", {}, format="json").status_code, 200)
+
+        petty = factory_c.post(f"/api/companies/{company.id}/vouchers/", {
+            "voucher_type": "EXP", "date": "2026-04-14", "cost_centre": "FACTORY",
+            "narration": "Factory tea and consumables", "gross_amount": "500.00", "base_amount": "500.00",
+            "lines": [
+                {"account_code": "5100", "debit": "500.00", "credit": "0"},
+                {"account_code": "1010", "debit": "0", "credit": "500.00"},
+            ],
+        }, format="json", HTTP_IDEMPOTENCY_KEY="e2e-exp-1")
+        self.assertEqual(petty.status_code, 201, petty.content)
+        self.assertEqual(acc_c.post(f"/api/vouchers/{petty.json()['id']}/approve/", {}, format="json").status_code, 200)
+
+        worker_res = factory_c.post(f"/api/companies/{company.id}/parties/", {
+            "party_type": "WORKER", "name": "Operator One",
+        }, format="json")
+        self.assertEqual(worker_res.status_code, 201, worker_res.content)
+        payrun = factory_c.post(f"/api/companies/{company.id}/payroll/", {
+            "period_start": "2026-04-01", "period_end": "2026-04-30",
+            "cost_centre": "FACTORY", "pay_from_account": "1010",
+            "workers": [{"worker_id": worker_res.json()["id"], "gross_amount": "5000.00", "tax_amount": "500.00", "other_cuts": "0.00"}],
+        }, format="json", HTTP_IDEMPOTENCY_KEY="e2e-sal-1")
+        self.assertEqual(payrun.status_code, 201, payrun.content)
+        pay_sal = acc_c.post(f"/api/companies/{company.id}/payroll/{payrun.json()['id']}/pay/", {}, format="json")
+        self.assertEqual(pay_sal.status_code, 200, pay_sal.content)
+
+        # 7. Customer Receipt (590) & Vendor Payment (1180) + Bank Reconciliation
+        rec1 = acc_c.post(f"/api/companies/{company.id}/vouchers/", {
+            "voucher_type": "REC", "date": "2026-04-18", "cost_centre": "HO",
+            "party_id": cust_id, "narration": "Receipt from Buyer A",
+            "gross_amount": "590.00", "base_amount": "590.00",
+            "lines": [
+                {"account_code": "1000", "debit": "590.00", "credit": "0"},
+                {"account_code": "1100", "debit": "0", "credit": "590.00"},
+            ],
+        }, format="json", HTTP_IDEMPOTENCY_KEY="e2e-rec-1")
+        self.assertEqual(rec1.status_code, 201, rec1.content)
+        app_rec1 = acc_c.post(f"/api/vouchers/{rec1.json()['id']}/approve/", {}, format="json")
+        self.assertEqual(app_rec1.status_code, 200, app_rec1.content)
+
+        pay_v = acc_c.post(f"/api/companies/{company.id}/vouchers/", {
+            "voucher_type": "PAY", "date": "2026-04-19", "cost_centre": "HO",
+            "party_id": sup_id, "narration": "Payment to Vendor A",
+            "gross_amount": "1180.00", "base_amount": "1180.00",
+            "lines": [
+                {"account_code": "2100", "debit": "1180.00", "credit": "0"},
+                {"account_code": "1000", "debit": "0", "credit": "1180.00"},
+            ],
+        }, format="json", HTTP_IDEMPOTENCY_KEY="e2e-payv-1")
+        self.assertEqual(pay_v.status_code, 201, pay_v.content)
+        app_pay_v = acc_c.post(f"/api/vouchers/{pay_v.json()['id']}/approve/", {}, format="json")
+        self.assertEqual(app_pay_v.status_code, 200, app_pay_v.content)
+
+        reco = acc_c.post(f"/api/companies/{company.id}/bank-reconciliation/", {
+            "voucher_id": pay_v.json()["id"],
+            "bank_account": "1000",
+            "utr_or_cheque": "UTR-998877",
+            "cleared_date": "2026-04-20",
+        }, format="json")
+        self.assertEqual(reco.status_code, 200, reco.content)
+        self.assertEqual(reco.json()["status"], "CLEARED")
+
+        # 8. Assert Trial Balance (Dr == Cr), P&L, Balance Sheet, Cost-Centre P&L, Lot Balances & Zero Duplicate GL
+        self.assertEqual(
+            GLEntry.objects.filter(company=company).count(),
+            VoucherLine.objects.filter(voucher__company=company, voucher__status=Voucher.Status.POSTED).count(),
+        )
+        totals = ledger_totals(company)
+        self.assertEqual(totals["variance"], Decimal("0.00"))
+
+        rep = acc_c.get(f"/api/companies/{company.id}/reports/?view=reports")
+        self.assertEqual(rep.status_code, 200, rep.content)
+        data = rep.json()
+        self.assertEqual(Decimal(data["profit_and_loss"]["income"]), Decimal("500.00"))
+        self.assertEqual(Decimal(data["profit_and_loss"]["expenses"]), Decimal("5700.00"))
+        self.assertEqual(Decimal(data["profit_and_loss"]["net"]), Decimal("-5200.00"))
+
+        bs = data["balance_sheet"]
+        self.assertEqual(Decimal(bs["ASSET"]), Decimal(bs["LIABILITY"]) + Decimal(bs["EQUITY"]))
+
+        cc_map = {row["code"]: row for row in data["cost_centre_pnl"]}
+        self.assertEqual(Decimal(cc_map["HO"]["net"]), Decimal("0.00"))
+        self.assertEqual(Decimal(cc_map["TRADING"]["income"]), Decimal("500.00"))
+        self.assertEqual(Decimal(cc_map["TRADING"]["expenses"]), Decimal("200.00"))
+        self.assertEqual(Decimal(cc_map["TRADING"]["net"]), Decimal("300.00"))
+        self.assertEqual(Decimal(cc_map["FACTORY"]["expenses"]), Decimal("5500.00"))
+        self.assertEqual(Decimal(cc_map["FACTORY"]["net"]), Decimal("-5500.00"))
+
+        self.assertEqual(InventoryLot.objects.get(pk=pur1.json()["lot_id"]).available_quantity, Decimal("2.000"))
+        self.assertEqual(InventoryLot.objects.get(pk=pur2.json()["lot_id"]).available_quantity, Decimal("10.000"))
+        self.assertEqual(InventoryLot.objects.get(company=company, lot_number="FG-LOT-01").available_quantity, Decimal("3.000"))
+
+    def test_treasury_counters_lumpsum_scrap_multiline_lots_and_split_salary(self):
+        admin_user, company, admin_c, acc_c, _, factory_c, _ = self._setup_company_and_roles(code="TREAS", username_prefix="tr")
+
+        # Fund bank with 50,000 Partner Capital (#CAP-0001)
+        self.assertEqual(
+            admin_c.post(f"/api/companies/{company.id}/capital-register/", {
+                "action": "partner_contribution", "partner_name": "Founder A", "share_percentage": "100",
+                "amount": "50000.00", "voucher_date": "2026-04-01", "cost_centre": "HO",
+                "bank_account": "1000", "capital_account": "3000", "narration": "Initial Bank Funding",
+            }, format="json", HTTP_IDEMPOTENCY_KEY="tr-cap-1").status_code,
+            201,
+        )
+
+        # Factory Staff tries Counter Expense via CASH when Factory Cash Counter is 0 -> draft created as TMP-PCR-0001
+        exp_bad = factory_c.post(f"/api/companies/{company.id}/treasury/", {
+            "action": "COUNTER_EXPENSE", "cost_centre": "FACTORY", "date": "2026-04-02",
+            "amount": "500.00", "payment_mode": "CASH", "expense_head": "Factory Consumables",
+        }, format="json", HTTP_IDEMPOTENCY_KEY="tr-bad-cash")
+        self.assertEqual(exp_bad.status_code, 201, exp_bad.content)
+        self.assertEqual(exp_bad.json()["number"], "TMP-PCR-0001")
+        # Checker approval MUST fail because Factory Cash Counter balance is 0.00
+        self.assertEqual(acc_c.post(f"/api/vouchers/{exp_bad.json()['id']}/approve/", {}, format="json").status_code, 400)
+
+        # Factory Staff submits Lumpsum request (TMP-LMP-0001) & Bank Withdrawal (TMP-CWD-0001) -> approved to #LMP-0001 / #CWD-0001
+        lmp = factory_c.post(f"/api/companies/{company.id}/treasury/", {
+            "action": "LUMPSUM_REQUEST", "cost_centre": "FACTORY", "date": "2026-04-03",
+            "amount": "10000.00", "bank_account": "1000",
+        }, format="json", HTTP_IDEMPOTENCY_KEY="tr-lmp-1")
+        self.assertEqual(lmp.json()["number"], "TMP-LMP-0001")
+        self.assertEqual(acc_c.post(f"/api/vouchers/{lmp.json()['id']}/approve/", {}, format="json").json()["number"], "#LMP-0001")
+
+        cwd = factory_c.post(f"/api/companies/{company.id}/treasury/", {
+            "action": "BANK_WITHDRAWAL", "cost_centre": "FACTORY", "date": "2026-04-03",
+            "amount": "5000.00", "bank_account": "1000",
+        }, format="json", HTTP_IDEMPOTENCY_KEY="tr-cwd-1")
+        self.assertEqual(cwd.json()["number"], "TMP-CWD-0001")
+        self.assertEqual(acc_c.post(f"/api/vouchers/{cwd.json()['id']}/approve/", {}, format="json").json()["number"], "#CWD-0001")
+
+        # Now approving TMP-PCR-0001 succeeds as #PCR-0001; double approval rejected
+        app_pcr = acc_c.post(f"/api/vouchers/{exp_bad.json()['id']}/approve/", {}, format="json")
+        self.assertEqual(app_pcr.status_code, 200)
+        self.assertEqual(app_pcr.json()["number"], "#PCR-0001")
+        self.assertEqual(acc_c.post(f"/api/vouchers/{exp_bad.json()['id']}/approve/", {}, format="json").status_code, 400)
+
+        # Scrap Cash (+) -> TMP-PCR-0002 -> #PCR-0002 (+1,200 to Factory Cash Counter)
+        scrap = factory_c.post(f"/api/companies/{company.id}/treasury/", {
+            "action": "SCRAP_INCOME", "cost_centre": "FACTORY", "date": "2026-04-04",
+            "amount": "1200.00", "payee": "City Metals",
+        }, format="json", HTTP_IDEMPOTENCY_KEY="tr-scrap-1")
+        self.assertEqual(scrap.json()["number"], "TMP-PCR-0002")
+        self.assertEqual(acc_c.post(f"/api/vouchers/{scrap.json()['id']}/approve/", {}, format="json").json()["number"], "#PCR-0002")
+
+        # Verify Factory live Cash Counter = 10000 + 5000 - 500 + 1200 = 15700.00
+        tr_get = factory_c.get(f"/api/companies/{company.id}/treasury/")
+        self.assertEqual(tr_get.status_code, 200)
+        factory_bal = tr_get.json()["unit_balances"][0]
+        self.assertEqual(factory_bal["code"], "FACTORY")
+        self.assertEqual(Decimal(factory_bal["available_cash"]), Decimal("15700.00"))
+
+        # Multi-line Purchase Bill creating 2 distinct lots in 1 TMP-PUR-0001 draft
+        sup_id = factory_c.post(f"/api/companies/{company.id}/parties/", {"party_type": "SUPPLIER", "name": "Multi Vendor"}, format="json").json()["id"]
+        it1_id = factory_c.post(f"/api/companies/{company.id}/items/", {"sku": "M-1", "name": "Mat A", "unit": "kg"}, format="json").json()["id"]
+        it2_id = factory_c.post(f"/api/companies/{company.id}/items/", {"sku": "M-2", "name": "Mat B", "unit": "kg"}, format="json").json()["id"]
+        ml_pur = factory_c.post(f"/api/companies/{company.id}/lots/", {
+            "voucher_type": "PUR", "party_id": sup_id, "received_date": "2026-04-05",
+            "tax_amount": "180.00", "cost_centre": "FACTORY",
+            "tax_lines": [{"account_code": "1310", "amount": "90.00"}, {"account_code": "1320", "amount": "90.00"}],
+            "items": [
+                {"item_id": it1_id, "lot_number": "ML-LOT-1", "quantity": "5", "unit_cost": "100.00"},
+                {"item_id": it2_id, "lot_number": "ML-LOT-2", "quantity": "5", "unit_cost": "100.00"},
+            ],
+        }, format="json", HTTP_IDEMPOTENCY_KEY="tr-mlpur-1")
+        self.assertEqual(ml_pur.status_code, 201, ml_pur.content)
+        self.assertEqual(ml_pur.json()["number"], "TMP-PUR-0001")
+        self.assertEqual(acc_c.post(f"/api/vouchers/{ml_pur.json()['voucher_id']}/approve/", {}, format="json").json()["number"], "#PUR-0001")
+        self.assertEqual(InventoryLot.objects.get(company=company, lot_number="ML-LOT-1").available_quantity, Decimal("5.000"))
+        self.assertEqual(InventoryLot.objects.get(company=company, lot_number="ML-LOT-2").available_quantity, Decimal("5.000"))
+
+        # Split Bank + Cash Salary Sheet with Regional Statutory Deductions
+        w1 = factory_c.post(f"/api/companies/{company.id}/parties/", {"party_type": "WORKER", "name": "Worker Bank"}, format="json").json()["id"]
+        w2 = factory_c.post(f"/api/companies/{company.id}/parties/", {"party_type": "WORKER", "name": "Worker Cash"}, format="json").json()["id"]
+        pay_res = factory_c.post(f"/api/companies/{company.id}/payroll/", {
+            "title": "April Split Salary", "period_start": "2026-04-01", "period_end": "2026-04-30",
+            "cost_centre": "FACTORY", "pay_from_account": "1000",
+            "workers": [
+                {"worker_id": w1, "gross_amount": "10000.00", "tax_amount": "1275.00", "other_cuts": "0.00", "payout_mode": "BANK", "pf": "1200.00", "esi": "75.00"},
+                {"worker_id": w2, "gross_amount": "4000.00", "tax_amount": "300.00", "other_cuts": "0.00", "payout_mode": "CASH"},
+            ],
+        }, format="json", HTTP_IDEMPOTENCY_KEY="tr-sal-1")
+        self.assertEqual(pay_res.status_code, 201, pay_res.content)
+        self.assertEqual(acc_c.post(f"/api/companies/{company.id}/payroll/{pay_res.json()['id']}/pay/", {}, format="json").status_code, 200)
+        self.assertEqual(ledger_totals(company)["variance"], Decimal("0.00"))

@@ -283,7 +283,9 @@ class DemoSignupApiTests(TestCase):
         company = Company.objects.get(code="UBTEST")
         self.assertEqual(company.gl_entries.count(), 0)
         self.assertEqual(company.cost_centres.count(), 3)
-        self.assertEqual(company.accounts.count(), 23)
+        self.assertEqual(company.accounts.count(), 24)
+        self.assertTrue(company.accounts.get(code="1005").is_restricted)
+        self.assertFalse(company.accounts.get(code="1000").is_restricted)
 
     def test_request_company_access_is_queued_for_admin_review(self):
         company = Company.objects.create(
@@ -565,21 +567,21 @@ class JwtAndCapitalRegisterApiTests(TestCase):
         self.assertEqual(staff_member.phone_number, "9999900000")
         self.assertEqual(staff_member.address, "Plant 2, Pune")
 
-        # Verify PATCH /users/<user_id>/ enforces 10-digit phone and saves email & address
+        # Verify PATCH /users/<user_id>/ enforces 10-digit / +91|+1 phone and saves email & address
         bad_patch = admin_client.patch(f"/api/companies/{self.company.id}/users/{staff.id}/", {
-            "phone": "+91 9999900000",
+            "phone": "+44 9999900000",
         }, format="json")
         self.assertEqual(bad_patch.status_code, 400)
         good_patch = admin_client.patch(f"/api/companies/{self.company.id}/users/{staff.id}/", {
             "role": "STAFF",
             "cost_centre": "FACTORY",
-            "phone": "9876501234",
+            "phone": "+91 9876501234",
             "email": "updated.lead@example.com",
             "address": "Unit 4 Industrial Estate, Ahmedabad",
             "permissions": ["buying", "stock"],
         }, format="json")
         self.assertEqual(good_patch.status_code, 200, good_patch.content)
-        self.assertEqual(good_patch.json()["phone"], "9876501234")
+        self.assertEqual(good_patch.json()["phone"], "+91 9876501234")
         self.assertEqual(good_patch.json()["email"], "updated.lead@example.com")
         self.assertEqual(good_patch.json()["address"], "Unit 4 Industrial Estate, Ahmedabad")
 
@@ -1060,3 +1062,144 @@ class FullBusinessCycleE2ETest(TestCase):
         self.assertEqual(pay_res.status_code, 201, pay_res.content)
         self.assertEqual(acc_c.post(f"/api/companies/{company.id}/payroll/{pay_res.json()['id']}/pay/", {}, format="json").status_code, 200)
         self.assertEqual(ledger_totals(company)["variance"], Decimal("0.00"))
+
+    def test_role_based_bank_visibility_and_two_tier_bank_control(self):
+        _, company, admin_c, acc_c, _, factory_c, _ = self._setup_company_and_roles(code="BANK2", username_prefix="bk")
+        User = get_user_model()
+        ca_user = User.objects.create_user(username="bk_ca", password="Strong-E2E-Password-2026!", email="bk_ca@example.com")
+        Membership.objects.create(user=ca_user, company=company, role=Membership.Role.CA)
+        ca_c = APIClient()
+        login_ca = ca_c.post("/api/auth/login/", {"username": "bk_ca", "password": "Strong-E2E-Password-2026!"}, format="json")
+        self.assertEqual(login_ca.status_code, 200)
+        ca_c.credentials(HTTP_AUTHORIZATION=f"Bearer {login_ca.json()['access']}")
+
+        # Staff sees only assigned FACTORY Cash Counter and ZERO bank_accounts or restricted banks
+        staff_tr = factory_c.get(f"/api/companies/{company.id}/treasury/")
+        self.assertEqual(staff_tr.status_code, 200)
+        self.assertEqual(staff_tr.json()["bank_accounts"], [])
+        self.assertEqual([u["code"] for u in staff_tr.json()["unit_balances"]], ["FACTORY"])
+        self.assertEqual([c["code"] for c in staff_tr.json()["operating_bank_choices"]], ["1000"])
+        self.assertEqual(factory_c.get(f"/api/companies/{company.id}/bank-accounts/").json(), [])
+        staff_acc_codes = {a["code"] for a in factory_c.get(f"/api/companies/{company.id}/").json()["accounts"]}
+        self.assertIn("1000", staff_acc_codes)
+        self.assertNotIn("1005", staff_acc_codes)
+
+        # Admin funds 1005 (Capital & Reserve Bank) and adds a restricted bank 1006; Accountant cannot create bank accounts
+        self.assertEqual(
+            admin_c.post(f"/api/companies/{company.id}/capital-register/", {
+                "action": "partner_contribution", "partner_name": "Founder Reserve", "share_percentage": "100",
+                "amount": "500000.00", "voucher_date": "2026-04-01", "cost_centre": "HO",
+                "bank_account": "1005", "capital_account": "3000", "narration": "Reserve Bank Funding",
+            }, format="json", HTTP_IDEMPOTENCY_KEY="bk-cap-1005").status_code,
+            201,
+        )
+        self.assertEqual(
+            acc_c.post(f"/api/companies/{company.id}/bank-accounts/", {
+                "code": "1006", "name": "Unauthorized Bank", "is_restricted": False,
+            }, format="json").status_code,
+            403,
+        )
+        create_1006 = admin_c.post(f"/api/companies/{company.id}/bank-accounts/", {
+            "code": "1006", "name": "ICICI Reserve Bank", "is_restricted": True,
+        }, format="json")
+        self.assertEqual(create_1006.status_code, 201, create_1006.content)
+
+        # Admin & CA see all banks (1000, 1005, 1006) + 1005 GL rows & balance
+        for priv_c in (admin_c, ca_c):
+            priv_tr_banks = {b["code"]: Decimal(b["balance"]) for b in priv_c.get(f"/api/companies/{company.id}/treasury/").json()["bank_accounts"]}
+            self.assertEqual(set(priv_tr_banks.keys()), {"1000", "1005", "1006"})
+            self.assertEqual(priv_tr_banks["1005"], Decimal("500000.00"))
+            priv_ledger_accounts = {row["account"] for row in priv_c.get(f"/api/companies/{company.id}/ledger/").json()["entries"]}
+            self.assertIn("Capital & Reserve Bank (Admin/CA Only)", priv_ledger_accounts)
+
+        # Accountant sees ONLY operating bank 1000 in company_detail, treasury, bank-accounts, ledger, and gets 403 on 1005 voucher
+        self.assertEqual(
+            [b["code"] for b in acc_c.get(f"/api/companies/{company.id}/treasury/").json()["bank_accounts"]],
+            ["1000"],
+        )
+        self.assertEqual(
+            [b["code"] for b in acc_c.get(f"/api/companies/{company.id}/bank-accounts/").json()],
+            ["1000"],
+        )
+        acc_codes = {a["code"] for a in acc_c.get(f"/api/companies/{company.id}/").json()["accounts"]}
+        self.assertIn("1000", acc_codes)
+        self.assertNotIn("1005", acc_codes)
+        self.assertNotIn("1006", acc_codes)
+        acc_ledger_accounts = {row["account"] for row in acc_c.get(f"/api/companies/{company.id}/ledger/").json()["entries"]}
+        self.assertNotIn("Capital & Reserve Bank (Admin/CA Only)", acc_ledger_accounts)
+
+        blocked_exp = acc_c.post(f"/api/companies/{company.id}/treasury/", {
+            "action": "COUNTER_EXPENSE", "cost_centre": "HO", "date": "2026-04-02",
+            "amount": "100.00", "payment_mode": "BANK", "bank_account": "1005", "expense_head": "Restricted Try",
+        }, format="json")
+        self.assertEqual(blocked_exp.status_code, 403)
+
+        # Admin switches 1006 to Operating Bank and renames it -> Accountant now sees 1000 & 1006 (still never 1005)
+        patch_1006 = admin_c.patch(f"/api/companies/{company.id}/bank-accounts/", {
+            "id": create_1006.json()["id"], "name": "ICICI Operating Current", "is_restricted": False,
+        }, format="json")
+        self.assertEqual(patch_1006.status_code, 200)
+        self.assertEqual(patch_1006.json()["name"], "ICICI Operating Current")
+        self.assertEqual(
+            [b["code"] for b in acc_c.get(f"/api/companies/{company.id}/bank-accounts/").json()],
+            ["1000", "1006"],
+        )
+
+        # Multi-company checkbox access grant/revoke for CA & automatic cleanup when downgraded to ACCOUNTANT
+        other = Company.objects.create(
+            name="Canada Subsidiary", code="UNCA", country="Canada", currency="CAD", tax_regime="HST_VAT"
+        )
+        CostCentre.objects.create(company=other, code="HO", name="Head Office")
+        Membership.objects.create(user=self.admin if hasattr(self, "admin") else get_user_model().objects.get(username="bk_admin"), company=other, role=Membership.Role.ADMIN)
+
+        grant_ca = admin_c.patch(f"/api/companies/{company.id}/users/{ca_user.id}/", {
+            "role": "CA",
+            "permissions": ["approvals", "ledger", "reports"],
+            "company_ids": [company.id, other.id],
+        }, format="json")
+        self.assertEqual(grant_ca.status_code, 200, grant_ca.content)
+        self.assertEqual(grant_ca.json()["company_ids"], sorted([company.id, other.id]))
+        self.assertTrue(Membership.objects.filter(user=ca_user, company=other, active=True).exists())
+
+        downgrade_acc = admin_c.patch(f"/api/companies/{company.id}/users/{ca_user.id}/", {
+            "role": "ACCOUNTANT",
+            "permissions": ["approvals", "ledger", "reports"],
+            "company_ids": [company.id, other.id],
+        }, format="json")
+        self.assertEqual(downgrade_acc.status_code, 200, downgrade_acc.content)
+        self.assertEqual(downgrade_acc.json()["company_ids"], [company.id])
+        self.assertEqual(Membership.objects.filter(user=ca_user, active=True).count(), 1)
+
+        # Bank to Bank Transfer (CONTRA): same-bank rejected, Admin transfers 1005 -> 1006 cleanly
+        same_bank = admin_c.post(f"/api/companies/{company.id}/treasury/", {
+            "action": "BANK_TO_BANK", "cost_centre": "HO", "date": "2026-04-06",
+            "amount": "10000.00", "bank_account": "1005", "to_bank_account": "1005",
+        }, format="json")
+        self.assertEqual(same_bank.status_code, 400)
+        b2b = admin_c.post(f"/api/companies/{company.id}/treasury/", {
+            "action": "BANK_TO_BANK", "cost_centre": "HO", "date": "2026-04-06",
+            "amount": "25000.00", "bank_account": "1005", "to_bank_account": "1006",
+        }, format="json", HTTP_IDEMPOTENCY_KEY="bk-b2b-1")
+        self.assertEqual(b2b.status_code, 201, b2b.content)
+        b2b_post = admin_c.post(f"/api/vouchers/{b2b.json()['id']}/approve/", {}, format="json")
+        self.assertEqual(b2b_post.status_code, 200, b2b_post.content)
+        banks_after = {b["code"]: Decimal(b["balance"]) for b in admin_c.get(f"/api/companies/{company.id}/treasury/").json()["bank_accounts"]}
+        self.assertEqual(banks_after["1005"], Decimal("475000.00"))
+        self.assertEqual(banks_after["1006"], Decimal("25000.00"))
+        self.assertEqual(ledger_totals(company)["variance"], Decimal("0.00"))
+
+        # Gateway kpis.cash_bank_balance excludes restricted bank 1005 (only Operating 1000 + 1006 + Cash)
+        rep = admin_c.get(f"/api/companies/{company.id}/reports/")
+        self.assertEqual(rep.status_code, 200)
+        self.assertEqual(Decimal(rep.json()["kpis"]["cash_bank_balance"]), Decimal("25000.00"))
+        tb_codes = {row["code"] for row in rep.json()["trial_balance"]}
+        self.assertIn("1005", tb_codes)
+
+        cors_res = APIClient().options(
+            f"/api/companies/{company.id}/treasury/",
+            HTTP_ORIGIN="http://localhost:5173",
+            HTTP_ACCESS_CONTROL_REQUEST_METHOD="POST",
+            HTTP_ACCESS_CONTROL_REQUEST_HEADERS="authorization,content-type,idempotency-key",
+        )
+        self.assertEqual(cors_res.status_code, 200)
+        self.assertIn("idempotency-key", cors_res.headers.get("Access-Control-Allow-Headers", "").lower())

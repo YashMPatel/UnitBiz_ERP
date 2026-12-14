@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import type { FormEvent } from 'react';
-import { Code2, Plus, Printer, Search, ShieldCheck } from 'lucide-react';
+import { Code2, Plus, Printer, Search, ShieldCheck, X } from 'lucide-react';
 import { request } from './api';
 import {
   LedgerStatementPrint, PayslipPrint, ReturnNotePrint, SalesInvoicePrint,
@@ -39,10 +39,72 @@ const money = (currency: string) => new Intl.NumberFormat(currency === 'INR' ? '
 const today = () => new Date().toISOString().slice(0, 10);
 const PanelEmpty = ({ text }: { text: string }) => <div className="empty-state"><span>{text}</span></div>;
 
+const sanitizePhone = (value: string) => value.replace(/\D/g, '').slice(0, 10);
+const defaultPhoneCode = (company: Pick<CompanyDetails, 'country' | 'currency'>): '+91' | '+1' => {
+  const c = String(company.country || '').toLowerCase();
+  if (c.includes('canada') || c.includes('usa') || company.currency === 'CAD' || company.currency === 'USD') return '+1';
+  return '+91';
+};
+const parsePhoneParts = (raw: string | undefined, fallback: '+91' | '+1' = '+91') => {
+  const txt = String(raw || '').trim();
+  if (txt.startsWith('+1')) return { code: '+1' as const, digits: sanitizePhone(txt.slice(2)) };
+  if (txt.startsWith('+91')) return { code: '+91' as const, digits: sanitizePhone(txt.slice(3)) };
+  return { code: fallback, digits: sanitizePhone(txt) };
+};
+const isValidPhoneDigits = (raw: string | undefined, fallback: '+91' | '+1' = '+91') => {
+  const { digits } = parsePhoneParts(raw, fallback);
+  return !digits || /^\d{10}$/.test(digits);
+};
+
+function PhoneWithCodeField({
+  label = 'Phone Number (10 digits)',
+  value,
+  fallbackCode,
+  onChange,
+}: {
+  label?: string;
+  value: string;
+  fallbackCode: '+91' | '+1';
+  onChange: (formatted: string) => void;
+}) {
+  const { code, digits } = parsePhoneParts(value, fallbackCode);
+  return (
+    <label>
+      {label}
+      <div className="phone-input-group">
+        <select
+          aria-label="Country code"
+          value={code}
+          onChange={(event) => {
+            const nextCode = event.target.value as '+91' | '+1';
+            onChange(digits ? `${nextCode} ${digits}` : '');
+          }}
+        >
+          <option value="+91">+91 (India)</option>
+          <option value="+1">+1 (CA / US)</option>
+        </select>
+        <input
+          type="tel"
+          inputMode="numeric"
+          maxLength={10}
+          pattern="\d{10}"
+          placeholder="10-digit number"
+          value={digits}
+          onChange={(event) => {
+            const nextDigits = sanitizePhone(event.target.value);
+            onChange(nextDigits ? `${code} ${nextDigits}` : '');
+          }}
+        />
+      </div>
+    </label>
+  );
+}
+
 export function DirectoryPanel({ title, company, module, onMessage }: {
   title: string; company: CompanyDetails; module: 'customers' | 'suppliers'; onMessage: (value: string) => void;
 }) {
   const partyType = module === 'customers' ? 'CUSTOMER' : 'SUPPLIER';
+  const fallbackDial = defaultPhoneCode(company);
   const [parties, setParties] = useState<Party[]>([]);
   const [form, setForm] = useState({ name: '', email: '', phone: '', tax_id: '' });
   const [busy, setBusy] = useState(false);
@@ -54,6 +116,10 @@ export function DirectoryPanel({ title, company, module, onMessage }: {
   }, [company.id, partyType]);
   const submit = async (event: FormEvent) => {
     event.preventDefault();
+    if (!isValidPhoneDigits(form.phone, fallbackDial)) {
+      onMessage('Phone number must be exactly 10 numeric digits.');
+      return;
+    }
     setBusy(true);
     try {
       await request(`/companies/${company.id}/parties/`, {
@@ -71,7 +137,7 @@ export function DirectoryPanel({ title, company, module, onMessage }: {
     <form className="form-grid" onSubmit={(event) => void submit(event)}>
       <label>Name<input required value={form.name} onChange={(event) => setForm({ ...form, name: event.target.value })} /></label>
       <label>Email<input type="email" value={form.email} onChange={(event) => setForm({ ...form, email: event.target.value })} /></label>
-      <label>Phone<input value={form.phone} onChange={(event) => setForm({ ...form, phone: event.target.value })} /></label>
+      <PhoneWithCodeField value={form.phone} fallbackCode={fallbackDial} onChange={(nextPhone) => setForm({ ...form, phone: nextPhone })} />
       <label>GST / Tax ID<input value={form.tax_id} onChange={(event) => setForm({ ...form, tax_id: event.target.value })} /></label>
       <div className="form-actions"><span className="muted">{company.currency} company directory</span><button className="button primary" disabled={busy}><Plus size={15} />Add party</button></div>
     </form>
@@ -1316,7 +1382,7 @@ const moduleLabels: [ModuleKey, string][] = [
 type Member = {
   id: number; username: string; email: string; role: string; cost_centre: string | null;
   first_name: string; last_name: string; phone: string; address: string;
-  approval_limit: string; permissions: ModuleKey[]; active: boolean;
+  approval_limit: string; permissions: ModuleKey[]; company_ids?: number[]; active: boolean;
 };
 type Signup = {
   id: number; username: string; email: string; requested_cost_centre: string; created_at: string;
@@ -1324,7 +1390,7 @@ type Signup = {
   requested_role?: string;
   profile_data?: { full_name?: string; phone?: string; email?: string; address?: string };
 };
-type CrossAccess = { accessible: Company[]; available: Company[] };
+const CROSS_COMPANY_ROLES = ['ADMIN', 'OWNER', 'CA', 'CEO', 'GM'];
 type RoleLimits = { MANAGER: string; GM: string; CEO: string; CA: string };
 const makeTempPassword = () => {
   const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
@@ -1333,9 +1399,6 @@ const makeTempPassword = () => {
 };
 
 const ALL_MODULE_KEYS: ModuleKey[] = moduleLabels.map(([key]) => key);
-
-const sanitizePhone = (value: string) => value.replace(/\D/g, '').slice(0, 10);
-const isValidPhone = (value: string) => !value || /^\d{10}$/.test(value);
 
 const buildAutoUserPrefix = (role: string, costCentre: string) => {
   const upperRole = String(role || 'STAFF').toUpperCase();
@@ -1372,7 +1435,7 @@ export function UserAccessPanel({ company, onMessage, onRefreshCompanies, curren
 }) {
   const [members, setMembers] = useState<Member[]>([]);
   const [signups, setSignups] = useState<Signup[]>([]);
-  const [crossAccess, setCrossAccess] = useState<CrossAccess>({ accessible: [], available: [] });
+  const [adminCompanies, setAdminCompanies] = useState<Company[]>([]);
   const [form, setForm] = useState({
     username: 'ho_staff_', full_name: '', phone: '', address: '', email: '', role: 'STAFF',
     cost_centre: 'HO', temporary_password: makeTempPassword(), approval_limit: '0.00',
@@ -1381,35 +1444,33 @@ export function UserAccessPanel({ company, onMessage, onRefreshCompanies, curren
   const [permissions, setPermissions] = useState<ModuleKey[]>(['selling', 'stock', 'stock_ledger']);
   const [editing, setEditing] = useState<Member | null>(null);
   const [editPermissions, setEditPermissions] = useState<ModuleKey[]>([]);
-  const [inlineEdit, setInlineEdit] = useState<Member | null>(null);
+  const [detailModal, setDetailModal] = useState<(Member & { full_name: string }) | null>(null);
   const [tempPassword, setTempPassword] = useState('');
-  const [availableCompanyId, setAvailableCompanyId] = useState('');
   const [limits, setLimits] = useState<RoleLimits>({ MANAGER: '25000.00', GM: '100000.00', CEO: '500000.00', CA: '1000000.00' });
   const [activeTab, setActiveTab] = useState<'users' | 'create' | 'limits'>('users');
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   const admin = ['ADMIN', 'OWNER'].includes(company.role || '');
-  const executive = ['ADMIN', 'OWNER', 'CA', 'CEO', 'GM'].includes(company.role || '');
   const refreshMembers = async () => {
     if (!admin) return;
-    const [users, queue] = await Promise.all([
+    const [users, queue, allCompanies] = await Promise.all([
       request<Member[]>(`/companies/${company.id}/users/`),
       request<Signup[]>(`/companies/${company.id}/signups/`),
+      request<Company[]>('/companies/'),
     ]);
     setMembers(users);
     setSignups(queue);
+    setAdminCompanies(allCompanies.filter((item) => ['ADMIN', 'OWNER'].includes(item.role || '') || item.id === company.id));
     const result = await request<{ limits: RoleLimits }>(`/companies/${company.id}/approval-limits/`);
     setLimits(result.limits);
   };
-  const refreshCrossAccess = async () => {
-    if (executive) setCrossAccess(await request<CrossAccess>(`/companies/${company.id}/cross-company-access/`));
-  };
   useEffect(() => {
-    void Promise.all([refreshMembers(), refreshCrossAccess()]).catch((reason: unknown) => setError(reason instanceof Error ? reason.message : 'Could not load user access.'));
-  }, [company.id, admin, executive]);
+    void refreshMembers().catch((reason: unknown) => setError(reason instanceof Error ? reason.message : 'Could not load user access.'));
+  }, [company.id, admin]);
   const create = async (event: FormEvent) => {
     event.preventDefault();
-    if (!isValidPhone(form.phone)) {
+    const fallbackDial = defaultPhoneCode(company);
+    if (!isValidPhoneDigits(form.phone, fallbackDial)) {
       setError('Phone number must be exactly 10 numeric digits.');
       return;
     }
@@ -1433,11 +1494,16 @@ export function UserAccessPanel({ company, onMessage, onRefreshCompanies, curren
     } catch (reason) { setError(reason instanceof Error ? reason.message : 'Could not create user.'); }
     finally { setBusy(false); }
   };
-  const updateMember = async (member: Member, explicitPermissions?: ModuleKey[]) => {
-    if (!isValidPhone(member.phone)) {
+  const updateMember = async (member: Member & { full_name?: string }, explicitPermissions?: ModuleKey[]) => {
+    const fallbackDial = defaultPhoneCode(company);
+    if (!isValidPhoneDigits(member.phone, fallbackDial)) {
       setError('Phone number must be exactly 10 numeric digits.');
       return;
     }
+    const splitName = (member.full_name !== undefined ? member.full_name : [member.first_name, member.last_name].filter(Boolean).join(' ')).trim();
+    const [firstPart, ...restParts] = splitName ? splitName.split(/\s+/) : [''];
+    const firstName = firstPart || '';
+    const lastName = restParts.join(' ');
     setBusy(true);
     setError('');
     try {
@@ -1445,19 +1511,23 @@ export function UserAccessPanel({ company, onMessage, onRefreshCompanies, curren
       const targetCentre = member.role === 'STAFF'
         ? (member.cost_centre || company.cost_centres[0]?.code || 'HO')
         : null;
+      const targetCompanyIds = CROSS_COMPANY_ROLES.includes(member.role)
+        ? Array.from(new Set([...(member.company_ids || [company.id]), company.id]))
+        : [company.id];
       await request(`/companies/${company.id}/users/${member.id}/`, {
         method: 'PATCH',
         body: JSON.stringify({
           user_id: member.id, role: member.role, cost_centre: targetCentre,
           approval_limit: member.approval_limit, permissions: nextPerms, active: member.active,
-          first_name: member.first_name, last_name: member.last_name, email: member.email,
+          first_name: firstName, last_name: lastName, email: member.email,
           phone: member.phone, address: member.address || '',
+          company_ids: targetCompanyIds,
         }),
       });
       setEditing(null);
-      setInlineEdit(null);
-      await refreshMembers();
-      onMessage(`Permissions and access updated for ${member.username}.`);
+      setDetailModal(null);
+      await Promise.all([refreshMembers(), onRefreshCompanies()]);
+      onMessage(`User details and access updated for ${member.username}.`);
     } catch (reason) { setError(reason instanceof Error ? reason.message : 'Could not update company user.'); }
     finally { setBusy(false); }
   };
@@ -1468,20 +1538,6 @@ export function UserAccessPanel({ company, onMessage, onRefreshCompanies, curren
       await refreshMembers();
       onMessage(action === 'APPROVE' ? 'Request approved and applied.' : 'Request rejected.');
     } catch (reason) { setError(reason instanceof Error ? reason.message : 'Could not review request.'); }
-    finally { setBusy(false); }
-  };
-  const addCrossCompany = async (event: FormEvent) => {
-    event.preventDefault();
-    if (!availableCompanyId) return;
-    setBusy(true);
-    try {
-      await request(`/companies/${company.id}/cross-company-access/`, {
-        method: 'POST', body: JSON.stringify({ company_id: Number(availableCompanyId) }),
-      });
-      setAvailableCompanyId('');
-      await refreshCrossAccess();
-      await onRefreshCompanies();
-    } catch (reason) { setError(reason instanceof Error ? reason.message : 'Could not grant cross-company access.'); }
     finally { setBusy(false); }
   };
   const saveLimits = async () => {
@@ -1527,17 +1583,19 @@ export function UserAccessPanel({ company, onMessage, onRefreshCompanies, curren
     finally { setBusy(false); }
   };
   const beginEdit = (member: Member) => {
+    setError('');
+    setDetailModal(null);
     setEditing({ ...member });
     setEditPermissions(getEffectivePermissions(member));
   };
-  const toggleInlineEdit = (member: Member) => {
-    if (inlineEdit?.id === member.id) {
-      setInlineEdit(null);
-      return;
-    }
-    setInlineEdit({
+  const openDetailModal = (member: Member) => {
+    setError('');
+    setEditing(null);
+    setDetailModal({
       ...member,
+      full_name: [member.first_name, member.last_name].filter(Boolean).join(' '),
       cost_centre: member.role === 'STAFF' ? (member.cost_centre || company.cost_centres[0]?.code || 'HO') : member.cost_centre,
+      company_ids: member.company_ids && member.company_ids.length > 0 ? member.company_ids : [company.id],
     });
   };
   const roleOptions = ['STAFF', 'ACCOUNTANT', 'CA', 'MANAGER', 'GM', 'CEO', 'OWNER', 'ADMIN'];
@@ -1557,21 +1615,17 @@ export function UserAccessPanel({ company, onMessage, onRefreshCompanies, curren
   } as const);
   return <section className="panel">
     <div className="panel-heading"><div><h3>Users Management &amp; RBAC</h3><p>Role, approval limits, cost-centre lock and explicit module permissions are enforced server-side.</p></div><span className="count-chip">{members.length} users</span></div>
-    {(admin || executive) && (
+    {admin && (
       <div style={{ display: 'flex', gap: '10px', flexWrap: 'wrap', marginBottom: '18px', borderBottom: '1px solid #e2e8f0', paddingBottom: '14px' }}>
         <button type="button" style={tabButtonStyle(activeTab === 'users')} onClick={() => setActiveTab('users')}>
           <ShieldCheck size={15} /> Approved Users &amp; Access
         </button>
-        {admin && (
-          <>
-            <button type="button" style={tabButtonStyle(activeTab === 'create')} onClick={() => setActiveTab('create')}>
-              <Plus size={15} /> + Create Sub-User
-            </button>
-            <button type="button" style={tabButtonStyle(activeTab === 'limits')} onClick={() => setActiveTab('limits')}>
-              <Code2 size={15} /> Approval Limit Matrix
-            </button>
-          </>
-        )}
+        <button type="button" style={tabButtonStyle(activeTab === 'create')} onClick={() => setActiveTab('create')}>
+          <Plus size={15} /> + Create Sub-User
+        </button>
+        <button type="button" style={tabButtonStyle(activeTab === 'limits')} onClick={() => setActiveTab('limits')}>
+          <Code2 size={15} /> Approval Limit Matrix
+        </button>
       </div>
     )}
     {error && <div className="error-box">{error}</div>}
@@ -1617,18 +1671,11 @@ export function UserAccessPanel({ company, onMessage, onRefreshCompanies, curren
             }}
           />
         </label>
-        <label>
-          Phone Number (10 digits)
-          <input
-            type="tel"
-            inputMode="numeric"
-            maxLength={10}
-            pattern="\d{10}"
-            placeholder="10-digit mobile number"
-            value={form.phone}
-            onChange={(event) => setForm({ ...form, phone: sanitizePhone(event.target.value) })}
-          />
-        </label>
+        <PhoneWithCodeField
+          value={form.phone}
+          fallbackCode={defaultPhoneCode(company)}
+          onChange={(nextPhone) => setForm({ ...form, phone: nextPhone })}
+        />
         <label>Email ID<input type="email" required value={form.email} onChange={(event) => setForm({ ...form, email: event.target.value })} /></label>
         <label>Address<input value={form.address} onChange={(event) => setForm({ ...form, address: event.target.value })} placeholder="City / Plant / Unit address" /></label>
         <label>
@@ -1672,91 +1719,30 @@ export function UserAccessPanel({ company, onMessage, onRefreshCompanies, curren
       </form>
     )}
     {admin && activeTab === 'users' && <>
-      <h3 className="user-list-title">Approved Users</h3><div className="user-card-grid">
+      <h3 className="user-list-title">Approved Users</h3><div className="user-card-grid user-grid" style={{ alignItems: 'start' }}>
         {members.filter((member) => member.active).map((member) => {
           const effectiveCount = getEffectivePermissions(member).length;
-          const isInline = inlineEdit?.id === member.id;
+          const displayName = [member.first_name, member.last_name].filter(Boolean).join(' ') || member.username;
+          const initials = `${member.first_name?.[0] || member.username[0]}${member.last_name?.[0] || ''}`.toUpperCase();
           return <article className="user-card" key={member.id}>
-            <div className="user-card-head"><span className="user-avatar">{`${member.first_name?.[0] || member.username[0]}${member.last_name?.[0] || ''}`.toUpperCase()}</span><div><strong>{[member.first_name, member.last_name].filter(Boolean).join(' ') || member.username}</strong><small>ID: {member.username} · {member.email}</small><small>{member.phone || 'No phone number'}{member.address ? ` · ${member.address}` : ''}</small></div></div>
-            <div className="user-card-tags"><span>{member.role === 'OWNER' ? 'Owner / Admin · UNLIMITED' : member.role}</span><span>Company Lock: {company.code || company.name}</span><span>Cost Centre Lock: {member.cost_centre || 'All centres'}</span><span>Permissions ({effectiveCount}/17)</span></div>
-            {isInline && inlineEdit && (
-              <div className="user-inline-editor">
-                <label>
-                  Role
-                  <select
-                    value={inlineEdit.role}
-                    onChange={(event) => {
-                      const nextRole = event.target.value;
-                      setInlineEdit({
-                        ...inlineEdit,
-                        role: nextRole,
-                        cost_centre: nextRole === 'STAFF' ? (inlineEdit.cost_centre || company.cost_centres[0]?.code || 'HO') : null,
-                      });
-                    }}
-                  >
-                    {roleOptions.map((role) => <option key={role} value={role}>{role === 'OWNER' ? 'Owner / Admin (UNLIMITED)' : role}</option>)}
-                  </select>
-                </label>
-                <label>
-                  Cost Centre Lock
-                  <select
-                    disabled={inlineEdit.role !== 'STAFF'}
-                    value={inlineEdit.cost_centre || ''}
-                    onChange={(event) => setInlineEdit({ ...inlineEdit, cost_centre: event.target.value })}
-                  >
-                    <option value="">All centres</option>
-                    {company.cost_centres.map((centre) => <option key={centre.code} value={centre.code}>{centre.name} ({centre.code})</option>)}
-                  </select>
-                </label>
-                <label>
-                  Full Name
-                  <input
-                    value={[inlineEdit.first_name, inlineEdit.last_name].filter(Boolean).join(' ')}
-                    onChange={(event) => {
-                      const [first, ...rest] = event.target.value.split(/\s+/);
-                      setInlineEdit({ ...inlineEdit, first_name: first || '', last_name: rest.join(' ') });
-                    }}
-                  />
-                </label>
-                <label>
-                  Phone (10 digits)
-                  <input
-                    type="tel"
-                    inputMode="numeric"
-                    maxLength={10}
-                    pattern="\d{10}"
-                    placeholder="10-digit mobile number"
-                    value={inlineEdit.phone || ''}
-                    onChange={(event) => setInlineEdit({ ...inlineEdit, phone: sanitizePhone(event.target.value) })}
-                  />
-                </label>
-                <label>
-                  Email
-                  <input
-                    type="email"
-                    value={inlineEdit.email || ''}
-                    onChange={(event) => setInlineEdit({ ...inlineEdit, email: event.target.value })}
-                  />
-                </label>
-                <label>
-                  Address
-                  <input
-                    value={inlineEdit.address || ''}
-                    onChange={(event) => setInlineEdit({ ...inlineEdit, address: event.target.value })}
-                    placeholder="City / Plant / Unit address"
-                  />
-                </label>
-                <div style={{ gridColumn: '1 / -1', display: 'flex', justifyContent: 'flex-end', gap: '6px', marginTop: '4px' }}>
-                  <button type="button" className="button secondary small-button" onClick={() => setInlineEdit(null)}>Cancel</button>
-                  <button type="button" className="button primary small-button" disabled={busy} onClick={() => void updateMember(inlineEdit)}>
-                    {busy ? 'Saving…' : 'Save Changes'}
-                  </button>
-                </div>
+            <button
+              type="button"
+              className="user-card-head"
+              onClick={() => openDetailModal(member)}
+              title="Click to view and edit user details"
+              style={{ background: 'transparent', border: 'none', padding: 0, width: '100%', textAlign: 'left', cursor: 'pointer' }}
+            >
+              <span className="user-avatar">{initials}</span>
+              <div>
+                <strong>{displayName}</strong>
+                <small>ID: {member.username} · {member.email}</small>
+                <small>{member.phone || 'No phone number'}{member.address ? ` · ${member.address}` : ''}</small>
               </div>
-            )}
+            </button>
+            <div className="user-card-tags"><span>{member.role === 'OWNER' ? 'Owner / Admin · UNLIMITED' : member.role}</span><span>Company Lock: {company.code || company.name}</span><span>Cost Centre Lock: {member.cost_centre || 'All centres'}</span><span>Permissions ({effectiveCount}/17)</span></div>
             <div className="user-card-actions">
-              <button type="button" className="button secondary small-button" onClick={() => toggleInlineEdit(member)}>
-                {isInline ? 'Close Editor' : 'Edit & Save'}
+              <button type="button" className="button secondary small-button" onClick={() => openDetailModal(member)}>
+                Edit &amp; Save
               </button>
               <button type="button" className="button secondary small-button" onClick={() => beginEdit(member)}>
                 Permissions ({effectiveCount}/17)
@@ -1805,19 +1791,192 @@ export function UserAccessPanel({ company, onMessage, onRefreshCompanies, curren
         })
       )}
     </>}
-    {executive && activeTab === 'users' && <>
-      <h3 className="user-list-title">Cross-Company Access</h3><form className="form-grid" onSubmit={(event) => void addCrossCompany(event)}>
-        <label>Grant company access<select required value={availableCompanyId} onChange={(event) => setAvailableCompanyId(event.target.value)}><option value="">Select company</option>{crossAccess.available.map((item) => <option key={item.id} value={item.id}>{item.code || item.name} · {item.name}</option>)}</select></label>
-        <button className="button primary" disabled={busy}>Grant executive access</button>
-      </form>
-      <div className="table-scroll"><table><thead><tr><th>Accessible company</th><th>Role</th></tr></thead><tbody>{crossAccess.accessible.map((item) => <tr key={item.id}><td>{item.code} · {item.name}</td><td>{item.role}</td></tr>)}</tbody></table></div>
-    </>}
-    {!admin && !executive && <p className="muted">Company administrators manage accounts and permissions. You can view this role guidance but cannot change membership.</p>}
+    {!admin && <p className="muted">Company administrators manage accounts and permissions. You can view this role guidance but cannot change membership.</p>}
+    {detailModal && (
+      <div
+        className="modal-backdrop"
+        style={{ position: 'fixed', inset: 0, background: 'rgba(15,23,42,0.55)', zIndex: 60, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '16px', overflowY: 'auto' }}
+        onClick={() => setDetailModal(null)}
+      >
+        <section
+          className="modal-card"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="user-detail-modal-title"
+          onClick={(event) => event.stopPropagation()}
+        >
+          <div className="dialog-heading">
+            <div style={{ display: 'flex', alignItems: 'center', gap: '12px', flexWrap: 'wrap' }}>
+              <span className="user-avatar">
+                {`${detailModal.first_name?.[0] || detailModal.username[0]}${detailModal.last_name?.[0] || ''}`.toUpperCase()}
+              </span>
+              <div>
+                <p className="eyebrow">USER DETAILS &amp; ACCESS</p>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                  <h2 id="user-detail-modal-title" style={{ margin: 0 }}>
+                    {detailModal.full_name || detailModal.username}
+                  </h2>
+                  <span className="count-chip mono" title="Fixed User ID (Read-Only)">
+                    User ID: {detailModal.username}
+                  </span>
+                </div>
+              </div>
+            </div>
+            <button
+              type="button"
+              className="icon-button"
+              aria-label="Close user details dialog"
+              onClick={() => setDetailModal(null)}
+            >
+              <X size={16} />
+            </button>
+          </div>
+          {error && <div className="error-box" style={{ marginBottom: '12px' }}>{error}</div>}
+          <form
+            className="form-grid"
+            onSubmit={(event) => {
+              event.preventDefault();
+              void updateMember(detailModal);
+            }}
+          >
+            <label>
+              User ID (Read-Only)
+              <input readOnly disabled value={detailModal.username} className="mono" />
+            </label>
+            <label>
+              Role
+              <select
+                value={detailModal.role}
+                onChange={(event) => {
+                  const nextRole = event.target.value;
+                  const multiAllowed = CROSS_COMPANY_ROLES.includes(nextRole);
+                  setDetailModal({
+                    ...detailModal,
+                    role: nextRole,
+                    cost_centre: nextRole === 'STAFF' ? (detailModal.cost_centre || company.cost_centres[0]?.code || 'HO') : null,
+                    company_ids: multiAllowed ? (detailModal.company_ids || [company.id]) : [company.id],
+                  });
+                }}
+              >
+                {roleOptions.map((role) => (
+                  <option key={role} value={role}>
+                    {role === 'OWNER' ? 'Owner / Admin (UNLIMITED)' : role}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label>
+              Cost Centre Lock
+              <select
+                disabled={detailModal.role !== 'STAFF'}
+                value={detailModal.cost_centre || ''}
+                onChange={(event) => setDetailModal({ ...detailModal, cost_centre: event.target.value || null })}
+              >
+                <option value="">All centres</option>
+                {company.cost_centres.map((centre) => (
+                  <option key={centre.code} value={centre.code}>{centre.name} ({centre.code})</option>
+                ))}
+              </select>
+            </label>
+            <label>
+              Full Name
+              <input
+                required
+                value={detailModal.full_name}
+                onChange={(event) => setDetailModal({ ...detailModal, full_name: event.target.value })}
+                placeholder="Enter full name"
+              />
+            </label>
+            <PhoneWithCodeField
+              label="Phone (10 digits)"
+              value={detailModal.phone || ''}
+              fallbackCode={defaultPhoneCode(company)}
+              onChange={(nextPhone) => setDetailModal({ ...detailModal, phone: nextPhone })}
+            />
+            <label>
+              Email
+              <input
+                type="email"
+                required
+                value={detailModal.email || ''}
+                onChange={(event) => setDetailModal({ ...detailModal, email: event.target.value })}
+                placeholder="name@company.com"
+              />
+            </label>
+            <label className="form-wide">
+              Address
+              <input
+                value={detailModal.address || ''}
+                onChange={(event) => setDetailModal({ ...detailModal, address: event.target.value })}
+                placeholder="City / Plant / Unit address"
+              />
+            </label>
+            <div className="form-wide" style={{ padding: '12px', borderRadius: '8px', border: '1px solid #e2e8f0', background: '#f8fafc' }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '8px', flexWrap: 'wrap', gap: '6px' }}>
+                <strong style={{ fontSize: '12.5px', color: '#0f172a' }}>Company Access</strong>
+                <span className="muted" style={{ fontSize: '11.5px' }}>
+                  {CROSS_COMPANY_ROLES.includes(detailModal.role)
+                    ? `Multi-company enabled for ${detailModal.role} — check or uncheck companies.`
+                    : `Single-company role (${detailModal.role}) — locked to ${company.code || company.name}.`}
+                </span>
+              </div>
+              <div className="permission-grid">
+                {(adminCompanies.length > 0 ? adminCompanies : [company]).map((item) => {
+                  const isCurrent = item.id === company.id;
+                  const multiAllowed = CROSS_COMPANY_ROLES.includes(detailModal.role);
+                  const selectedIds = detailModal.company_ids || [company.id];
+                  const checked = multiAllowed ? selectedIds.includes(item.id) : isCurrent;
+                  return (
+                    <label key={item.id}>
+                      <input
+                        type="checkbox"
+                        disabled={isCurrent || !multiAllowed}
+                        checked={checked}
+                        onChange={(event) => {
+                          if (!multiAllowed || isCurrent) return;
+                          const nextIds = event.target.checked
+                            ? Array.from(new Set([...selectedIds, item.id]))
+                            : selectedIds.filter((cid) => cid !== item.id);
+                          setDetailModal({ ...detailModal, company_ids: nextIds });
+                        }}
+                      />
+                      <span>{item.code ? `${item.code} · ` : ''}{item.name}{isCurrent ? ' (Current)' : ''}</span>
+                    </label>
+                  );
+                })}
+              </div>
+            </div>
+            <div className="dialog-actions form-wide" style={{ justifyContent: 'space-between', flexWrap: 'wrap' }}>
+              <button
+                type="button"
+                className="button secondary"
+                onClick={() => beginEdit(detailModal)}
+              >
+                Module Permissions ({getEffectivePermissions(detailModal).length}/17)
+              </button>
+              <div className="button-row">
+                <button type="button" className="button secondary" onClick={() => setDetailModal(null)}>
+                  Cancel
+                </button>
+                <button type="submit" className="button primary" disabled={busy}>
+                  {busy ? 'Saving…' : 'Save Changes'}
+                </button>
+              </div>
+            </div>
+          </form>
+        </section>
+      </div>
+    )}
     {editing && <div className="overlay"><section className="dialog" role="dialog" aria-modal="true">
-      <div className="dialog-heading"><div><p className="eyebrow">USER ACCESS</p><h2>{editing.username}</h2></div><button className="icon-button" onClick={() => setEditing(null)}>×</button></div>
+      <div className="dialog-heading"><div><p className="eyebrow">USER ACCESS</p><h2>{editing.username}</h2></div><button type="button" className="icon-button" onClick={() => setEditing(null)}>×</button></div>
+      {error && <div className="error-box" style={{ marginBottom: '12px' }}>{error}</div>}
       <div className="form-grid">
         <label>Staff Full Name<input value={[editing.first_name, editing.last_name].filter(Boolean).join(' ')} onChange={(event) => { const [first, ...rest] = event.target.value.split(/\s+/); setEditing({ ...editing, first_name: first || '', last_name: rest.join(' ') }); }} /></label>
-        <label>Phone Number (10 digits)<input type="tel" inputMode="numeric" maxLength={10} pattern="\d{10}" placeholder="10-digit mobile number" value={editing.phone || ''} onChange={(event) => setEditing({ ...editing, phone: sanitizePhone(event.target.value) })} /></label>
+        <PhoneWithCodeField
+          value={editing.phone || ''}
+          fallbackCode={defaultPhoneCode(company)}
+          onChange={(nextPhone) => setEditing({ ...editing, phone: nextPhone })}
+        />
         <label>Email ID<input type="email" value={editing.email} onChange={(event) => setEditing({ ...editing, email: event.target.value })} /></label>
         <label>Address<input value={editing.address || ''} onChange={(event) => setEditing({ ...editing, address: event.target.value })} /></label>
         <label>Role<select value={editing.role} onChange={(event) => {
@@ -1956,22 +2115,49 @@ function buildAuditDetailChips(
   return chips;
 }
 
-export function CompanyGovernancePanel({ company, onMessage, refreshTrigger = 0 }: { company: CompanyDetails; onMessage: (value: string) => void; refreshTrigger?: number }) {
+type BankAccountRow = {
+  id: number;
+  code: string;
+  name: string;
+  is_restricted: boolean;
+  active: boolean;
+  balance: string;
+};
+
+export function CompanyGovernancePanel({
+  company,
+  onMessage,
+  refreshTrigger = 0,
+  onRefreshCompany,
+}: {
+  company: CompanyDetails;
+  onMessage: (value: string) => void;
+  refreshTrigger?: number;
+  onRefreshCompany?: () => Promise<void>;
+}) {
   const [years, setYears] = useState<FinancialYear[]>([]);
   const [audit, setAudit] = useState<AuditEntry[]>([]);
+  const [bankAccounts, setBankAccounts] = useState<BankAccountRow[]>([]);
+  const [bankForm, setBankForm] = useState({ code: '', name: '', is_restricted: false });
+  const [editingBank, setEditingBank] = useState<{ id: number; code: string; name: string; is_restricted: boolean } | null>(null);
+  const [isAuditOpen, setIsAuditOpen] = useState(false);
   const [auditSearch, setAuditSearch] = useState('');
   const [expandedAudit, setExpandedAudit] = useState<Record<number, boolean>>({});
   const [form, setForm] = useState({ start_date: '', end_date: '', is_locked: true });
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   const canManage = ['ADMIN', 'CA'].includes(company.role || '');
+  const canConfigureBanks = ['ADMIN', 'OWNER'].includes(company.role || '');
+  const moneyFmt = money(company.currency);
   const refresh = async () => {
-    const [yearRows, auditRows] = await Promise.all([
+    const [yearRows, auditRows, bankRows] = await Promise.all([
       request<FinancialYear[]>(`/companies/${company.id}/financial-years/`),
       request<AuditEntry[]>(`/companies/${company.id}/audit-trail/`),
+      request<BankAccountRow[]>(`/companies/${company.id}/bank-accounts/`).catch(() => []),
     ]);
     setYears(yearRows);
     setAudit(auditRows);
+    setBankAccounts(bankRows);
   };
   useEffect(() => {
     void refresh().catch((reason: unknown) => setError(reason instanceof Error ? reason.message : 'Could not load company governance.'));
@@ -1997,6 +2183,68 @@ export function CompanyGovernancePanel({ company, onMessage, refreshTrigger = 0 
     finally { setBusy(false); }
   };
 
+  const addBankAccount = async (event: FormEvent) => {
+    event.preventDefault();
+    setBusy(true);
+    setError('');
+    try {
+      await request(`/companies/${company.id}/bank-accounts/`, {
+        method: 'POST',
+        body: JSON.stringify(bankForm),
+      });
+      setBankForm({ code: '', name: '', is_restricted: false });
+      await Promise.all([refresh(), onRefreshCompany ? onRefreshCompany() : Promise.resolve()]);
+      onMessage(`Bank account ${bankForm.code} added (${bankForm.is_restricted ? 'Admin & CA Restricted' : 'Operating Bank'}).`);
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : 'Could not add bank account.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const toggleBankRestricted = async (bk: BankAccountRow) => {
+    setBusy(true);
+    setError('');
+    try {
+      await request(`/companies/${company.id}/bank-accounts/`, {
+        method: 'PATCH',
+        body: JSON.stringify({ id: bk.id, is_restricted: !bk.is_restricted }),
+      });
+      await Promise.all([refresh(), onRefreshCompany ? onRefreshCompany() : Promise.resolve()]);
+      onMessage(`${bk.code} · ${bk.name} updated to ${!bk.is_restricted ? 'Admin & CA Restricted' : 'Operating Bank'}.`);
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : 'Could not update bank visibility.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const saveBankEdit = async (event: FormEvent) => {
+    event.preventDefault();
+    if (!editingBank) return;
+    setBusy(true);
+    setError('');
+    try {
+      await request(`/companies/${company.id}/bank-accounts/`, {
+        method: 'PATCH',
+        body: JSON.stringify({
+          id: editingBank.id,
+          name: editingBank.name.trim(),
+          is_restricted: editingBank.is_restricted,
+        }),
+      });
+      const updatedName = editingBank.name.trim();
+      const updatedCode = editingBank.code;
+      setEditingBank(null);
+      await Promise.all([refresh(), onRefreshCompany ? onRefreshCompany() : Promise.resolve()]);
+      onMessage(`${updatedCode} · ${updatedName} updated.`);
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : 'Could not update bank account.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const query = auditSearch.trim().toLowerCase();
   const filteredAudit = query
     ? audit.filter((entry) => {
@@ -2015,8 +2263,157 @@ export function CompanyGovernancePanel({ company, onMessage, refreshTrigger = 0 
     : audit;
 
   return <section className="panel">
-    <div className="panel-heading"><div><h3>Financial Year Period Lock &amp; Audit Trail</h3><p>Locked periods reject backdated vouchers; all changes are recorded.</p></div><span className="count-chip">{audit.length} audit events</span></div>
+    <div className="panel-heading"><div><h3>Two-Tier Bank Accounts, FY Period Lock &amp; Audit Trail</h3><p>Control Admin/CA-restricted reserve banks vs operating banks, lock accounting periods, and inspect all audit events.</p></div><button type="button" className="count-chip" style={{ cursor: 'pointer', border: '1px solid #cbd5e1' }} aria-expanded={isAuditOpen} onClick={() => setIsAuditOpen((prev) => !prev)} title={isAuditOpen ? 'Collapse Audit Trail' : 'Expand Audit Trail'}>{audit.length} audit events {isAuditOpen ? '▴' : '▾'}</button></div>
     {error && <div className="error-box">{error}</div>}
+
+    <div style={{ marginBottom: '20px', padding: '14px', borderRadius: '10px', border: '1px solid #e2e8f0', background: '#f8fafc' }}>
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '10px', flexWrap: 'wrap', gap: '8px' }}>
+        <div>
+          <h4 style={{ margin: 0 }}>Company Bank Accounts (2-Tier Control)</h4>
+          <p className="muted" style={{ margin: '2px 0 0', fontSize: '12px' }}>
+            Operating banks are visible to Accountant, Manager, CA &amp; Admin. Restricted banks are strictly hidden from Accountant and Staff.
+          </p>
+        </div>
+        <span className="count-chip">{bankAccounts.length} bank account(s)</span>
+      </div>
+
+      {canConfigureBanks && (
+        <form className="form-grid" style={{ marginBottom: '12px' }} onSubmit={(event) => void addBankAccount(event)}>
+          <label>Bank A/C Code *
+            <input required maxLength={16} value={bankForm.code} onChange={(e) => setBankForm({ ...bankForm, code: e.target.value.toUpperCase().replace(/[^A-Z0-9_-]/g, '') })} placeholder="e.g. 1006" />
+          </label>
+          <label>Bank Account Name *
+            <input required value={bankForm.name} onChange={(e) => setBankForm({ ...bankForm, name: e.target.value })} placeholder="e.g. ICICI Reserve Bank" />
+          </label>
+          <div className="form-actions">
+            <label className="check-inline">
+              <input type="checkbox" checked={bankForm.is_restricted} onChange={(e) => setBankForm({ ...bankForm, is_restricted: e.target.checked })} />
+              <span>Admin &amp; CA Restricted (Hidden from Accountant/Staff)</span>
+            </label>
+            <button className="button primary" disabled={busy}>{busy ? 'Saving…' : '+ Add Bank Account'}</button>
+          </div>
+        </form>
+      )}
+
+      {bankAccounts.length === 0 ? (
+        <PanelEmpty text="No bank accounts visible for your role." />
+      ) : (
+        <div className="table-scroll">
+          <table>
+            <thead>
+              <tr>
+                <th>Code</th>
+                <th>Account Name</th>
+                <th>Visibility Tier</th>
+                <th>Ledger Balance</th>
+                {canConfigureBanks && <th>Action</th>}
+              </tr>
+            </thead>
+            <tbody>
+              {bankAccounts.map((bk) => (
+                <tr key={bk.id}>
+                  <td className="mono">{bk.code}</td>
+                  <td><strong>{bk.name}</strong></td>
+                  <td>
+                    <span className={`status ${bk.is_restricted ? 'locked' : 'posted'}`}>
+                      {bk.is_restricted ? 'Admin & CA Only' : 'Operating Bank'}
+                    </span>
+                  </td>
+                  <td><strong>{moneyFmt.format(Number(bk.balance || 0))}</strong></td>
+                  {canConfigureBanks && (
+                    <td>
+                      <div className="button-row">
+                        <button
+                          type="button"
+                          className="button secondary small-button"
+                          disabled={busy}
+                          onClick={() => {
+                            setError('');
+                            setEditingBank({
+                              id: bk.id,
+                              code: bk.code,
+                              name: bk.name,
+                              is_restricted: bk.is_restricted,
+                            });
+                          }}
+                        >
+                          Edit
+                        </button>
+                        <button
+                          type="button"
+                          className="button secondary small-button"
+                          disabled={busy}
+                          onClick={() => void toggleBankRestricted(bk)}
+                        >
+                          {bk.is_restricted ? 'Make Operating Bank' : 'Restrict to Admin/CA'}
+                        </button>
+                      </div>
+                    </td>
+                  )}
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </div>
+
+    {editingBank && (
+      <div
+        className="modal-backdrop"
+        style={{ position: 'fixed', inset: 0, background: 'rgba(15,23,42,0.55)', zIndex: 60, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '16px', overflowY: 'auto' }}
+        onClick={() => setEditingBank(null)}
+      >
+        <section
+          className="modal-card"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="edit-bank-modal-title"
+          onClick={(event) => event.stopPropagation()}
+        >
+          <div className="dialog-heading">
+            <div>
+              <p className="eyebrow">COMPANY BANK ACCOUNT</p>
+              <h2 id="edit-bank-modal-title" style={{ margin: 0 }}>Edit Bank Account · {editingBank.code}</h2>
+            </div>
+            <button type="button" className="icon-button" aria-label="Close bank editor" onClick={() => setEditingBank(null)}>
+              <X size={16} />
+            </button>
+          </div>
+          {error && <div className="error-box" style={{ marginBottom: '12px' }}>{error}</div>}
+          <form className="form-grid" onSubmit={(event) => void saveBankEdit(event)}>
+            <label>
+              Bank A/C Code (Read-Only)
+              <input readOnly disabled value={editingBank.code} className="mono" />
+            </label>
+            <label>
+              Bank Account Name *
+              <input
+                required
+                value={editingBank.name}
+                onChange={(event) => setEditingBank({ ...editingBank, name: event.target.value })}
+                placeholder="e.g. HDFC Operating Current Bank"
+              />
+            </label>
+            <div className="form-actions form-wide">
+              <label className="check-inline">
+                <input
+                  type="checkbox"
+                  checked={editingBank.is_restricted}
+                  onChange={(event) => setEditingBank({ ...editingBank, is_restricted: event.target.checked })}
+                />
+                <span>Admin &amp; CA Restricted (Hidden from Accountant/Staff)</span>
+              </label>
+              <div className="button-row">
+                <button type="button" className="button secondary" onClick={() => setEditingBank(null)}>Cancel</button>
+                <button type="submit" className="button primary" disabled={busy}>{busy ? 'Saving…' : 'Save Bank Account'}</button>
+              </div>
+            </div>
+          </form>
+        </section>
+      </div>
+    )}
+
     {canManage && <form className="form-grid" onSubmit={(event) => void savePeriod(event)}>
       <label>Start date<input type="date" required value={form.start_date} onChange={(event) => setForm({ ...form, start_date: event.target.value })} /></label>
       <label>End date<input type="date" required value={form.end_date} onChange={(event) => setForm({ ...form, end_date: event.target.value })} /></label>
@@ -2034,22 +2431,33 @@ export function CompanyGovernancePanel({ company, onMessage, refreshTrigger = 0 
       <h4>
         <ShieldCheck size={16} color="#0284c7" />
         <span>Audit Trail</span>
-        <span className="count-chip">{filteredAudit.length}{query ? ` of ${audit.length}` : ''}</span>
+        <button
+          type="button"
+          className="count-chip"
+          style={{ cursor: 'pointer', border: '1px solid #cbd5e1' }}
+          aria-expanded={isAuditOpen}
+          onClick={() => setIsAuditOpen((prev) => !prev)}
+          title={isAuditOpen ? 'Click to collapse audit trail' : 'Click to expand audit trail'}
+        >
+          {isAuditOpen && query ? `${filteredAudit.length} of ${audit.length}` : `${audit.length} audit events`} {isAuditOpen ? '▴' : '▾'}
+        </button>
       </h4>
-      <div className="audit-search-wrap">
-        <Search size={14} />
-        <input
-          type="search"
-          className="audit-search-input"
-          value={auditSearch}
-          onChange={(event) => setAuditSearch(event.target.value)}
-          placeholder="Search by Actor, Action, or Voucher #..."
-          aria-label="Filter audit trail by actor, action, or voucher number"
-        />
-      </div>
+      {isAuditOpen && (
+        <div className="audit-search-wrap">
+          <Search size={14} />
+          <input
+            type="search"
+            className="audit-search-input"
+            value={auditSearch}
+            onChange={(event) => setAuditSearch(event.target.value)}
+            placeholder="Search by Actor, Action, or Voucher #..."
+            aria-label="Filter audit trail by actor, action, or voucher number"
+          />
+        </div>
+      )}
     </div>
 
-    {filteredAudit.length === 0 ? (
+    {isAuditOpen && (filteredAudit.length === 0 ? (
       <PanelEmpty text={audit.length === 0 ? 'No audit events recorded.' : 'No audit events match your search.'} />
     ) : (
       <div className="table-scroll">
@@ -2105,6 +2513,6 @@ export function CompanyGovernancePanel({ company, onMessage, refreshTrigger = 0 
           </tbody>
         </table>
       </div>
-    )}
+    ))}
   </section>;
 }

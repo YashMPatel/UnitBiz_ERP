@@ -31,6 +31,7 @@ urlpatterns = [
     path("api/companies/<int:company_id>/payroll/", views.payroll, name="payroll"),
     path("api/companies/<int:company_id>/payroll/<int:run_id>/pay/", views.payroll_pay, name="payroll-pay"),
     path("api/companies/<int:company_id>/treasury/", views.treasury, name="treasury"),
+    path("api/companies/<int:company_id>/bank-accounts/", views.bank_accounts, name="bank-accounts"),
     path("api/companies/<int:company_id>/bank-reconciliation/", views.bank_reconciliation, name="bank-reconciliation"),
     path("api/companies/<int:company_id>/reports/", views.reports, name="reports"),
     path("api/companies/<int:company_id>/financial-years/", views.financial_years, name="financial-years"),
@@ -47,4 +48,5 @@ urlpatterns = [
     path("api/ledger/companies/<int:company_id>/signups/", views.pending_signups, name="ledger-pending-signups"),
     path("api/ledger/companies/<int:company_id>/signups/<int:signup_id>/review/", views.review_signup, name="ledger-review-signup"),
     path("api/ledger/companies/<int:company_id>/cross-company-access/", views.cross_company_access, name="ledger-cross-company-access"),
+    path("api/ledger/companies/<int:company_id>/bank-accounts/", views.bank_accounts, name="ledger-bank-accounts"),
 ]

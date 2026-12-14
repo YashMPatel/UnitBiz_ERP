@@ -1,4 +1,4 @@
-import { useRef } from 'react';
+import { useRef, useState } from 'react';
 import type { ReactNode } from 'react';
 
 export type PrintCurrency = 'INR' | 'CAD' | 'USD';
@@ -342,8 +342,8 @@ const PRINT_STYLES = `
   .ps-status.paid { background: #e5f5ee; color: #167052; }
   .ps-status.unpaid { background: #fff0ed; color: #b44436; }
   .ps-footer { display: flex; justify-content: space-between; gap: 24px; align-items: flex-end; margin-top: 28px; padding-top: 12px; border-top: 1px solid #dfe5eb; color: #667286; font-size: 9px; }
-  .ps-signature { min-width: 170px; padding-top: 27px; border-bottom: 1px solid #546174; color: #566276; text-align: center; }
-  .ps-signature span { position: relative; top: 5px; display: block; }
+  .ps-signature { min-width: 170px; margin-top: 24px; padding-top: 5px; border-top: 1px solid #546174; border-bottom: 0; color: #566276; text-align: center; }
+  .ps-signature span { display: block; line-height: 1.25; }
   .ps-note { max-width: 56%; }
   .ps-status-line { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin: 12px 0; }
   .ps-section-heading { margin: 14px 0 6px; color: #334258; font-size: 11px; font-weight: 800; }
@@ -357,9 +357,9 @@ const PRINT_STYLES = `
   .ps-payslip-page {
     display: flex;
     flex-direction: column;
-    gap: 6mm;
+    gap: 5mm;
     width: 210mm;
-    height: 297mm;
+    max-width: 100%;
     margin: 0 auto 18px;
     padding: 6mm 10mm;
     background: #fff;
@@ -367,19 +367,28 @@ const PRINT_STYLES = `
     page-break-after: always;
     break-after: page;
   }
+  .ps-payslip-page.ps-single-copy {
+    page-break-after: auto;
+    break-after: auto;
+  }
   .ps-payslip-page:last-child { page-break-after: auto; break-after: auto; }
   .ps-payslip {
     position: relative;
     display: flex;
-    flex: 0 0 91mm;
+    flex: 0 0 auto;
     flex-direction: column;
     overflow: hidden;
     width: 190mm;
-    height: 91mm;
-    padding: 4mm 5mm;
+    max-width: 100%;
+    height: 85mm;
+    padding: 3.5mm 5mm;
     border: 1px solid #495568;
     border-radius: 4px;
     background: #fff;
+  }
+  .ps-payslip-page.ps-single-copy .ps-payslip {
+    height: auto;
+    min-height: 76mm;
   }
   .ps-payslip-header { display: flex; justify-content: space-between; gap: 12px; padding-bottom: 2mm; border-bottom: 1px solid #9ba6b3; }
   .ps-payslip-header h2 { margin: 0; color: #173c38; font-size: 14px; }
@@ -391,26 +400,63 @@ const PRINT_STYLES = `
   .ps-pay-grid > div { padding: 5px 6px; border: 1px solid #e3e8ed; border-radius: 3px; }
   .ps-pay-grid strong { display: block; color: #25364b; font-size: 9px; text-align: right; }
   .ps-pay-grid .net { border-color: #9dc9bd; background: #f0f8f5; }
-  .ps-payslip-bottom { display: flex; justify-content: space-between; gap: 12px; margin-top: auto; padding-top: 2mm; border-top: 1px solid #e3e8ed; }
-  .ps-payslip-bottom .ps-words { padding: 5px 7px; font-size: 8px; }
+  .ps-payslip-bottom { display: flex; align-items: flex-end; justify-content: space-between; gap: 12px; margin-top: auto; padding-top: 2mm; border-top: 1px solid #e3e8ed; }
+  .ps-payslip-bottom .ps-words { flex: 1; min-width: 0; white-space: normal; overflow-wrap: break-word; line-height: 1.35; padding: 5px 7px; font-size: 8px; }
   .ps-payslip-bottom .ps-words strong { display: inline; margin-right: 4px; }
-  .ps-payslip-signatures { display: flex; align-items: flex-end; gap: 12mm; }
-  .ps-payslip-signatures .ps-signature { min-width: 34mm; padding-top: 8mm; font-size: 8px; }
+  .ps-payslip-signatures { display: flex; align-items: flex-end; flex-shrink: 0; gap: 10mm; }
+  .ps-payslip-signatures .ps-signature { min-width: 34mm; margin-top: 7mm; padding-top: 3px; font-size: 8px; }
   .ps-cut-guide { position: absolute; right: 0; bottom: -1px; left: 0; border-top: 1px dashed #b5bdc8; }
   .ps-cut-guide span { position: absolute; right: 5px; top: -8px; padding: 0 3px; background: #fff; color: #8993a2; font-size: 7px; }
+  .ps-copy-tabs {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 3px;
+    border-radius: 7px;
+    background: #f1f5f9;
+    border: 1px solid #e2e8f0;
+  }
+  .ps-copy-tabs button {
+    border: 0;
+    border-radius: 5px;
+    padding: 5px 10px;
+    font: inherit;
+    font-size: 11.5px;
+    font-weight: 700;
+    color: #475569;
+    background: transparent;
+    cursor: pointer;
+  }
+  .ps-copy-tabs button.active {
+    background: #0f172a;
+    color: #ffffff;
+  }
   @media screen {
     .ps-sheet.ledger-sheet { overflow: auto; }
+    .print-suite-root { min-height: auto; border-radius: 10px; width: min(940px, 100%); margin: 0 auto; }
   }
   @media print {
-    html, body { width: 100%; min-width: 0; min-height: 0; margin: 0 !important; padding: 0 !important; background: #fff !important; }
-    body.print-suite-printing * { visibility: hidden !important; }
-    body.print-suite-printing .print-suite-root[data-print-active="true"],
-    body.print-suite-printing .print-suite-root[data-print-active="true"] * { visibility: visible !important; }
+    html, body { width: 100%; height: auto !important; min-width: 0; min-height: 0 !important; margin: 0 !important; padding: 0 !important; background: #fff !important; overflow: visible !important; }
+    body.print-suite-printing .workspace-bar,
+    body.print-suite-printing .workspace-intro,
+    body.print-suite-printing .panel,
+    body.print-suite-printing .notice,
+    body.print-suite-printing .modal-backdrop,
+    body.print-suite-printing .print-preview > .button,
+    body.print-suite-printing .ps-toolbar { display: none !important; }
+    body.print-suite-printing .workspace-body { display: block !important; padding: 0 !important; margin: 0 !important; max-width: none !important; }
+    body.print-suite-printing .print-preview {
+      position: static !important;
+      inset: auto !important;
+      display: block !important;
+      padding: 0 !important;
+      margin: 0 !important;
+      background: #fff !important;
+      overflow: visible !important;
+    }
     body.print-suite-printing .print-suite-root { display: none !important; }
     body.print-suite-printing .print-suite-root[data-print-active="true"] {
-      position: absolute !important;
-      top: 0 !important;
-      left: 0 !important;
+      position: static !important;
       display: block !important;
       width: auto !important;
       min-height: 0 !important;
@@ -418,7 +464,6 @@ const PRINT_STYLES = `
       padding: 0 !important;
       background: #fff !important;
     }
-    .ps-toolbar { display: none !important; }
     .ps-sheet, .ps-payslip-page {
       margin: 0 !important;
       box-shadow: none !important;
@@ -428,7 +473,7 @@ const PRINT_STYLES = `
     .ps-sheet { page-break-after: always; break-after: page; }
     .ps-sheet:last-child { page-break-after: auto; break-after: auto; }
     .ps-sheet.ledger-sheet { page: ledger-sheet; }
-    .ps-payslip-page { page: auto; }
+    .ps-payslip-page { page: auto; padding: 4mm 10mm; gap: 4mm; }
     .ps-payslip { border-radius: 0; }
   }
 `;
@@ -461,11 +506,14 @@ function usePrintRoot() {
   return { rootRef, print };
 }
 
-function PrintToolbar({ title, onPrint }: { title: string; onPrint: () => void }): ReactNode {
+function PrintToolbar({ title, onPrint, controls }: { title: string; onPrint: () => void; controls?: ReactNode }): ReactNode {
   return (
-    <div className="ps-toolbar">
+    <div className="ps-toolbar" style={{ flexWrap: 'wrap' }}>
       <span className="ps-toolbar-title">{title}</span>
-      <button className="ps-print-button" type="button" onClick={onPrint}>Print / Save PDF</button>
+      <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
+        {controls}
+        <button className="ps-print-button" type="button" onClick={onPrint}>Print / Save PDF</button>
+      </div>
     </div>
   );
 }
@@ -1037,12 +1085,30 @@ export function PaymentVoucherPrint({
   authorizedSignatory = 'Authorized Signatory',
 }: PaymentVoucherPrintProps): ReactNode {
   const { rootRef, print } = usePrintRoot();
-  const copies = ['ORIGINAL (PARTY COPY)', 'DUPLICATE (COUNTER COPY)', 'ACCOUNTS / AUDIT COPY'];
+  const [copyCount, setCopyCount] = useState<1 | 2 | 3>(1);
+  const allCopies = ['ORIGINAL (PARTY COPY)', 'DUPLICATE (COUNTER COPY)', 'ACCOUNTS / AUDIT COPY'];
+  const copies = allCopies.slice(0, copyCount);
   return (
     <section ref={rootRef} className="print-suite-root print-suite-payslips">
       <PrintStyles />
-      <PrintToolbar title={`${voucherTitle} · ${voucherNumber}`} onPrint={print} />
-      <div className="ps-payslip-page">
+      <PrintToolbar
+        title={`${voucherTitle} · ${voucherNumber}`}
+        onPrint={print}
+        controls={(
+          <div className="ps-copy-tabs" role="group" aria-label="Print copies">
+            <button type="button" className={copyCount === 1 ? 'active' : ''} onClick={() => setCopyCount(1)}>
+              Single Copy (1)
+            </button>
+            <button type="button" className={copyCount === 2 ? 'active' : ''} onClick={() => setCopyCount(2)}>
+              2 Copies
+            </button>
+            <button type="button" className={copyCount === 3 ? 'active' : ''} onClick={() => setCopyCount(3)}>
+              3 Copies
+            </button>
+          </div>
+        )}
+      />
+      <div className={`ps-payslip-page${copyCount === 1 ? ' ps-single-copy' : ''}`}>
         {copies.map((copyLabel, idx) => (
           <article className="ps-payslip" key={copyLabel}>
             <header className="ps-payslip-header">
@@ -1072,7 +1138,7 @@ export function PaymentVoucherPrint({
               </div>
             </div>
             <div className="ps-payslip-bottom">
-              <div className="ps-words"><strong>In words:</strong>{amountToWords(amountValue, currency)}</div>
+              <div className="ps-words"><strong>In words: </strong>{amountToWords(amountValue, currency)}</div>
               <div className="ps-payslip-signatures">
                 <div className="ps-signature"><span>Receiver Signature</span></div>
                 <div className="ps-signature"><span>{authorizedSignatory}</span></div>

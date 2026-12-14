@@ -62,7 +62,7 @@ const EXPENSE_CATEGORIES = [
 
 type Party = { id: number; party_type: string; name: string; email: string; phone: string; tax_id: string };
 type UnitBalance = { cost_centre_id: number; code: string; name: string; cash_in: string; cash_spent: string; available_cash: string };
-type BankAccountBalance = { code: string; name: string; balance: string };
+type BankAccountBalance = { code: string; name: string; balance: string; is_restricted?: boolean };
 type TreasuryTxn = {
   id: number; number: string; date: string; status: 'DRAFT' | 'POSTED' | 'REJECTED';
   cost_centre: string; cost_centre_name: string; treasury_kind: string; expense_head: string;
@@ -72,6 +72,7 @@ type TreasuryTxn = {
 type TreasuryResponse = {
   unit_balances: UnitBalance[];
   bank_accounts: BankAccountBalance[];
+  operating_bank_choices?: { code: string; name: string }[];
   worker_advances: Record<string, string>;
   transactions: TreasuryTxn[];
 };
@@ -185,9 +186,10 @@ export function TreasuryPayrollPanel(props: PanelProps) {
   const [expNotes, setExpNotes] = useState('');
 
   // Modal 4: Cash & Bank Transfer
-  const [cbAction, setCbAction] = useState<'BANK_WITHDRAWAL' | 'CASH_DEPOSIT'>('BANK_WITHDRAWAL');
+  const [cbAction, setCbAction] = useState<'BANK_WITHDRAWAL' | 'CASH_DEPOSIT' | 'BANK_TO_BANK'>('BANK_WITHDRAWAL');
   const [cbCentre, setCbCentre] = useState(defaultUnitCode);
   const [cbBankCode, setCbBankCode] = useState('1000');
+  const [cbToBankCode, setCbToBankCode] = useState('1005');
   const [cbDate, setCbDate] = useState(today());
   const [cbAmount, setCbAmount] = useState('');
   const [cbRemarks, setCbRemarks] = useState('');
@@ -199,6 +201,16 @@ export function TreasuryPayrollPanel(props: PanelProps) {
   const [scrapAmount, setScrapAmount] = useState('');
   const [scrapDesc, setScrapDesc] = useState('');
 
+  const isStaff = props.staffLocked || props.company.role === 'STAFF';
+  const fallbackBankChoices: BankAccountBalance[] = (
+    treasury.operating_bank_choices && treasury.operating_bank_choices.length > 0
+      ? treasury.operating_bank_choices
+      : props.company.accounts.filter((a) => a.is_cash_or_bank && a.code !== '1010' && !a.is_restricted)
+  ).map((a) => ({ code: a.code, name: a.name, balance: '', is_restricted: false }));
+  const bankOptions: BankAccountBalance[] = treasury.bank_accounts.length > 0
+    ? treasury.bank_accounts
+    : fallbackBankChoices;
+
   const refresh = async () => {
     const [trData, workerRows, payrollRows] = await Promise.all([
       request<TreasuryResponse>(`/companies/${props.company.id}/treasury/`),
@@ -208,10 +220,18 @@ export function TreasuryPayrollPanel(props: PanelProps) {
     setTreasury(trData);
     setWorkers(workerRows);
     setRuns(payrollRows);
-    if (trData.bank_accounts.length > 0 && !trData.bank_accounts.some((b) => b.code === salBankCode)) {
-      setSalBankCode(trData.bank_accounts[0].code);
-      setExpBankCode(trData.bank_accounts[0].code);
-      setCbBankCode(trData.bank_accounts[0].code);
+    const nextChoices = trData.bank_accounts.length > 0
+      ? trData.bank_accounts
+      : (trData.operating_bank_choices || []);
+    if (nextChoices.length > 0 && !nextChoices.some((b) => b.code === salBankCode)) {
+      setSalBankCode(nextChoices[0].code);
+      setExpBankCode(nextChoices[0].code);
+      setCbBankCode(nextChoices[0].code);
+    }
+    const primaryCode = nextChoices.some((b) => b.code === cbBankCode) ? cbBankCode : nextChoices[0]?.code;
+    if (nextChoices.length > 1 && (!nextChoices.some((b) => b.code === cbToBankCode) || cbToBankCode === primaryCode)) {
+      const otherBank = nextChoices.find((b) => b.code !== primaryCode);
+      if (otherBank) setCbToBankCode(otherBank.code);
     }
   };
 
@@ -373,7 +393,7 @@ export function TreasuryPayrollPanel(props: PanelProps) {
 
   const submitTreasuryModal = async (
     event: FormEvent,
-    action: 'COUNTER_EXPENSE' | 'WORKER_ADVANCE' | 'LUMPSUM_REQUEST' | 'BANK_WITHDRAWAL' | 'CASH_DEPOSIT' | 'SCRAP_INCOME',
+    action: 'COUNTER_EXPENSE' | 'WORKER_ADVANCE' | 'LUMPSUM_REQUEST' | 'BANK_WITHDRAWAL' | 'CASH_DEPOSIT' | 'BANK_TO_BANK' | 'SCRAP_INCOME',
   ) => {
     event.preventDefault();
     setBusy(true);
@@ -413,7 +433,7 @@ export function TreasuryPayrollPanel(props: PanelProps) {
           expense_head: 'Monthly Lumpsum Fund Request',
           narration: expNotes.trim() || `Lumpsum Petty Cash Request for ${expCentre}`,
         };
-      } else if (action === 'BANK_WITHDRAWAL' || action === 'CASH_DEPOSIT') {
+      } else if (action === 'BANK_WITHDRAWAL' || action === 'CASH_DEPOSIT' || action === 'BANK_TO_BANK') {
         const amt = Number(cbAmount || 0);
         if (cbAction === 'CASH_DEPOSIT') {
           const unitCard = treasury.unit_balances.find((u) => u.code === cbCentre);
@@ -422,12 +442,21 @@ export function TreasuryPayrollPanel(props: PanelProps) {
             throw new Error(`Insufficient ${unitCard?.name || cbCentre} Cash Counter (${fmt.format(avail)}) to deposit back to bank.`);
           }
         }
+        if (cbAction === 'BANK_TO_BANK') {
+          if (bankOptions.length < 2) {
+            throw new Error('At least two accessible bank accounts are required for a Bank to Bank transfer.');
+          }
+          if (!cbBankCode || !cbToBankCode || cbBankCode === cbToBankCode) {
+            throw new Error('From Bank Account and To Deposit Bank Account must be different.');
+          }
+        }
         body = {
           action: cbAction,
-          cost_centre: cbCentre,
+          cost_centre: cbAction === 'BANK_TO_BANK' ? 'HO' : cbCentre,
           date: cbDate,
           amount: amt.toFixed(2),
           bank_account: cbBankCode,
+          ...(cbAction === 'BANK_TO_BANK' ? { to_bank_account: cbToBankCode } : {}),
           narration: cbRemarks.trim(),
         };
       } else if (action === 'SCRAP_INCOME') {
@@ -560,10 +589,11 @@ export function TreasuryPayrollPanel(props: PanelProps) {
     return `${t.number} ${t.expense_head} ${t.payee} ${t.cost_centre} ${t.narration}`.toLowerCase().includes(q);
   });
 
+  const showCompanyBanks = !isStaff && (props.costCentre === 'ALL' || props.costCentre === 'HO');
   const companyBankBalance = treasury.bank_accounts.reduce((s, b) => s + Number(b.balance || 0), 0);
 
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
+    <div style={{ display: 'flex', flexDirection: 'column', gap: '16px', minWidth: 0, width: '100%' }}>
       {/* Header + 5 Treasury Action Buttons */}
       <section className="panel">
         <div className="panel-heading">
@@ -611,19 +641,19 @@ export function TreasuryPayrollPanel(props: PanelProps) {
               </div>
             );
           })}
-          {treasury.bank_accounts.map((bk) => {
+          {showCompanyBanks && treasury.bank_accounts.map((bk) => {
             const bal = Number(bk.balance || 0);
             return (
-              <div key={bk.code} style={{ background: '#fff', padding: '14px', borderRadius: '10px', border: '1px solid #e2e8f0', borderLeft: '4px solid #0284c7' }}>
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                  <span style={{ fontSize: '11px', fontWeight: 700, color: '#0369a1', textTransform: 'uppercase' }}>{bk.name}</span>
-                  <Landmark size={15} color="#0284c7" />
+              <div key={bk.code} style={{ background: '#fff', padding: '14px', borderRadius: '10px', border: '1px solid #e2e8f0', borderLeft: bk.is_restricted ? '4px solid #7c3aed' : '4px solid #0284c7' }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '6px' }}>
+                  <span style={{ fontSize: '11px', fontWeight: 700, color: bk.is_restricted ? '#6d28d9' : '#0369a1', textTransform: 'uppercase' }}>{bk.name}</span>
+                  <Landmark size={15} color={bk.is_restricted ? '#7c3aed' : '#0284c7'} />
                 </div>
-                <div style={{ margin: '6px 0', fontSize: '20px', fontWeight: 800, color: bal >= 0 ? '#0369a1' : '#dc2626' }}>
+                <div style={{ margin: '6px 0', fontSize: '20px', fontWeight: 800, color: bal >= 0 ? (bk.is_restricted ? '#6d28d9' : '#0369a1') : '#dc2626' }}>
                   {fmt.format(bal)}
                 </div>
                 <div style={{ fontSize: '11.5px', color: '#64748b' }}>
-                  Company Bank Ledger • A/C {bk.code}••••
+                  {bk.is_restricted ? 'Admin & CA Restricted' : 'Operating Bank Ledger'} • A/C {bk.code}••••
                 </div>
               </div>
             );
@@ -635,7 +665,7 @@ export function TreasuryPayrollPanel(props: PanelProps) {
       <section className="panel">
         <form className="form-grid" onSubmit={(e) => void handleCreateWorker(e)}>
           <label>Quick Add Staff / Worker Name *<input required value={newWorkerName} onChange={(e) => setNewWorkerName(e.target.value)} placeholder="e.g. Ramesh Kumar" /></label>
-          <label>Worker Phone / ID<input value={newWorkerPhone} onChange={(e) => setNewWorkerPhone(e.target.value)} placeholder="Optional contact" /></label>
+          <label>Worker Phone (10 digits)<input type="tel" inputMode="numeric" maxLength={10} pattern="\d{10}" value={newWorkerPhone} onChange={(e) => setNewWorkerPhone(e.target.value.replace(/\D/g, '').slice(0, 10))} placeholder="Optional 10-digit mobile" /></label>
           <div className="form-actions">
             <span className="muted">{workers.length} registered worker(s)</span>
             <button className="button secondary" disabled={busy}><Plus size={14} /> Add Worker Party</button>
@@ -712,7 +742,7 @@ export function TreasuryPayrollPanel(props: PanelProps) {
                           Unit Cash Check: {fmt.format(unitAvailCash)} avail / {fmt.format(unpaidCash)} needed {unitAvailCash >= unpaidCash ? '✓ Cash OK' : '⚠ Short (Withdraw from Bank first)'}
                         </span>
                       )}
-                      {unpaidBank > 0 && (
+                      {!isStaff && unpaidBank > 0 && (
                         <span style={{ fontWeight: 700, color: companyBankBalance >= unpaidBank ? '#0369a1' : '#b91c1c' }}>
                           Bank Check: {fmt.format(companyBankBalance)} avail / {fmt.format(unpaidBank)} needed {companyBankBalance >= unpaidBank ? '✓ Bank OK' : '⚠ Short'}
                         </span>
@@ -731,7 +761,11 @@ export function TreasuryPayrollPanel(props: PanelProps) {
                           </span>
                           <span className={`status ${String(w.voucher_status || 'draft').toLowerCase()}`} style={{ marginLeft: '6px' }}>{w.voucher_status}</span>
                           <span style={{ color: '#475569' }}>
-                            {' '}— Gross {fmt.format(Number(w.gross))} | {w.ded1_label || 'PF'}/{w.ded2_label || 'PT'}/{w.ded3_label || 'ESI'}: {fmt.format(Number(w.tax))} | Adv/Other: {fmt.format(Number(w.other_cuts))}
+                            {' '}— {w.salary_type === 'DAILY'
+                              ? `Per-Day (${w.working_days || 0}d × ${fmt.format(Number(w.daily_rate || 0))})`
+                              : w.salary_type === 'HOURLY'
+                              ? `Hourly (${w.working_days || 0}h × ${fmt.format(Number(w.daily_rate || 0))})`
+                              : 'Monthly Fixed'} | Gross {fmt.format(Number(w.gross))} | {w.ded1_label || 'PF'}/{w.ded2_label || 'PT'}/{w.ded3_label || 'ESI'}: {fmt.format(Number(w.tax))} | Adv/Other: {fmt.format(Number(w.other_cuts))}
                           </span>
                         </span>
                         <div className="button-row">
@@ -793,17 +827,17 @@ export function TreasuryPayrollPanel(props: PanelProps) {
                 {filteredTxns.map((t) => (
                   <tr key={t.id}>
                     <td className="mono">{t.number}</td>
-                    <td>{t.date}</td>
-                    <td>{t.cost_centre}</td>
+                    <td style={{ whiteSpace: 'nowrap' }}>{t.date}</td>
+                    <td style={{ whiteSpace: 'nowrap' }}>{t.cost_centre}</td>
                     <td><strong>{t.expense_head}</strong>{t.narration && <div className="muted" style={{ fontSize: '11px' }}>{t.narration}</div>}</td>
                     <td>{t.payee || '—'}</td>
-                    <td>{t.payment_mode}</td>
+                    <td style={{ whiteSpace: 'nowrap' }}>{t.payment_mode}</td>
                     <td><span className={`status ${t.status.toLowerCase()}`}>{t.status}</span></td>
-                    <td style={{ fontWeight: 700, color: t.direction === 'PLUS' ? '#15803d' : '#dc2626' }}>
+                    <td style={{ fontWeight: 700, whiteSpace: 'nowrap', color: t.direction === 'PLUS' ? '#15803d' : '#dc2626' }}>
                       {t.direction === 'PLUS' ? '+' : '-'} {fmt.format(Number(t.amount || 0))}
                     </td>
                     <td>
-                      <div className="button-row">
+                      <div className="button-row" style={{ flexWrap: 'nowrap' }}>
                         <button type="button" className="button secondary small-button" onClick={() => setVoucherPrint(t)}>
                           <Printer size={12} /> Print
                         </button>
@@ -825,7 +859,10 @@ export function TreasuryPayrollPanel(props: PanelProps) {
 
       {/* MODAL 1: Full Salary & Wages Sheet */}
       {activeModal === 'SALARY' && (
-        <div className="modal-backdrop">
+        <div
+          className="modal-backdrop"
+          style={{ position: 'fixed', inset: 0, background: 'rgba(15,23,42,0.55)', zIndex: 60, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '16px', overflowY: 'auto' }}
+        >
           <section className="modal-card" style={{ width: '920px', maxWidth: '96vw', maxHeight: '92vh', overflowY: 'auto' }}>
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '10px' }}>
               <h3>+ Salary &amp; Wages Payout Sheet (Regional Statutory Calculator)</h3>
@@ -850,7 +887,11 @@ export function TreasuryPayrollPanel(props: PanelProps) {
                 <label>Period End<input type="date" required value={salPeriodEnd} onChange={(e) => setSalPeriodEnd(e.target.value)} /></label>
                 <label>Company Bank A/C (for Bank/UPI lines)
                   <select value={salBankCode} onChange={(e) => setSalBankCode(e.target.value)}>
-                    {treasury.bank_accounts.map((bk) => <option key={bk.code} value={bk.code}>{bk.code} · {bk.name} ({fmt.format(Number(bk.balance))})</option>)}
+                    {bankOptions.map((bk) => (
+                      <option key={bk.code} value={bk.code}>
+                        {bk.code} · {bk.name}{bk.is_restricted ? ' [Admin/CA Only]' : ''}{!isStaff && bk.balance !== '' ? ` (${fmt.format(Number(bk.balance))})` : ''}
+                      </option>
+                    ))}
                   </select>
                 </label>
               </div>
@@ -979,7 +1020,10 @@ export function TreasuryPayrollPanel(props: PanelProps) {
 
       {/* MODAL 2 & 3: + Expense / Worker Advance OR + Lumpsum Fund Request */}
       {(activeModal === 'EXPENSE' || activeModal === 'LUMPSUM') && (
-        <div className="modal-backdrop">
+        <div
+          className="modal-backdrop"
+          style={{ position: 'fixed', inset: 0, background: 'rgba(15,23,42,0.55)', zIndex: 60, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '16px', overflowY: 'auto' }}
+        >
           <section className="modal-card">
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '10px' }}>
               <h3>{activeModal === 'LUMPSUM' ? '+ Request Lumpsum Unit Fund' : '+ Cost-Centre Expense / Worker Advance'}</h3>
@@ -1014,7 +1058,11 @@ export function TreasuryPayrollPanel(props: PanelProps) {
               {(activeModal === 'LUMPSUM' || expPaymentMode !== 'CASH') && (
                 <label>Company Bank Account *
                   <select value={expBankCode} onChange={(e) => setExpBankCode(e.target.value)}>
-                    {treasury.bank_accounts.map((bk) => <option key={bk.code} value={bk.code}>{bk.code} · {bk.name}</option>)}
+                    {bankOptions.map((bk) => (
+                      <option key={bk.code} value={bk.code}>
+                        {bk.code} · {bk.name}{bk.is_restricted ? ' [Admin/CA Only]' : ''}
+                      </option>
+                    ))}
                   </select>
                 </label>
               )}
@@ -1049,7 +1097,10 @@ export function TreasuryPayrollPanel(props: PanelProps) {
 
       {/* MODAL 4: Cash & Bank Transfer */}
       {activeModal === 'CASH_BANK' && (
-        <div className="modal-backdrop">
+        <div
+          className="modal-backdrop"
+          style={{ position: 'fixed', inset: 0, background: 'rgba(15,23,42,0.55)', zIndex: 60, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '16px', overflowY: 'auto' }}
+        >
           <section className="modal-card">
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '10px' }}>
               <h3>Cash &amp; Bank Transfer (Contra)</h3>
@@ -1057,21 +1108,64 @@ export function TreasuryPayrollPanel(props: PanelProps) {
             </div>
             <form className="form-grid" onSubmit={(e) => void submitTreasuryModal(e, cbAction)}>
               <label className="form-wide">Transfer Type *
-                <select value={cbAction} onChange={(e) => setCbAction(e.target.value as any)}>
+                <select
+                  value={cbAction}
+                  onChange={(e) => {
+                    const nextType = e.target.value as 'BANK_WITHDRAWAL' | 'CASH_DEPOSIT' | 'BANK_TO_BANK';
+                    setCbAction(nextType);
+                    if (nextType === 'BANK_TO_BANK') {
+                      if (!props.staffLocked) setCbCentre('HO');
+                      if (cbToBankCode === cbBankCode) {
+                        const alt = bankOptions.find((b) => b.code !== cbBankCode);
+                        if (alt) setCbToBankCode(alt.code);
+                      }
+                    }
+                  }}
+                >
                   <option value="BANK_WITHDRAWAL">Bank Cash Withdrawal to Cost-Centre Counter (+ Cash In)</option>
                   <option value="CASH_DEPOSIT">Deposit Counter Cash Back to Bank (- Cash Out)</option>
+                  <option value="BANK_TO_BANK">Bank to Bank Transfer (From Bank → To Deposit Bank)</option>
                 </select>
               </label>
-              <label>Cost Centre *
-                <select disabled={props.staffLocked} value={cbCentre} onChange={(e) => setCbCentre(e.target.value)}>
-                  {props.costCentres.map((c) => <option key={c.code} value={c.code}>{c.name} ({c.code})</option>)}
+              {cbAction !== 'BANK_TO_BANK' && (
+                <label>Cost Centre *
+                  <select disabled={props.staffLocked} value={cbCentre} onChange={(e) => setCbCentre(e.target.value)}>
+                    {props.costCentres.map((c) => <option key={c.code} value={c.code}>{c.name} ({c.code})</option>)}
+                  </select>
+                </label>
+              )}
+              <label>{cbAction === 'BANK_TO_BANK' ? 'From Bank Account *' : 'Company Bank Account *'}
+                <select
+                  value={cbBankCode}
+                  onChange={(e) => {
+                    const nextFrom = e.target.value;
+                    setCbBankCode(nextFrom);
+                    if (cbAction === 'BANK_TO_BANK' && nextFrom === cbToBankCode) {
+                      const alt = bankOptions.find((b) => b.code !== nextFrom);
+                      if (alt) setCbToBankCode(alt.code);
+                    }
+                  }}
+                >
+                  {bankOptions.map((bk) => (
+                    <option key={bk.code} value={bk.code}>
+                      {bk.code} · {bk.name}{bk.is_restricted ? ' [Admin/CA Only]' : ''}
+                    </option>
+                  ))}
                 </select>
               </label>
-              <label>Company Bank Account *
-                <select value={cbBankCode} onChange={(e) => setCbBankCode(e.target.value)}>
-                  {treasury.bank_accounts.map((bk) => <option key={bk.code} value={bk.code}>{bk.code} · {bk.name}</option>)}
-                </select>
-              </label>
+              {cbAction === 'BANK_TO_BANK' && (
+                <label>To Deposit Bank Account *
+                  <select value={cbToBankCode} onChange={(e) => setCbToBankCode(e.target.value)}>
+                    {bankOptions
+                      .filter((bk) => bk.code !== cbBankCode)
+                      .map((bk) => (
+                        <option key={bk.code} value={bk.code}>
+                          {bk.code} · {bk.name}{bk.is_restricted ? ' [Admin/CA Only]' : ''}
+                        </option>
+                      ))}
+                  </select>
+                </label>
+              )}
               <label>Date *<input type="date" required value={cbDate} onChange={(e) => setCbDate(e.target.value)} /></label>
               <label>Amount ({props.company.currency}) *<input type="number" min="0.01" step="0.01" required value={cbAmount} onChange={(e) => setCbAmount(e.target.value)} /></label>
               <label className="form-wide">Remarks / Cheque Ref<input value={cbRemarks} onChange={(e) => setCbRemarks(e.target.value)} placeholder="e.g. Monthly cash counter replenishment" /></label>
@@ -1086,7 +1180,10 @@ export function TreasuryPayrollPanel(props: PanelProps) {
 
       {/* MODAL 5: Scrap Cash (+) */}
       {activeModal === 'SCRAP' && (
-        <div className="modal-backdrop">
+        <div
+          className="modal-backdrop"
+          style={{ position: 'fixed', inset: 0, background: 'rgba(15,23,42,0.55)', zIndex: 60, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '16px', overflowY: 'auto' }}
+        >
           <section className="modal-card">
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '10px' }}>
               <h3>+ Scrap / Miscellaneous Cash Receipt (+)</h3>

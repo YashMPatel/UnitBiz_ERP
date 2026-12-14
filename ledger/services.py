@@ -11,6 +11,11 @@ from .models import (
 )
 
 CENT = Decimal("0.01")
+RESTRICTED_BANK_ROLES = {Membership.Role.ADMIN, Membership.Role.OWNER, Membership.Role.CA}
+
+
+def can_view_restricted_banks(membership):
+    return bool(membership and membership.role in RESTRICTED_BANK_ROLES)
 
 
 def _money(value):
@@ -143,6 +148,7 @@ def create_draft(
         cost_centre=cost_centre,
         created_by=actor,
     )
+    actor_membership = Membership.objects.filter(company=company, user=actor, active=True).first()
     debit_total = Decimal("0.00")
     credit_total = Decimal("0.00")
     for row in lines:
@@ -150,6 +156,8 @@ def create_draft(
             account = Account.objects.get(company=company, code=row["account_code"], active=True)
         except Account.DoesNotExist as exc:
             raise ValidationError("Select an active account from this company.") from exc
+        if account.is_restricted and not can_view_restricted_banks(actor_membership):
+            raise PermissionDenied(f"Account {account.code} - {account.name} is restricted to Admin and CA roles.")
         debit, credit = _money(row.get("debit", 0)), _money(row.get("credit", 0))
         if (debit > 0) == (credit > 0):
             raise ValidationError("Each voucher line must have either a debit or a credit.")
@@ -194,6 +202,8 @@ def post_voucher(*, voucher_id, actor):
         raise PermissionDenied("Staff cannot approve their own drafts.")
     _check_fiscal_year(voucher.company, voucher.voucher_date)
     lines = list(voucher.lines.select_related("account"))
+    if any(line.account.is_restricted for line in lines) and not can_view_restricted_banks(membership):
+        raise PermissionDenied("This voucher uses a restricted bank account accessible only to Admin and CA roles.")
     debit_total = sum((line.debit for line in lines), Decimal("0.00"))
     credit_total = sum((line.credit for line in lines), Decimal("0.00"))
     if len(lines) < 2 or debit_total != credit_total or debit_total <= 0:

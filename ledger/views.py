@@ -1,4 +1,5 @@
 import json
+import re
 from datetime import date
 from decimal import Decimal, InvalidOperation
 
@@ -28,7 +29,7 @@ from .models import (
     Party, PayrollLine, PayrollRun, PendingSignup, ProductionMaterial,
     ProductionOrder, StockMovement, Voucher, VoucherLine, VoucherLotAllocation,
 )
-from .services import create_draft, ledger_totals, post_voucher, reject_voucher
+from .services import can_view_restricted_banks, create_draft, ledger_totals, post_voucher, reject_voucher
 
 MODULE_PERMISSIONS = {
     "approvals", "petty_cash", "selling", "buying", "customers", "suppliers",
@@ -36,7 +37,9 @@ MODULE_PERMISSIONS = {
     "ledger", "reports", "tax", "users", "settings",
 }
 DEFAULT_CHART = [
-    ("1000", "Bank", "ASSET", True), ("1010", "Cash-in-Hand", "ASSET", True),
+    ("1000", "Bank", "ASSET", True),
+    ("1005", "Capital & Reserve Bank (Admin/CA Only)", "ASSET", True),
+    ("1010", "Cash-in-Hand", "ASSET", True),
     ("1100", "Accounts Receivable", "ASSET", False), ("1200", "Inventory", "ASSET", False),
     ("1300", "Input Tax Credit", "ASSET", False), ("1400", "Staff Advances", "ASSET", False),
     ("1500", "Fixed Assets", "ASSET", False),
@@ -94,9 +97,15 @@ def _account(company, code):
 
 def _validate_phone(value):
     phone = str(value or "").strip()
-    if phone and (len(phone) != 10 or not phone.isdigit()):
-        raise ValidationError("Phone number must be exactly 10 numeric digits.")
-    return phone
+    if not phone:
+        return ""
+    if re.fullmatch(r"(?:\+(?:91|1)\s*)?\d{10}", phone):
+        if phone.startswith("+91"):
+            return f"+91 {phone[3:].strip()}"
+        if phone.startswith("+1"):
+            return f"+1 {phone[2:].strip()}"
+        return phone
+    raise ValidationError("Phone number must use +91 or +1 with exactly 10 numeric digits.")
 
 
 def _has_module_access(membership, module):
@@ -336,6 +345,7 @@ def signup(request):
                 Account.objects.create(
                     company=company, code=code, name=account_name,
                     account_type=account_type, is_cash_or_bank=is_cash_bank,
+                    is_restricted=(code == "1005"),
                 )
         return JsonResponse({"message": "Company created with a clean 0.00 opening balance. Sign in to continue."}, status=201)
     except (KeyError, ValueError, ValidationError) as exc:
@@ -419,7 +429,10 @@ def companies(request):
                 CostCentre.objects.create(company=company, code=code, name=name)
             Membership.objects.create(user=request.user, company=company, role=Membership.Role.ADMIN)
             for code, name, kind, is_bank in DEFAULT_CHART:
-                Account.objects.create(company=company, code=code, name=name, account_type=kind, is_cash_or_bank=is_bank)
+                Account.objects.create(
+                    company=company, code=code, name=name, account_type=kind,
+                    is_cash_or_bank=is_bank, is_restricted=(code == "1005"),
+                )
         return JsonResponse({
             "id": company.id, "code": company.code, "name": company.name,
             "country": company.country, "currency": company.currency,
@@ -449,6 +462,9 @@ def company_detail(request, company_id):
             totals = {"debit": debit, "credit": credit, "variance": debit - credit}
         else:
             totals = ledger_totals(membership.company)
+        accounts_qs = membership.company.accounts.filter(active=True)
+        if not can_view_restricted_banks(membership):
+            accounts_qs = accounts_qs.filter(is_restricted=False)
         return JsonResponse({
             "id": membership.company_id, "code": membership.company.code, "name": membership.company.name,
             "currency": membership.company.currency, "tax_regime": membership.company.tax_regime,
@@ -457,10 +473,9 @@ def company_detail(request, company_id):
             "permissions": membership.permissions,
             "default_cost_centre": membership.default_cost_centre.code if membership.default_cost_centre else None,
             "cost_centres": list(membership.company.cost_centres.values("id", "code", "name")),
-            "accounts": list(membership.company.accounts.filter(active=True).values(
-                "code", "name", "account_type", "is_cash_or_bank"
+            "accounts": list(accounts_qs.values(
+                "code", "name", "account_type", "is_cash_or_bank", "is_restricted"
             )),
-            "permissions": membership.permissions,
             "ledger": {key: str(value) for key, value in totals.items()},
         })
     except Membership.DoesNotExist as exc:
@@ -487,6 +502,8 @@ def vouchers(request, company_id):
                     Q(voucher_type__in=permitted_types)
                     | (Q(status=Voucher.Status.DRAFT) if _has_module_access(membership, "approvals") else Q(pk__in=[]))
                 )
+            if not can_view_restricted_banks(membership):
+                result = result.exclude(lines__account__is_restricted=True)
             return JsonResponse([{
                 "id": v.id, "number": v.number, "type": v.voucher_type,
                 "date": v.voucher_date.isoformat(), "status": v.status,
@@ -584,6 +601,8 @@ def ledger_entries(request, company_id):
         if not _has_module_access(membership, "ledger"):
             return _error(PermissionDenied("Your role does not have General Ledger access."))
         entries = GLEntry.objects.filter(company=membership.company).select_related("account", "cost_centre", "voucher")
+        if not can_view_restricted_banks(membership):
+            entries = entries.filter(account__is_restricted=False)
         if membership.role == Membership.Role.STAFF:
             entries = entries.filter(voucher__created_by=request.user, cost_centre=membership.default_cost_centre)
         centre = request.query_params.get("cost_centre")
@@ -855,10 +874,20 @@ def reports(request, company_id):
                 "input_hst": str(bkt["input_hst"]),
             })
 
+        cash_bank_totals = entries.filter(
+            account__is_cash_or_bank=True, account__is_restricted=False
+        ).aggregate(debit=Sum("debit"), credit=Sum("credit"))
+        cash_bank_balance = (cash_bank_totals["debit"] or Decimal("0.00")) - (
+            cash_bank_totals["credit"] or Decimal("0.00")
+        )
+
         return JsonResponse({
             "currency": membership.company.currency,
             "cost_centre": centre or "ALL",
             "trial_balance": trial_balance,
+            "kpis": {
+                "cash_bank_balance": str(cash_bank_balance),
+            },
             "profit_and_loss": {key: str(value) for key, value in period_pnl.items()},
             "pnl_accounts": pnl_accounts,
             "cost_centre_pnl": cost_centre_pnl,
@@ -949,10 +978,25 @@ def company_users(request, company_id, user_id=None):
         company_membership = _membership(request.user, company_id)
         if company_membership.role not in {Membership.Role.ADMIN, Membership.Role.OWNER} and not request.user.is_superuser:
             return _error(PermissionDenied("Only company administrators can manage users."))
+        admin_company_ids = (
+            set(Company.objects.values_list("id", flat=True))
+            if request.user.is_superuser
+            else set(
+                Membership.objects.filter(
+                    user=request.user, active=True, role__in=[Membership.Role.ADMIN, Membership.Role.OWNER]
+                ).values_list("company_id", flat=True)
+            )
+        )
+        admin_company_ids.add(int(company_id))
         if request.method == "GET":
-            members = Membership.objects.filter(company_id=company_id).select_related(
+            members = list(Membership.objects.filter(company_id=company_id).select_related(
                 "user", "default_cost_centre"
-            ).order_by("user__username")
+            ).order_by("user__username"))
+            user_company_map = {}
+            for uid, cid in Membership.objects.filter(
+                user_id__in=[m.user_id for m in members], active=True, company_id__in=admin_company_ids
+            ).values_list("user_id", "company_id"):
+                user_company_map.setdefault(uid, set()).add(cid)
             return JsonResponse([{
                 "id": member.user_id, "username": member.user.username, "email": member.user.email,
                 "first_name": member.user.first_name, "last_name": member.user.last_name,
@@ -960,6 +1004,7 @@ def company_users(request, company_id, user_id=None):
                 "role": member.role,
                 "cost_centre": member.default_cost_centre.code if member.default_cost_centre else None,
                 "approval_limit": str(member.approval_limit), "permissions": member.permissions,
+                "company_ids": sorted(user_company_map.get(member.user_id, {int(company_id)})),
                 "active": member.active,
             } for member in members], safe=False)
 
@@ -991,10 +1036,6 @@ def company_users(request, company_id, user_id=None):
                 Membership.Role.ADMIN, Membership.Role.OWNER, Membership.Role.CA,
                 Membership.Role.CEO, Membership.Role.GM,
             }
-            if role not in cross_company_roles and Membership.objects.filter(
-                user=member.user, active=True
-            ).exclude(pk=member.pk).exists():
-                raise ValidationError("Only ADMIN, CA, CEO, and GM roles may have access to multiple companies.")
             if member.user_id == request.user.id and payload.get("active") is False:
                 raise ValidationError("You cannot deactivate your own administrator account.")
             active = payload.get("active", member.active)
@@ -1046,10 +1087,80 @@ def company_users(request, company_id, user_id=None):
             if next_email:
                 member.user.email = next_email
             member.user.save(update_fields=["first_name", "last_name", "email"])
+            if role not in cross_company_roles:
+                extra_memberships = Membership.objects.filter(user=member.user).exclude(pk=member.pk).select_related("company")
+                for extra in extra_memberships:
+                    if (
+                        extra.role == Membership.Role.ADMIN and extra.active
+                        and not Membership.objects.filter(
+                            company_id=extra.company_id, role=Membership.Role.ADMIN, active=True
+                        ).exclude(pk=extra.pk).exists()
+                    ):
+                        raise ValidationError(
+                            f"Cannot remove {member.user.username} from {extra.company.name}: a company must retain at least one active administrator."
+                        )
+                extra_memberships.delete()
+            elif "company_ids" in payload:
+                raw_ids = payload.get("company_ids")
+                if not isinstance(raw_ids, list):
+                    raise ValidationError("company_ids must be a list of company IDs.")
+                try:
+                    target_ids = {int(cid) for cid in raw_ids}
+                except (TypeError, ValueError) as exc:
+                    raise ValidationError("Selected company IDs must be valid integers.") from exc
+                target_ids.add(int(company_id))
+                if not target_ids.issubset(admin_company_ids):
+                    raise PermissionDenied("You can only grant access to companies you administer.")
+                for target_cid in target_ids:
+                    if target_cid == int(company_id):
+                        continue
+                    target_member, created = Membership.objects.get_or_create(
+                        user=member.user,
+                        company_id=target_cid,
+                        defaults={
+                            "role": role,
+                            "permissions": permissions,
+                            "phone_number": phone_number,
+                            "address": address,
+                            "approval_limit": limit,
+                            "active": True,
+                        },
+                    )
+                    if not created:
+                        target_member.role = role
+                        target_member.permissions = permissions
+                        target_member.default_cost_centre = None
+                        target_member.phone_number = phone_number
+                        target_member.address = address
+                        target_member.approval_limit = limit
+                        target_member.active = True
+                        target_member.save(update_fields=[
+                            "role", "permissions", "default_cost_centre",
+                            "phone_number", "address", "approval_limit", "active",
+                        ])
+                revoke_qs = Membership.objects.filter(
+                    user=member.user, company_id__in=admin_company_ids
+                ).exclude(pk=member.pk).exclude(company_id__in=target_ids).select_related("company")
+                for extra in revoke_qs:
+                    if (
+                        extra.role == Membership.Role.ADMIN and extra.active
+                        and not Membership.objects.filter(
+                            company_id=extra.company_id, role=Membership.Role.ADMIN, active=True
+                        ).exclude(pk=extra.pk).exists()
+                    ):
+                        raise ValidationError(
+                            f"Cannot remove {member.user.username} from {extra.company.name}: a company must retain at least one active administrator."
+                        )
+                revoke_qs.delete()
+            updated_company_ids = sorted(
+                Membership.objects.filter(
+                    user=member.user, active=True, company_id__in=admin_company_ids
+                ).values_list("company_id", flat=True)
+            )
             AuditLog.objects.create(
                 company_id=company_id, actor=request.user, action="MEMBERSHIP_UPDATED",
                 entity_type="Membership", entity_id=str(member.pk),
-                details={"username": member.user.username, "role": role, "active": member.active},
+                details={"username": member.user.username, "role": role, "active": member.active, "company_ids": updated_company_ids},
             )
             return JsonResponse({
                 "id": member.user_id, "username": member.user.username, "role": member.role,
@@ -1057,6 +1168,7 @@ def company_users(request, company_id, user_id=None):
                 "phone": member.phone_number, "address": member.address, "email": member.user.email,
                 "cost_centre": centre.code if centre else None,
                 "approval_limit": str(member.approval_limit), "permissions": member.permissions,
+                "company_ids": updated_company_ids,
                 "active": member.active,
             })
         username = str(payload.get("username", "")).strip()
@@ -1131,8 +1243,8 @@ def company_users(request, company_id, user_id=None):
         }, status=201)
     except Membership.DoesNotExist as exc:
         return _error(PermissionDenied("Only company administrators can manage users."))
-    except (KeyError, ValueError, ValidationError) as exc:
-        return _error(exc if isinstance(exc, ValidationError) else ValidationError("User details are invalid or incomplete."))
+    except (KeyError, ValueError, ValidationError, PermissionDenied) as exc:
+        return _error(exc if isinstance(exc, (ValidationError, PermissionDenied)) else ValidationError("User details are invalid or incomplete."))
 
 
 @api_view(["GET", "POST"])
@@ -1958,7 +2070,7 @@ def payroll(request, company_id):
         if not default_cash_account.is_cash_or_bank:
             raise ValidationError("Payroll must be paid from an active Cash or Bank account.")
         bank_account_fallback = Account.objects.filter(
-            company=membership.company, is_cash_or_bank=True, active=True
+            company=membership.company, is_cash_or_bank=True, active=True, is_restricted=False
         ).exclude(code="1010").first() or default_cash_account
         sheet_title = str(payload.get("title", "")).strip()
         with transaction.atomic():
@@ -2096,6 +2208,8 @@ def bank_reconciliation(request, company_id):
             rows = BankReconciliation.objects.filter(company=membership.company).select_related(
                 "voucher", "voucher__party", "bank_account", "reconciled_by"
             ).order_by("-voucher__voucher_date")
+            if not can_view_restricted_banks(membership):
+                rows = rows.filter(bank_account__is_restricted=False)
             return JsonResponse([{
                 "id": row.id, "voucher_id": row.voucher_id,
                 "number": row.voucher.number, "date": row.voucher.voucher_date.isoformat(),
@@ -2112,6 +2226,8 @@ def bank_reconciliation(request, company_id):
         bank = Account.objects.get(
             company=membership.company, code=payload["bank_account"], is_cash_or_bank=True, active=True
         )
+        if bank.is_restricted and not can_view_restricted_banks(membership):
+            return _error(PermissionDenied("This bank account is restricted to Admin and CA roles."))
         if not GLEntry.objects.filter(voucher=voucher, account=bank).exists():
             raise ValidationError("Selected cash / bank account is not part of this posted voucher.")
         utr = str(payload["utr_or_cheque"]).strip()
@@ -2211,7 +2327,7 @@ def parties(request, company_id):
         party = Party.objects.create(
             company=membership.company, party_type=party_type,
             name=str(payload["name"]).strip(), email=str(payload.get("email", "")).strip(),
-            phone=str(payload.get("phone", "")).strip(), tax_id=str(payload.get("tax_id", "")).strip(),
+            phone=_validate_phone(payload.get("phone", "")), tax_id=str(payload.get("tax_id", "")).strip(),
             created_by=request.user,
         )
         AuditLog.objects.create(
@@ -2429,16 +2545,25 @@ def treasury(request, company_id):
                     "available_cash": str(c_in - c_out),
                 })
             bank_accounts = []
-            for acc in Account.objects.filter(company=company, is_cash_or_bank=True, active=True).exclude(code="1010").order_by("code"):
-                totals = GLEntry.objects.filter(company=company, account=acc).aggregate(
-                    debit=Sum("debit"), credit=Sum("credit")
-                )
-                bal = (totals["debit"] or Decimal("0.00")) - (totals["credit"] or Decimal("0.00"))
-                bank_accounts.append({
-                    "code": acc.code,
-                    "name": acc.name,
-                    "balance": str(bal),
-                })
+            operating_banks_qs = Account.objects.filter(
+                company=company, is_cash_or_bank=True, active=True, is_restricted=False
+            ).exclude(code="1010").order_by("code")
+            operating_bank_choices = [{"code": acc.code, "name": acc.name} for acc in operating_banks_qs]
+            if membership.role != Membership.Role.STAFF:
+                bank_qs = Account.objects.filter(company=company, is_cash_or_bank=True, active=True).exclude(code="1010").order_by("code")
+                if not can_view_restricted_banks(membership):
+                    bank_qs = bank_qs.filter(is_restricted=False)
+                for acc in bank_qs:
+                    totals = GLEntry.objects.filter(company=company, account=acc).aggregate(
+                        debit=Sum("debit"), credit=Sum("credit")
+                    )
+                    bal = (totals["debit"] or Decimal("0.00")) - (totals["credit"] or Decimal("0.00"))
+                    bank_accounts.append({
+                        "code": acc.code,
+                        "name": acc.name,
+                        "is_restricted": acc.is_restricted,
+                        "balance": str(bal),
+                    })
             adv_rows = GLEntry.objects.filter(
                 company=company, account__code="1400", voucher__party__isnull=False
             ).values("voucher__party_id").annotate(debit=Sum("debit"), credit=Sum("credit"))
@@ -2461,7 +2586,7 @@ def treasury(request, company_id):
                 t_kind = meta.get("treasury_kind") or (
                     "BANK_WITHDRAWAL" if meta.get("is_contra") else "WORKER_ADVANCE" if v.party_id else "PETTY_EXPENSE"
                 )
-                is_plus = t_kind in {"BANK_WITHDRAWAL", "SCRAP_INCOME", "LUMPSUM_REQUEST"}
+                is_plus = t_kind in {"BANK_WITHDRAWAL", "SCRAP_INCOME", "LUMPSUM_REQUEST", "BANK_TO_BANK"}
                 transactions.append({
                     "id": v.id,
                     "number": v.number,
@@ -2482,6 +2607,7 @@ def treasury(request, company_id):
             return JsonResponse({
                 "unit_balances": unit_balances,
                 "bank_accounts": bank_accounts,
+                "operating_bank_choices": operating_bank_choices,
                 "worker_advances": worker_advances,
                 "transactions": transactions,
             })
@@ -2576,6 +2702,32 @@ def treasury(request, company_id):
                 "unit_cash_check": True,
             }
             desc = narration or f"Cash Deposit to Bank: {centre.name}"
+        elif action in {"BANK_TO_BANK", "CONTRA"}:
+            to_code = str(payload.get("to_bank_account", "")).strip()
+            if not to_code:
+                raise ValidationError("Select a To Deposit Bank Account.")
+            to_bank_acc = _account(company, to_code)
+            if not bank_acc.is_cash_or_bank or not to_bank_acc.is_cash_or_bank or bank_acc.code == "1010" or to_bank_acc.code == "1010":
+                raise ValidationError("Select two active Company Bank accounts for Bank to Bank Transfer.")
+            if bank_acc.code == to_bank_acc.code:
+                raise ValidationError("From Bank Account and To Deposit Bank Account must be different.")
+            voucher_type = "PAY"
+            lines = [
+                {"account_code": to_bank_acc.code, "debit": str(amount), "credit": "0", "description": f"Bank transfer received from {bank_acc.name}"},
+                {"account_code": bank_acc.code, "debit": "0", "credit": str(amount), "description": f"Bank transfer sent to {to_bank_acc.name}"},
+            ]
+            meta = {
+                "doc_prefix": "CWD",
+                "is_contra": True,
+                "contra_type": "CONTRA",
+                "treasury_kind": "BANK_TO_BANK",
+                "expense_head": f"Bank to Bank Transfer ({bank_acc.code} → {to_bank_acc.code})",
+                "payee": f"{bank_acc.name} → {to_bank_acc.name}",
+                "payment_mode": "BANK",
+                "from_bank_account": bank_acc.code,
+                "to_bank_account": to_bank_acc.code,
+            }
+            desc = narration or f"Bank to Bank Transfer ({bank_acc.name} → {to_bank_acc.name})"
         elif action == "SCRAP_INCOME":
             voucher_type = "REC"
             lines = [
@@ -2602,4 +2754,101 @@ def treasury(request, company_id):
         )
         return JsonResponse({"id": voucher.id, "number": voucher.number, "status": voucher.status}, status=201)
     except (Membership.DoesNotExist, CostCentre.DoesNotExist, Party.DoesNotExist, KeyError, ValueError, InvalidOperation, ValidationError, PermissionDenied) as exc:
+        return _error(exc if isinstance(exc, (ValidationError, PermissionDenied)) else ValidationError(str(exc)))
+
+
+@api_view(["GET", "POST", "PATCH"])
+@permission_classes([IsAuthenticated])
+def bank_accounts(request, company_id):
+    try:
+        membership = _membership(request.user, company_id)
+        company = membership.company
+        if request.method == "GET":
+            if membership.role == Membership.Role.STAFF:
+                return JsonResponse([], safe=False)
+            qs = Account.objects.filter(
+                company=company, account_type=Account.AccountType.ASSET, is_cash_or_bank=True
+            ).exclude(code="1010").order_by("code")
+            if not can_view_restricted_banks(membership):
+                qs = qs.filter(is_restricted=False, active=True)
+            rows = []
+            for acc in qs:
+                totals = GLEntry.objects.filter(company=company, account=acc).aggregate(
+                    debit=Sum("debit"), credit=Sum("credit")
+                )
+                bal = (totals["debit"] or Decimal("0.00")) - (totals["credit"] or Decimal("0.00"))
+                rows.append({
+                    "id": acc.id,
+                    "code": acc.code,
+                    "name": acc.name,
+                    "is_restricted": acc.is_restricted,
+                    "active": acc.active,
+                    "balance": str(bal),
+                })
+            return JsonResponse(rows, safe=False)
+
+        if membership.role not in {Membership.Role.ADMIN, Membership.Role.OWNER}:
+            return _error(PermissionDenied("Only Admin or Owner can add or configure company bank accounts."))
+        payload = _json(request)
+        if request.method == "POST":
+            code = str(payload.get("code", "")).strip().upper()
+            name = str(payload.get("name", "")).strip()
+            is_restricted = bool(payload.get("is_restricted", False))
+            if not code or not re.fullmatch(r"[A-Z0-9_-]{3,24}", code) or code == "1010":
+                raise ValidationError("Provide a unique 3-24 character bank account code (cannot be 1010).")
+            if not name:
+                raise ValidationError("Bank account name is required.")
+            if Account.objects.filter(company=company, code=code).exists():
+                raise ValidationError(f"Account code {code} already exists in this company.")
+            acc = Account.objects.create(
+                company=company, code=code, name=name,
+                account_type=Account.AccountType.ASSET, is_cash_or_bank=True, is_restricted=is_restricted,
+            )
+            AuditLog.objects.create(
+                company=company, actor=request.user, action="BANK_ACCOUNT_CREATED",
+                entity_type="Account", entity_id=str(acc.id),
+                details={"code": acc.code, "name": acc.name, "is_restricted": acc.is_restricted},
+            )
+            return JsonResponse({
+                "id": acc.id, "code": acc.code, "name": acc.name,
+                "is_restricted": acc.is_restricted, "active": acc.active, "balance": "0.00",
+            }, status=201)
+
+        acc_id = payload.get("id")
+        code = str(payload.get("code", "")).strip().upper()
+        if acc_id:
+            acc = Account.objects.get(company=company, pk=acc_id, is_cash_or_bank=True)
+        elif code:
+            acc = Account.objects.get(company=company, code=code, is_cash_or_bank=True)
+        else:
+            raise ValidationError("Specify bank account id or code to update.")
+        if acc.code == "1010":
+            raise ValidationError("Cash-in-Hand (1010) cannot be modified here.")
+        update_fields = []
+        if "name" in payload:
+            next_name = str(payload["name"]).strip()
+            if not next_name:
+                raise ValidationError("Bank account name is required.")
+            acc.name = next_name
+            update_fields.append("name")
+        if "is_restricted" in payload:
+            acc.is_restricted = bool(payload["is_restricted"])
+            update_fields.append("is_restricted")
+        if "active" in payload:
+            acc.active = bool(payload["active"])
+            update_fields.append("active")
+        if update_fields:
+            acc.save(update_fields=update_fields)
+            AuditLog.objects.create(
+                company=company, actor=request.user, action="BANK_ACCOUNT_UPDATED",
+                entity_type="Account", entity_id=str(acc.id),
+                details={"code": acc.code, "name": acc.name, "is_restricted": acc.is_restricted, "active": acc.active},
+            )
+        return JsonResponse({
+            "id": acc.id, "code": acc.code, "name": acc.name,
+            "is_restricted": acc.is_restricted, "active": acc.active,
+        })
+    except (Membership.DoesNotExist, Account.DoesNotExist) as exc:
+        return _error(ValidationError("Bank account is not available for this company.") if isinstance(exc, Account.DoesNotExist) else PermissionDenied("You do not have access to this company."))
+    except (KeyError, ValueError, ValidationError, PermissionDenied) as exc:
         return _error(exc if isinstance(exc, (ValidationError, PermissionDenied)) else ValidationError(str(exc)))

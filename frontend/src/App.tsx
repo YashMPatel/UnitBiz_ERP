@@ -101,6 +101,27 @@ export default function App() {
     return () => window.removeEventListener('unitbiz:session-expired', expireSession);
   }, [logout]);
 
+  useEffect(() => {
+    if (!showProfile) return;
+    const handleOutsideClick = (event: MouseEvent) => {
+      const target = event.target as Element | null;
+      if (!target || !target.closest('.profile-wrap')) {
+        setShowProfile(false);
+      }
+    };
+    const handleMenuEscape = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        setShowProfile(false);
+      }
+    };
+    document.addEventListener('mousedown', handleOutsideClick);
+    document.addEventListener('keydown', handleMenuEscape);
+    return () => {
+      document.removeEventListener('mousedown', handleOutsideClick);
+      document.removeEventListener('keydown', handleMenuEscape);
+    };
+  }, [showProfile]);
+
   const loadCompanies = useCallback(async () => {
     const list = await request<Company[]>('/companies/');
     setCompanies(list);
@@ -166,11 +187,13 @@ export default function App() {
     let active = true;
     const params = new URLSearchParams({ view: 'reports' });
     if (costCentre !== 'ALL') params.set('cost_centre', costCentre);
-    void request<{ trial_balance: { code: string; balance: string }[] }>(`/companies/${company.id}/reports/?${params.toString()}`)
+    void request<{ trial_balance: { code: string; balance: string }[]; kpis?: { cash_bank_balance?: string } }>(`/companies/${company.id}/reports/?${params.toString()}`)
       .then((report) => {
         if (!active) return;
         const cashCodes = new Set(
-          company.accounts.filter((account) => account.is_cash_or_bank || ['1000', '1010'].includes(account.code)).map((account) => account.code),
+          company.accounts
+            .filter((account) => !account.is_restricted && (account.is_cash_or_bank || ['1000', '1010'].includes(account.code)))
+            .map((account) => account.code),
         );
         let bankCash = 0;
         let receivables = 0;
@@ -180,6 +203,9 @@ export default function App() {
           if (cashCodes.has(row.code)) bankCash += val;
           else if (row.code.startsWith('1100')) receivables += val;
           else if (row.code.startsWith('2100')) payables += val;
+        }
+        if (report.kpis?.cash_bank_balance !== undefined) {
+          bankCash = Number(report.kpis.cash_bank_balance || 0);
         }
         setHubKpis({ bankCash, receivables, payables, restricted: false });
       })
@@ -847,7 +873,7 @@ function Workspace(props: {
     return props.vouchers.filter((voucher) => voucher.cost_centre === props.costCentre);
   }, [props.costCentre, props.staffLocked, props.vouchers]);
   const heading = allModules.find(([key]) => key === props.module)?.[1] ?? props.title;
-  const showRecentVouchers = ['approvals', 'petty_cash', 'selling', 'buying', 'returns', 'payments'].includes(props.module);
+  const showRecentVouchers = ['approvals', 'payments'].includes(props.module);
   const activeRole = props.user.companies.find((m) => m.id === props.company.id)?.role || props.company.role;
 
   const approve = async (voucherId: number) => {
@@ -919,7 +945,7 @@ function Workspace(props: {
       {props.module === 'payments' && <PaymentsPanel company={props.company} costCentres={props.costCentres} costCentre={props.costCentre} staffLocked={props.staffLocked} onCostCentre={props.onCostCentre} onMessage={props.onMessage} onRefresh={props.onRefresh} />}
       {(props.module === 'stock' || props.module === 'stock_ledger' || props.module === 'production') && <InventoryPanel module={props.module} company={props.company} costCentres={props.costCentres} costCentre={props.costCentre} staffLocked={props.staffLocked} onCostCentre={props.onCostCentre} onMessage={props.onMessage} onRefresh={props.onRefresh} />}
       {props.module === 'users' && <OperationsUserAccessPanel company={props.company} currentUserId={props.user.id} onMessage={props.onMessage} onRefreshCompanies={props.onRefreshCompanies} />}
-      {props.module === 'settings' && <CompanyGovernancePanel company={props.company} onMessage={props.onMessage} refreshTrigger={props.vouchers.length} />}
+      {props.module === 'settings' && <CompanyGovernancePanel company={props.company} onMessage={props.onMessage} refreshTrigger={props.vouchers.length} onRefreshCompany={props.onRefresh} />}
       {props.module === 'reports' && <ReportPanel company={props.company} costCentre={props.costCentre} module="reports" />}
       {props.module === 'tax' && <TaxCompliancePanel company={props.company} costCentre={props.costCentre} />}
       {(props.module === 'customers' || props.module === 'suppliers') && <DirectoryPanel title={heading} company={props.company} module={props.module} onMessage={props.onMessage} />}
@@ -932,6 +958,21 @@ function Workspace(props: {
   </main>;
 }
 
+const defaultDialCode = (company: Pick<CompanyDetails, 'country' | 'currency'>) => {
+  const country = String(company.country || '').toLowerCase();
+  if (country.includes('canada') || country.includes('usa') || company.currency === 'CAD' || company.currency === 'USD') {
+    return '+1';
+  }
+  return '+91';
+};
+
+const parseDialPhone = (raw: string | undefined, fallbackCode: '+91' | '+1') => {
+  const txt = String(raw || '').trim();
+  if (txt.startsWith('+1')) return { code: '+1' as const, digits: txt.slice(2).replace(/\D/g, '').slice(0, 10) };
+  if (txt.startsWith('+91')) return { code: '+91' as const, digits: txt.slice(3).replace(/\D/g, '').slice(0, 10) };
+  return { code: fallbackCode, digits: txt.replace(/\D/g, '').slice(0, 10) };
+};
+
 function UserProfileDialog(props: {
   company: CompanyDetails;
   user: SessionUser;
@@ -940,8 +981,10 @@ function UserProfileDialog(props: {
   onUpdated: (user: SessionUser, note: string) => void;
   onMessage: (value: string) => void;
 }) {
+  const fallbackDial = defaultDialCode(props.company);
   const [tab, setTab] = useState<'profile' | 'password'>('profile');
   const [fullName, setFullName] = useState([props.user.first_name, props.user.last_name].filter(Boolean).join(' '));
+  const [phoneCode, setPhoneCode] = useState<'+91' | '+1'>(fallbackDial);
   const [phone, setPhone] = useState('');
   const [email, setEmail] = useState(props.user.email || '');
   const [address, setAddress] = useState('');
@@ -963,15 +1006,17 @@ function UserProfileDialog(props: {
     }>(`/auth/profile/?company_id=${props.company.id}`)
       .then((profile) => {
         if (!active) return;
+        const parsed = parseDialPhone(profile.phone, fallbackDial);
         setFullName(profile.full_name || '');
         setEmail(profile.email || '');
-        setPhone(profile.phone || '');
+        setPhoneCode(parsed.code);
+        setPhone(parsed.digits);
         setAddress(profile.address || '');
         setPendingInfo(profile.pending_profile_update || null);
       })
       .catch(() => undefined);
     return () => { active = false; };
-  }, [props.company.id]);
+  }, [props.company.id, fallbackDial]);
 
   const saveProfile = async (event: FormEvent) => {
     event.preventDefault();
@@ -979,6 +1024,7 @@ function UserProfileDialog(props: {
       setError('Phone number must be exactly 10 numeric digits.');
       return;
     }
+    const formattedPhone = phone ? `${phoneCode} ${phone}` : '';
     setBusy(true);
     setError('');
     setNotice('');
@@ -989,10 +1035,10 @@ function UserProfileDialog(props: {
         profile?: { first_name: string; last_name: string; email: string };
       }>(`/auth/profile/?company_id=${props.company.id}`, {
         method: 'PUT',
-        body: JSON.stringify({ full_name: fullName, phone, email, address }),
+        body: JSON.stringify({ full_name: fullName, phone: formattedPhone, email, address }),
       });
       if (result.pending_approval) {
-        setPendingInfo({ full_name: fullName, phone, email, address });
+        setPendingInfo({ full_name: fullName, phone: formattedPhone, email, address });
         setNotice(result.message);
         props.onMessage(result.message);
       } else if (result.profile) {
@@ -1078,15 +1124,21 @@ function UserProfileDialog(props: {
             </label>
             <label>
               Phone Number (10 digits)
-              <input
-                type="tel"
-                inputMode="numeric"
-                maxLength={10}
-                pattern="\d{10}"
-                value={phone}
-                onChange={(event) => setPhone(event.target.value.replace(/\D/g, '').slice(0, 10))}
-                placeholder="10-digit mobile number"
-              />
+              <div className="phone-input-group">
+                <select aria-label="Country code" value={phoneCode} onChange={(event) => setPhoneCode(event.target.value as '+91' | '+1')}>
+                  <option value="+91">+91 (India)</option>
+                  <option value="+1">+1 (CA / US)</option>
+                </select>
+                <input
+                  type="tel"
+                  inputMode="numeric"
+                  maxLength={10}
+                  pattern="\d{10}"
+                  value={phone}
+                  onChange={(event) => setPhone(event.target.value.replace(/\D/g, '').slice(0, 10))}
+                  placeholder="10-digit mobile number"
+                />
+              </div>
             </label>
             <label>
               Email
@@ -1217,7 +1269,7 @@ function OpeningForm(props: {
         <label>Partner Name<input required value={partnerName} onChange={(event) => setPartnerName(event.target.value)} placeholder="e.g. Manish Patel" /></label>
         <label>Profit / Equity Share %<input type="number" min="0" max="100" step="0.01" required value={sharePercentage} onChange={(event) => setSharePercentage(event.target.value)} /></label>
         <label>Contribution Amount ({props.company.currency})<input type="number" required min="0.01" step="0.01" value={amount} onChange={(event) => setAmount(event.target.value)} placeholder="0.00" /></label>
-        <label>Bank / Cash Account<select value={bankCode} onChange={(event) => setBankCode(event.target.value)}>{bankAccounts.map((account) => <option key={account.code} value={account.code}>{account.code} · {account.name}</option>)}</select></label>
+        <label>Bank / Cash Account<select value={bankCode} onChange={(event) => setBankCode(event.target.value)}>{bankAccounts.map((account) => <option key={account.code} value={account.code}>{account.code} · {account.name}{account.is_restricted ? ' [Admin/CA Only]' : ''}</option>)}</select></label>
         <label>Partner Capital Account<select value={capitalCode} onChange={(event) => setCapitalCode(event.target.value)}>{equityAccounts.map((account) => <option key={account.code} value={account.code}>{account.code} · {account.name}</option>)}</select></label>
       </>}
       {entryKind === 'asset' && <>

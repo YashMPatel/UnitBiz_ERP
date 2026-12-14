@@ -18,7 +18,7 @@ export interface CompanyDetails extends Company {
   fy_start_month: number;
   default_cost_centre: string | null;
   cost_centres: { id: number; code: string; name: string }[];
-  accounts: { code: string; name: string; account_type: string; is_cash_or_bank?: boolean }[];
+  accounts: { code: string; name: string; account_type: string; is_cash_or_bank?: boolean; is_restricted?: boolean }[];
   ledger: { debit: string; credit: string; variance: string };
   permissions: string[];
 }

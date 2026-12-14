@@ -102,6 +102,7 @@ class Account(models.Model):
     name = models.CharField(max_length=120)
     account_type = models.CharField(max_length=12, choices=AccountType.choices)
     is_cash_or_bank = models.BooleanField(default=False)
+    is_restricted = models.BooleanField(default=False)
     active = models.BooleanField(default=True)
 
     class Meta:

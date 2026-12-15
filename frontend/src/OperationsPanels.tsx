@@ -1,12 +1,12 @@
 import { useEffect, useState } from 'react';
 import type { FormEvent } from 'react';
-import { Code2, Plus, Printer, Search, ShieldCheck, X } from 'lucide-react';
+import { ArrowLeftRight, Code2, Edit2, Layers, Plus, Printer, Search, ShieldCheck, X } from 'lucide-react';
 import { request } from './api';
 import {
   LedgerStatementPrint, PayslipPrint, ReturnNotePrint, SalesInvoicePrint,
 } from './PrintSuite';
 import type { LedgerPrintEntry, PayslipPrintData } from './PrintSuite';
-import type { Company, CompanyDetails, ModuleKey } from './types';
+import type { Company, CompanyDetails, ModuleKey, PartyRecord, StockItemRecord } from './types';
 
 const newIdemKey = () => (typeof crypto !== 'undefined' && crypto.randomUUID
   ? crypto.randomUUID()
@@ -22,8 +22,8 @@ type PanelProps = {
   onRefresh: () => Promise<void>;
 };
 
-type Party = { id: number; party_type: string; name: string; email: string; phone: string; tax_id: string };
-type Item = { id: number; sku: string; name: string; unit: string; batch_specs: string };
+type Party = PartyRecord;
+type Item = StockItemRecord;
 type Lot = {
   id: number; item_id: number; sku: string; item: string; unit: string; unit_cost: string;
   lot_number: string; received_date: string; available_quantity: string; batch_specs: string;
@@ -100,51 +100,288 @@ function PhoneWithCodeField({
   );
 }
 
+const PARTY_ENTITY_OPTIONS: { value: string; label: string }[] = [
+  { value: 'B2B', label: 'B2B / Company' },
+  { value: 'PROPRIETORSHIP', label: 'Proprietorship' },
+  { value: 'INDIVIDUAL', label: 'Individual' },
+];
+const GST_CATEGORY_OPTIONS: { value: string; label: string }[] = [
+  { value: 'REGISTERED_REGULAR', label: 'Registered Regular' },
+  { value: 'COMPOSITION', label: 'Composition' },
+  { value: 'UNREGISTERED', label: 'Unregistered' },
+  { value: 'SEZ', label: 'SEZ' },
+];
+const GST_CATEGORY_LABELS: Record<string, string> = Object.fromEntries(GST_CATEGORY_OPTIONS.map((o) => [o.value, o.label]));
+
+const ITEM_CATEGORY_OPTIONS: { value: string; label: string }[] = [
+  { value: 'RAW_MATERIAL', label: 'Raw Material' },
+  { value: 'FINISHED_GOODS', label: 'Finished Goods' },
+  { value: 'PACKAGING', label: 'Packaging' },
+  { value: 'CONSUMABLES', label: 'Consumables' },
+  { value: 'UTILITY', label: 'Utility' },
+];
+const ITEM_CATEGORY_LABELS: Record<string, string> = Object.fromEntries(ITEM_CATEGORY_OPTIONS.map((o) => [o.value, o.label]));
+
 export function DirectoryPanel({ title, company, module, onMessage }: {
   title: string; company: CompanyDetails; module: 'customers' | 'suppliers'; onMessage: (value: string) => void;
 }) {
-  const partyType = module === 'customers' ? 'CUSTOMER' : 'SUPPLIER';
+  const isCustomer = module === 'customers';
+  const partyType = isCustomer ? 'CUSTOMER' : 'SUPPLIER';
+  const singularLabel = isCustomer ? 'Customer' : 'Supplier';
   const fallbackDial = defaultPhoneCode(company);
+  const fmt = money(company.currency);
+  const emptyForm = () => ({
+    name: '',
+    entity_type: 'INDIVIDUAL',
+    gst_category: 'UNREGISTERED',
+    tax_id: '',
+    phone: '',
+    email: '',
+    city: '',
+    postal_code: '',
+    address: '',
+  });
   const [parties, setParties] = useState<Party[]>([]);
-  const [form, setForm] = useState({ name: '', email: '', phone: '', tax_id: '' });
+  const [search, setSearch] = useState('');
+  const [showModal, setShowModal] = useState(false);
+  const [editingId, setEditingId] = useState<number | null>(null);
+  const [form, setForm] = useState(emptyForm);
+  const [modalError, setModalError] = useState('');
   const [busy, setBusy] = useState(false);
+
   const refresh = async () => {
     setParties(await request<Party[]>(`/companies/${company.id}/parties/?type=${partyType}`));
   };
   useEffect(() => {
     void refresh().catch((error: unknown) => onMessage(error instanceof Error ? error.message : 'Could not load directory.'));
   }, [company.id, partyType]);
-  const submit = async (event: FormEvent) => {
+
+  const openCreateModal = () => {
+    setEditingId(null);
+    setModalError('');
+    setForm(emptyForm());
+    setShowModal(true);
+  };
+
+  const openEditModal = (party: Party) => {
+    setEditingId(party.id);
+    setModalError('');
+    setForm({
+      name: party.name || '',
+      entity_type: party.entity_type || 'INDIVIDUAL',
+      gst_category: party.gst_category || 'UNREGISTERED',
+      tax_id: party.tax_id || '',
+      phone: party.phone || '',
+      email: party.email || '',
+      city: party.city || '',
+      postal_code: party.postal_code || '',
+      address: party.address || '',
+    });
+    setShowModal(true);
+  };
+
+  const submitModal = async (event: FormEvent) => {
     event.preventDefault();
     if (!isValidPhoneDigits(form.phone, fallbackDial)) {
-      onMessage('Phone number must be exactly 10 numeric digits.');
+      setModalError('Phone number must be exactly 10 numeric digits.');
       return;
     }
     setBusy(true);
+    setModalError('');
     try {
-      await request(`/companies/${company.id}/parties/`, {
-        method: 'POST', body: JSON.stringify({ ...form, party_type: partyType }),
-      });
-      setForm({ name: '', email: '', phone: '', tax_id: '' });
+      if (editingId) {
+        await request(`/companies/${company.id}/parties/${editingId}/`, {
+          method: 'PATCH',
+          body: JSON.stringify(form),
+        });
+        onMessage(`${singularLabel} updated.`);
+      } else {
+        await request(`/companies/${company.id}/parties/`, {
+          method: 'POST',
+          body: JSON.stringify({ ...form, party_type: partyType }),
+        });
+        onMessage(`${singularLabel} saved.`);
+      }
+      setShowModal(false);
       await refresh();
-      onMessage(`${partyType === 'CUSTOMER' ? 'Customer' : 'Supplier'} saved.`);
     } catch (error) {
-      onMessage(error instanceof Error ? error.message : 'Could not save party.');
-    } finally { setBusy(false); }
+      setModalError(error instanceof Error ? error.message : `Could not save ${singularLabel.toLowerCase()}.`);
+    } finally {
+      setBusy(false);
+    }
   };
-  return <section className="panel">
-    <div className="panel-heading"><div><h3>{title}</h3><p>Parties share the company's unified debtor and creditor accounts.</p></div><span className="count-chip">{parties.length} records</span></div>
-    <form className="form-grid" onSubmit={(event) => void submit(event)}>
-      <label>Name<input required value={form.name} onChange={(event) => setForm({ ...form, name: event.target.value })} /></label>
-      <label>Email<input type="email" value={form.email} onChange={(event) => setForm({ ...form, email: event.target.value })} /></label>
-      <PhoneWithCodeField value={form.phone} fallbackCode={fallbackDial} onChange={(nextPhone) => setForm({ ...form, phone: nextPhone })} />
-      <label>GST / Tax ID<input value={form.tax_id} onChange={(event) => setForm({ ...form, tax_id: event.target.value })} /></label>
-      <div className="form-actions"><span className="muted">{company.currency} company directory</span><button className="button primary" disabled={busy}><Plus size={15} />Add party</button></div>
-    </form>
-    {parties.length === 0 ? <PanelEmpty text={`No ${partyType.toLowerCase()} records yet.`} /> : <div className="table-scroll"><table><thead><tr><th>Name</th><th>Email</th><th>Phone</th><th>Tax ID</th></tr></thead><tbody>
-      {parties.map((party) => <tr key={party.id}><td>{party.name}</td><td>{party.email || '—'}</td><td>{party.phone || '—'}</td><td>{party.tax_id || '—'}</td></tr>)}
-    </tbody></table></div>}
-  </section>;
+
+  const totalOutstanding = parties.reduce((sum, p) => sum + Number(p.outstanding_balance || 0), 0);
+  const query = search.trim().toLowerCase();
+  const filteredParties = query
+    ? parties.filter((p) =>
+        `${p.name} ${p.tax_id} ${p.city || ''} ${p.phone} ${p.email} ${GST_CATEGORY_LABELS[p.gst_category || ''] || ''}`
+          .toLowerCase()
+          .includes(query),
+      )
+    : parties;
+
+  return (
+    <section className="panel">
+      <div className="panel-heading">
+        <div>
+          <h3>{title}</h3>
+          <p>
+            {isCustomer
+              ? 'Client accounts, GSTIN compliance, city directory & posted debtor balances.'
+              : 'Vendor accounts, GSTIN compliance, city directory & posted creditor payables.'}
+          </p>
+        </div>
+        <button type="button" className="button primary" onClick={openCreateModal}>
+          <Plus size={15} /> + New {singularLabel}
+        </button>
+      </div>
+
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-end', gap: '14px', flexWrap: 'wrap', marginBottom: '16px' }}>
+        <div
+          style={{
+            minWidth: '280px',
+            background: '#fff',
+            padding: '14px 18px',
+            borderRadius: '10px',
+            border: '1px solid #d5dbe3',
+            borderLeft: `4px solid ${isCustomer ? '#0284c7' : '#dc2626'}`,
+          }}
+        >
+          <span className="eyebrow">{isCustomer ? 'Total Receivables (Debtors)' : 'Total Payables (Creditors)'}</span>
+          <div style={{ fontSize: '21px', fontWeight: 800, color: isCustomer ? '#0284c7' : '#dc2626', marginTop: '4px' }}>
+            {fmt.format(totalOutstanding)}
+          </div>
+        </div>
+        <div className="audit-search-wrap" style={{ minWidth: '280px' }}>
+          <Search size={14} />
+          <input
+            type="search"
+            className="audit-search-input"
+            value={search}
+            onChange={(event) => setSearch(event.target.value)}
+            placeholder={`Search ${singularLabel.toLowerCase()} name, GSTIN, city, phone...`}
+          />
+        </div>
+      </div>
+
+      {filteredParties.length === 0 ? (
+        <PanelEmpty text={parties.length === 0 ? `No ${singularLabel.toLowerCase()} records yet. Click + New ${singularLabel} to add one.` : 'No matching parties found.'} />
+      ) : (
+        <div className="table-scroll">
+          <table>
+            <thead>
+              <tr>
+                <th>Party Name</th>
+                <th>GSTIN</th>
+                <th>GST Category</th>
+                <th>City</th>
+                <th>Phone</th>
+                <th>Outstanding Balance (Dr/Cr)</th>
+                <th>Action</th>
+              </tr>
+            </thead>
+            <tbody>
+              {filteredParties.map((party) => {
+                const bal = Number(party.outstanding_balance || 0);
+                const drCr = bal === 0 ? '' : isCustomer ? (bal > 0 ? ' Dr' : ' Cr') : (bal > 0 ? ' Cr' : ' Dr');
+                return (
+                  <tr key={party.id}>
+                    <td>
+                      <strong>{party.name}</strong>
+                      {party.email && <div className="muted" style={{ fontSize: '12px' }}>{party.email}</div>}
+                    </td>
+                    <td className="mono">{party.tax_id || '—'}</td>
+                    <td>
+                      <span className="status info">
+                        {GST_CATEGORY_LABELS[party.gst_category || 'UNREGISTERED'] || party.gst_category || 'Unregistered'}
+                      </span>
+                    </td>
+                    <td>{party.city || '—'}</td>
+                    <td>{party.phone || '—'}</td>
+                    <td style={{ fontWeight: 700, whiteSpace: 'nowrap', color: bal === 0 ? '#334155' : isCustomer ? '#0284c7' : '#dc2626' }}>
+                      {fmt.format(Math.abs(bal))}{drCr}
+                    </td>
+                    <td>
+                      <button type="button" className="button secondary small-button" onClick={() => openEditModal(party)}>
+                        <Edit2 size={13} /> Edit
+                      </button>
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+      )}
+
+      {showModal && (
+        <div
+          className="modal-backdrop"
+          style={{ position: 'fixed', inset: 0, background: 'rgba(15,23,42,0.55)', zIndex: 60, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '16px', overflowY: 'auto' }}
+          onClick={() => setShowModal(false)}
+        >
+          <section className="modal-card" role="dialog" aria-modal="true" onClick={(event) => event.stopPropagation()}>
+            <div className="dialog-heading">
+              <div>
+                <p className="eyebrow">{partyType} MASTER</p>
+                <h2 style={{ margin: 0 }}>{editingId ? `Edit ${singularLabel}` : `New ${singularLabel}`}</h2>
+              </div>
+              <button type="button" className="icon-button" aria-label="Close modal" onClick={() => setShowModal(false)}>
+                <X size={16} />
+              </button>
+            </div>
+            {modalError && <div className="error-box" style={{ marginBottom: '12px' }}>{modalError}</div>}
+            <form className="form-grid" onSubmit={(event) => void submitModal(event)}>
+              <label>
+                {singularLabel} Name *
+                <input required value={form.name} onChange={(event) => setForm({ ...form, name: event.target.value })} placeholder={`e.g. Apex ${singularLabel} Pvt Ltd`} />
+              </label>
+              <label>
+                Entity Type
+                <select value={form.entity_type} onChange={(event) => setForm({ ...form, entity_type: event.target.value })}>
+                  {PARTY_ENTITY_OPTIONS.map((opt) => <option key={opt.value} value={opt.value}>{opt.label}</option>)}
+                </select>
+              </label>
+              <label>
+                GST Category
+                <select value={form.gst_category} onChange={(event) => setForm({ ...form, gst_category: event.target.value })}>
+                  {GST_CATEGORY_OPTIONS.map((opt) => <option key={opt.value} value={opt.value}>{opt.label}</option>)}
+                </select>
+              </label>
+              <label>
+                GSTIN / Tax ID
+                <input value={form.tax_id} onChange={(event) => setForm({ ...form, tax_id: event.target.value.toUpperCase() })} placeholder="e.g. 24AABCU9603R1ZM" />
+              </label>
+              <PhoneWithCodeField value={form.phone} fallbackCode={fallbackDial} onChange={(nextPhone) => setForm({ ...form, phone: nextPhone })} />
+              <label>
+                Email
+                <input type="email" value={form.email} onChange={(event) => setForm({ ...form, email: event.target.value })} placeholder="accounts@company.com" />
+              </label>
+              <label>
+                City
+                <input value={form.city} onChange={(event) => setForm({ ...form, city: event.target.value })} placeholder="e.g. Ahmedabad / Toronto" />
+              </label>
+              <label>
+                Postal Code
+                <input value={form.postal_code} onChange={(event) => setForm({ ...form, postal_code: event.target.value })} placeholder="e.g. 380015" />
+              </label>
+              <label className="form-wide">
+                Address
+                <input value={form.address} onChange={(event) => setForm({ ...form, address: event.target.value })} placeholder="Street, industrial estate, landmark" />
+              </label>
+              <div className="dialog-actions form-wide">
+                <button type="button" className="button secondary" onClick={() => setShowModal(false)}>Cancel</button>
+                <button type="submit" className="button primary" disabled={busy}>
+                  {busy ? 'Saving…' : editingId ? `Update ${singularLabel}` : `Save ${singularLabel}`}
+                </button>
+              </div>
+            </form>
+          </section>
+        </div>
+      )}
+    </section>
+  );
 }
 
 export function VoucherForm(props: PanelProps & { module: 'selling' | 'buying' | 'payments' | 'petty_cash' | 'returns' }) {
@@ -597,13 +834,39 @@ export function BuyingPanel(props: PanelProps) {
 }
 
 export function InventoryPanel(props: PanelProps & { module: 'stock' | 'stock_ledger' | 'production' }) {
-  const [items, setItems] = useState<(Item & { available_stock?: string })[]>([]);
+  const emptyItemForm = () => ({
+    sku: '',
+    name: '',
+    category: 'RAW_MATERIAL',
+    unit: 'pcs',
+    hsn_code: '',
+    gst_rate: '18.00',
+    alt_unit: '',
+    alt_unit_factor: '1',
+    purchase_rate: '0.00',
+    selling_rate: '0.00',
+    batch_specs: '',
+  });
+  const [items, setItems] = useState<Item[]>([]);
   const [lots, setLots] = useState<Lot[]>([]);
   const [movements, setMovements] = useState<Record<string, string>[]>([]);
   const [boms, setBoms] = useState<Bom[]>([]);
   const [orders, setOrders] = useState<Record<string, string>[]>([]);
   const [error, setError] = useState('');
-  const [itemForm, setItemForm] = useState({ sku: '', name: '', unit: 'pcs', batch_specs: '' });
+  const [modalError, setModalError] = useState('');
+  const [showItemModal, setShowItemModal] = useState(false);
+  const [editingItemId, setEditingItemId] = useState<number | null>(null);
+  const [itemForm, setItemForm] = useState(emptyItemForm);
+  const [lotsModalItem, setLotsModalItem] = useState<Item | null>(null);
+  const [showTransferModal, setShowTransferModal] = useState(false);
+  const [trfForm, setTrfForm] = useState({
+    from_cost_centre: props.staffLocked ? props.company.default_cost_centre || 'FACTORY' : 'FACTORY',
+    to_cost_centre: 'TRADING',
+    lot_id: '',
+    quantity: '',
+    date: today(),
+    narration: '',
+  });
   const [lotForm, setLotForm] = useState({ item_id: '', lot_number: '', received_date: today(), quantity: '', unit_cost: '', batch_specs: '' });
   const [bomForm, setBomForm] = useState({ code: '', name: '', output_item_id: '', component_id: '', component_quantity: '1' });
   const [bomLines, setBomLines] = useState<{ item_id: string; quantity: string }[]>([]);
@@ -639,17 +902,82 @@ export function InventoryPanel(props: PanelProps & { module: 'stock' | 'stock_le
     void refresh(selectedLotFilter).catch((reason: unknown) => setError(reason instanceof Error ? reason.message : 'Could not load inventory.'));
   }, [props.company.id, props.module, selectedLotFilter]);
 
+  const openNewItemModal = () => {
+    setEditingItemId(null);
+    setModalError('');
+    setItemForm(emptyItemForm());
+    setShowItemModal(true);
+  };
+
+  const openEditItemModal = (item: Item) => {
+    setEditingItemId(item.id);
+    setModalError('');
+    setItemForm({
+      sku: item.sku || '',
+      name: item.name || '',
+      category: item.category || 'RAW_MATERIAL',
+      unit: item.unit || 'pcs',
+      hsn_code: item.hsn_code || '',
+      gst_rate: item.gst_rate ?? '18.00',
+      alt_unit: item.alt_unit || '',
+      alt_unit_factor: item.alt_unit_factor ?? '1',
+      purchase_rate: item.purchase_rate ?? '0.00',
+      selling_rate: item.selling_rate ?? '0.00',
+      batch_specs: item.batch_specs || '',
+    });
+    setShowItemModal(true);
+  };
+
   const selectedBom = boms.find((bom) => String(bom.id) === orderForm.bom_id);
   const submitItem = async (event: FormEvent) => {
     event.preventDefault();
     setBusy(true);
+    setModalError('');
     try {
-      await request(`/companies/${props.company.id}/items/`, { method: 'POST', body: JSON.stringify(itemForm) });
-      setItemForm({ sku: '', name: '', unit: 'pcs', batch_specs: '' });
+      if (editingItemId) {
+        await request(`/companies/${props.company.id}/stock-items/${editingItemId}/`, {
+          method: 'PATCH',
+          body: JSON.stringify(itemForm),
+        });
+        props.onMessage('Stock item updated.');
+      } else {
+        await request(`/companies/${props.company.id}/stock-items/`, {
+          method: 'POST',
+          body: JSON.stringify(itemForm),
+        });
+        props.onMessage('Stock item created.');
+      }
+      setShowItemModal(false);
       await refresh();
-      props.onMessage('Stock item created.');
-    } catch (reason) { setError(reason instanceof Error ? reason.message : 'Could not create stock item.'); }
-    finally { setBusy(false); }
+    } catch (reason) {
+      setModalError(reason instanceof Error ? reason.message : 'Could not save stock item.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const submitTransfer = async (event: FormEvent) => {
+    event.preventDefault();
+    setBusy(true);
+    setModalError('');
+    try {
+      const res = await request<{ number: string; dest_lot: string }>(`/companies/${props.company.id}/stock-transfers/`, {
+        method: 'POST',
+        headers: { 'Idempotency-Key': idemKey },
+        body: JSON.stringify({
+          ...trfForm,
+          lot_id: Number(trfForm.lot_id),
+        }),
+      });
+      setIdemKey(newIdemKey());
+      setShowTransferModal(false);
+      await Promise.all([refresh(), props.onRefresh()]);
+      props.onMessage(`Stock transfer ${res.number} recorded (destination lot ${res.dest_lot}).`);
+    } catch (reason) {
+      setModalError(reason instanceof Error ? reason.message : 'Could not transfer stock.');
+    } finally {
+      setBusy(false);
+    }
   };
   const submitLot = async (event: FormEvent) => {
     event.preventDefault();
@@ -718,29 +1046,141 @@ export function InventoryPanel(props: PanelProps & { module: 'stock' | 'stock_le
   };
 
   const totalValuation = lots.reduce((sum, lot) => sum + Number(lot.available_quantity || 0) * Number(lot.unit_cost || 0), 0);
-  const activeLotsCount = lots.filter((lot) => Number(lot.available_quantity || 0) > 0).length;
+  const lowStockCount = items.filter((it) => it.category !== 'UTILITY' && Number(it.available_stock || 0) <= 5).length;
   const filteredItemsList = items.filter((it) => {
     const q = searchItem.trim().toLowerCase();
-    return !q || `${it.sku} ${it.name} ${it.batch_specs}`.toLowerCase().includes(q);
+    return !q || `${it.sku} ${it.name} ${it.category || ''} ${it.hsn_code || ''} ${it.batch_specs}`.toLowerCase().includes(q);
   });
+  const activeLots = lots.filter((lot) => Number(lot.available_quantity || 0) > 0);
 
   return <section className="panel">
-    <div className="panel-heading"><div><h3>{props.module === 'production' ? 'Factory BOM & order-wise production' : props.module === 'stock_ledger' ? 'Lot-wise stock movement ledger' : 'Stock items & distinct lots'}</h3><p>FIFO lots stay separate; stock changes only when the associated balanced voucher is approved.</p></div><span className="draft-badge">LOT-WISE</span></div>
+    <div className="panel-heading">
+      <div>
+        <h3>{props.module === 'production' ? 'Factory BOM & order-wise production' : props.module === 'stock_ledger' ? 'Lot-wise stock movement ledger' : 'Stock Items & FIFO Inventory Master'}</h3>
+        <p>FIFO lots stay separate; stock changes only when the associated balanced voucher is approved.</p>
+      </div>
+      {props.module === 'stock' ? (
+        <div className="button-row">
+          {props.costCentres.length > 1 && (
+            <button
+              type="button"
+              className="button secondary"
+              onClick={() => {
+                setModalError('');
+                const fromDef = props.staffLocked ? (props.company.default_cost_centre || props.costCentres[0].code) : (props.costCentre === 'ALL' ? (props.costCentres.find((c) => c.code === 'FACTORY')?.code || props.costCentres[0].code) : props.costCentre);
+                const toDef = props.costCentres.find((c) => c.code !== fromDef)?.code || props.costCentres[0].code;
+                setTrfForm({
+                  from_cost_centre: fromDef,
+                  to_cost_centre: toDef,
+                  lot_id: activeLots[0] ? String(activeLots[0].id) : '',
+                  quantity: '',
+                  date: today(),
+                  narration: '',
+                });
+                setShowTransferModal(true);
+              }}
+            >
+              <ArrowLeftRight size={15} /> Transfer Stock (Unit to Unit)
+            </button>
+          )}
+          <button type="button" className="button primary" onClick={openNewItemModal}>
+            <Plus size={15} /> + New Item
+          </button>
+        </div>
+      ) : (
+        <span className="draft-badge">LOT-WISE</span>
+      )}
+    </div>
     {error && <div className="error-box">{error}</div>}
     {props.module === 'stock' && <>
-      <div className="opening-cards" style={{ marginBottom: '16px' }}>
-        <div><strong>Total Stock SKUs</strong><small style={{ fontSize: '16px', fontWeight: 800, color: '#0f172a' }}>{items.length} Products</small><small>Active Company Catalog</small></div>
-        <div><strong>FIFO Inventory Valuation</strong><small style={{ fontSize: '16px', fontWeight: 800, color: '#0284c7' }}>{fmt.format(totalValuation)}</small><small>Lot-wise Sum(Qty × Cost)</small></div>
-        <div><strong>Active FIFO Lots</strong><small style={{ fontSize: '16px', fontWeight: 800, color: '#15803d' }}>{activeLotsCount} Lots In Stock</small><small>Zero-pooling lot tracking</small></div>
+      <div className="opening-cards" style={{ marginBottom: '16px', marginTop: 0 }}>
+        <div><strong>Total SKUs</strong><small style={{ fontSize: '18px', fontWeight: 800, color: '#0f172a' }}>{items.length} Products</small><small>Active Company Catalog</small></div>
+        <div><strong>FIFO Inventory Valuation</strong><small style={{ fontSize: '18px', fontWeight: 800, color: '#0284c7' }}>{fmt.format(totalValuation)}</small><small>Exact Lot Sum(Qty × Cost)</small></div>
+        <div><strong>Low / Out of Stock Alert</strong><small style={{ fontSize: '18px', fontWeight: 800, color: lowStockCount > 0 ? '#dc2626' : '#15803d' }}>{lowStockCount} Item{lowStockCount === 1 ? '' : 's'}</small><small>{lowStockCount > 0 ? 'Stock ≤ 5 units' : 'All stock levels healthy'}</small></div>
       </div>
-      <form className="form-grid" onSubmit={(event) => void submitItem(event)}><h4 className="form-wide">Create Stock Item</h4>
-        <label>SKU<input required value={itemForm.sku} onChange={(event) => setItemForm({ ...itemForm, sku: event.target.value })} /></label>
-        <label>Item name<input required value={itemForm.name} onChange={(event) => setItemForm({ ...itemForm, name: event.target.value })} /></label>
-        <label>Unit<input required value={itemForm.unit} onChange={(event) => setItemForm({ ...itemForm, unit: event.target.value })} /></label>
-        <label>Batch specs<input value={itemForm.batch_specs} onChange={(event) => setItemForm({ ...itemForm, batch_specs: event.target.value })} /></label>
-        <div className="form-actions form-wide"><span>Item master record</span><button className="button primary" disabled={busy}>Save item</button></div>
-      </form>
-      <form className="form-grid" onSubmit={(event) => void submitLot(event)}><h4 className="form-wide">Receive a new, distinct lot</h4>
+
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '10px', flexWrap: 'wrap', gap: '8px' }}>
+        <h4 style={{ margin: 0 }}>Stock Items Master ({filteredItemsList.length})</h4>
+        <div className="audit-search-wrap" style={{ minWidth: '260px' }}>
+          <Search size={14} />
+          <input
+            type="search"
+            className="audit-search-input"
+            placeholder="Search Code, Item Name, HSN..."
+            value={searchItem}
+            onChange={(e) => setSearchItem(e.target.value)}
+          />
+        </div>
+      </div>
+
+      {filteredItemsList.length === 0 ? <PanelEmpty text={items.length === 0 ? 'No stock items yet. Click + New Item to add one.' : 'No stock items match your search.'} /> : (
+        <div className="table-scroll">
+          <table>
+            <thead>
+              <tr>
+                <th>Code</th>
+                <th>Item Name</th>
+                <th>Category</th>
+                <th>Rate (Cost / Sell)</th>
+                <th>Current Stock</th>
+                <th>Stock Value ({props.company.currency})</th>
+                <th>Action</th>
+              </tr>
+            </thead>
+            <tbody>
+              {filteredItemsList.map((item) => {
+                const avail = Number(item.available_stock || 0);
+                const factor = Number(item.alt_unit_factor || 1);
+                const itemVal = Number(item.stock_value || 0);
+                return (
+                  <tr key={item.id}>
+                    <td className="mono">{item.sku}</td>
+                    <td>
+                      <strong>{item.name}</strong>
+                      {(item.hsn_code || item.gst_rate) && (
+                        <div className="muted" style={{ fontSize: '12px' }}>
+                          {item.hsn_code ? `HSN: ${item.hsn_code} · ` : ''}GST {item.gst_rate || '18'}%{item.batch_specs ? ` · ${item.batch_specs}` : ''}
+                        </div>
+                      )}
+                    </td>
+                    <td>
+                      <span className="status info">
+                        {ITEM_CATEGORY_LABELS[item.category || 'RAW_MATERIAL'] || item.category || 'Raw Material'}
+                      </span>
+                    </td>
+                    <td style={{ whiteSpace: 'nowrap' }}>
+                      {fmt.format(Number(item.purchase_rate || 0))} / <strong>{fmt.format(Number(item.selling_rate || 0))}</strong>
+                    </td>
+                    <td style={{ whiteSpace: 'nowrap' }}>
+                      <strong style={{ color: avail <= 5 && item.category !== 'UTILITY' ? '#dc2626' : '#0f172a' }}>
+                        {avail.toFixed(3)} {item.unit}
+                      </strong>
+                      {item.alt_unit && factor > 0 && (
+                        <span className="count-chip" style={{ marginLeft: '6px', padding: '2px 7px', fontSize: '11px' }}>
+                          {(avail * factor).toFixed(2)} {item.alt_unit}
+                        </span>
+                      )}
+                    </td>
+                    <td style={{ fontWeight: 700, whiteSpace: 'nowrap' }}>{fmt.format(itemVal)}</td>
+                    <td>
+                      <div className="button-row" style={{ flexWrap: 'nowrap' }}>
+                        <button type="button" className="button secondary small-button" onClick={() => setLotsModalItem(item)}>
+                          <Layers size={13} /> Lots
+                        </button>
+                        <button type="button" className="button secondary small-button" onClick={() => openEditItemModal(item)}>
+                          <Edit2 size={13} /> Edit
+                        </button>
+                      </div>
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+      )}
+
+      <form className="form-grid" style={{ marginTop: '18px' }} onSubmit={(event) => void submitLot(event)}><h4 className="form-wide">Receive a New, Distinct FIFO Lot</h4>
         <label>Item<select required value={lotForm.item_id} onChange={(event) => setLotForm({ ...lotForm, item_id: event.target.value })}><option value="">Select item</option>{items.map((item) => <option key={item.id} value={item.id}>{item.sku} · {item.name}</option>)}</select></label>
         <label>Lot number<input required value={lotForm.lot_number} onChange={(event) => setLotForm({ ...lotForm, lot_number: event.target.value })} /></label>
         <label>Received date<input type="date" required value={lotForm.received_date} onChange={(event) => setLotForm({ ...lotForm, received_date: event.target.value })} /></label>
@@ -749,11 +1189,6 @@ export function InventoryPanel(props: PanelProps & { module: 'stock' | 'stock_le
         <label>Batch specs<input value={lotForm.batch_specs} onChange={(event) => setLotForm({ ...lotForm, batch_specs: event.target.value })} /></label>
         <div className="form-actions form-wide"><span>Creates balanced inventory / payable draft</span><button className="button primary" disabled={busy}>Create receipt draft</button></div>
       </form>
-      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: '14px', marginBottom: '8px', flexWrap: 'wrap', gap: '8px' }}>
-        <h4 style={{ margin: 0 }}>Items and FIFO Lots ({filteredItemsList.length})</h4>
-        <input type="text" placeholder="Search SKU / item name..." value={searchItem} onChange={(e) => setSearchItem(e.target.value)} style={{ width: '240px' }} />
-      </div>
-      {filteredItemsList.length === 0 ? <PanelEmpty text="No stock items match." /> : <div className="table-scroll"><table><thead><tr><th>SKU</th><th>Item</th><th>Unit</th><th>Total Stock</th><th>Lots Breakdown</th></tr></thead><tbody>{filteredItemsList.map((item) => <tr key={item.id}><td className="mono">{item.sku}</td><td>{item.name}</td><td>{item.unit}</td><td><strong>{item.available_stock ?? '0.000'} {item.unit}</strong></td><td>{lots.filter((lot) => lot.item_id === item.id).map((lot) => `${lot.lot_number} (${lot.available_quantity})`).join(', ') || '—'}</td></tr>)}</tbody></table></div>}
     </>}
     {props.module === 'stock_ledger' && (
       <>
@@ -813,7 +1248,212 @@ export function InventoryPanel(props: PanelProps & { module: 'stock' | 'stock_le
       </form>
       <h4>Factory orders</h4>{orders.length === 0 ? <PanelEmpty text="No production orders yet." /> : <div className="table-scroll"><table><thead><tr><th>Order</th><th>BOM</th><th>Output lot</th><th>Qty</th><th>Status</th></tr></thead><tbody>{orders.map((order) => <tr key={order.id}><td className="mono">{order.order_number}</td><td>{order.bom}</td><td className="mono">{order.output_lot}</td><td>{order.output_quantity}</td><td><span className={`status ${String(order.status || 'draft').toLowerCase()}`}>{order.status}</span></td></tr>)}</tbody></table></div>}
     </>}
-    {props.module === 'stock' && lots.length > 0 && <div className="table-scroll"><table><thead><tr><th>Item</th><th>Lot No.</th><th>Date</th><th>Available Qty</th><th>Unit Cost</th><th>Lot Value</th><th>Batch Specs</th></tr></thead><tbody>{lots.map((lot) => <tr key={lot.id}><td>{lot.item} ({lot.sku})</td><td className="mono">{lot.lot_number}</td><td>{lot.received_date}</td><td>{lot.available_quantity} {lot.unit}</td><td>{lot.unit_cost}</td><td><strong>{fmt.format(Number(lot.available_quantity || 0) * Number(lot.unit_cost || 0))}</strong></td><td>{lot.batch_specs || '—'}</td></tr>)}</tbody></table></div>}
+    {props.module === 'stock' && lots.length > 0 && (
+      <div style={{ marginTop: '18px' }}>
+        <h4>FIFO Lots Register ({lots.length})</h4>
+        <div className="table-scroll">
+          <table>
+            <thead><tr><th>Item</th><th>Lot No.</th><th>Date</th><th>Available Qty</th><th>Unit Cost</th><th>Lot Value</th><th>Batch Specs</th></tr></thead>
+            <tbody>{lots.map((lot) => <tr key={lot.id}><td>{lot.item} ({lot.sku})</td><td className="mono">{lot.lot_number}</td><td>{lot.received_date}</td><td>{lot.available_quantity} {lot.unit}</td><td>{lot.unit_cost}</td><td><strong>{fmt.format(Number(lot.available_quantity || 0) * Number(lot.unit_cost || 0))}</strong></td><td>{lot.batch_specs || '—'}</td></tr>)}</tbody>
+          </table>
+        </div>
+      </div>
+    )}
+
+    {showItemModal && (
+      <div
+        className="modal-backdrop"
+        style={{ position: 'fixed', inset: 0, background: 'rgba(15,23,42,0.55)', zIndex: 60, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '16px', overflowY: 'auto' }}
+        onClick={() => setShowItemModal(false)}
+      >
+        <section className="modal-card" role="dialog" aria-modal="true" onClick={(event) => event.stopPropagation()}>
+          <div className="dialog-heading">
+            <div>
+              <p className="eyebrow">STOCK ITEM MASTER</p>
+              <h2 style={{ margin: 0 }}>{editingItemId ? `Edit Item · ${itemForm.sku}` : 'New Stock Item'}</h2>
+            </div>
+            <button type="button" className="icon-button" aria-label="Close item modal" onClick={() => setShowItemModal(false)}>
+              <X size={16} />
+            </button>
+          </div>
+          {modalError && <div className="error-box" style={{ marginBottom: '12px' }}>{modalError}</div>}
+          <form className="form-grid" onSubmit={(event) => void submitItem(event)}>
+            <label>
+              SKU Code *
+              <input required value={itemForm.sku} onChange={(event) => setItemForm({ ...itemForm, sku: event.target.value })} placeholder="e.g. RM-101" />
+            </label>
+            <label>
+              Item Name *
+              <input required value={itemForm.name} onChange={(event) => setItemForm({ ...itemForm, name: event.target.value })} placeholder="e.g. Stainless Steel Coil" />
+            </label>
+            <label>
+              Category
+              <select value={itemForm.category} onChange={(event) => setItemForm({ ...itemForm, category: event.target.value })}>
+                {ITEM_CATEGORY_OPTIONS.map((opt) => <option key={opt.value} value={opt.value}>{opt.label}</option>)}
+              </select>
+            </label>
+            <label>
+              Primary Unit *
+              <input required value={itemForm.unit} onChange={(event) => setItemForm({ ...itemForm, unit: event.target.value })} placeholder="pcs / kg / ltr" />
+            </label>
+            <label>
+              HSN / SAC Code
+              <input value={itemForm.hsn_code} onChange={(event) => setItemForm({ ...itemForm, hsn_code: event.target.value })} placeholder="e.g. 7219" />
+            </label>
+            <label>
+              GST / Tax Rate (%)
+              <input type="number" min="0" max="100" step="0.01" required value={itemForm.gst_rate} onChange={(event) => setItemForm({ ...itemForm, gst_rate: event.target.value })} />
+            </label>
+            <label>
+              Alternate Unit (Optional)
+              <input value={itemForm.alt_unit} onChange={(event) => setItemForm({ ...itemForm, alt_unit: event.target.value })} placeholder="e.g. Box / Sheet" />
+            </label>
+            <label>
+              Alt Unit Factor (per 1 {itemForm.unit || 'unit'})
+              <input type="number" min="0.0001" step="0.0001" required value={itemForm.alt_unit_factor} onChange={(event) => setItemForm({ ...itemForm, alt_unit_factor: event.target.value })} />
+            </label>
+            <label>
+              Purchase Rate ({props.company.currency})
+              <input type="number" min="0" step="0.01" required value={itemForm.purchase_rate} onChange={(event) => setItemForm({ ...itemForm, purchase_rate: event.target.value })} />
+            </label>
+            <label>
+              Selling Rate ({props.company.currency})
+              <input type="number" min="0" step="0.01" required value={itemForm.selling_rate} onChange={(event) => setItemForm({ ...itemForm, selling_rate: event.target.value })} />
+            </label>
+            <label className="form-wide">
+              Specs / Batch Notes
+              <input value={itemForm.batch_specs} onChange={(event) => setItemForm({ ...itemForm, batch_specs: event.target.value })} placeholder="Grade, thickness, packaging specs" />
+            </label>
+            <div className="dialog-actions form-wide">
+              <button type="button" className="button secondary" onClick={() => setShowItemModal(false)}>Cancel</button>
+              <button type="submit" className="button primary" disabled={busy}>
+                {busy ? 'Saving…' : editingItemId ? 'Update Item' : 'Save Item'}
+              </button>
+            </div>
+          </form>
+        </section>
+      </div>
+    )}
+
+    {lotsModalItem && (
+      <div
+        className="modal-backdrop"
+        style={{ position: 'fixed', inset: 0, background: 'rgba(15,23,42,0.55)', zIndex: 60, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '16px', overflowY: 'auto' }}
+        onClick={() => setLotsModalItem(null)}
+      >
+        <section className="modal-card" role="dialog" aria-modal="true" onClick={(event) => event.stopPropagation()}>
+          <div className="dialog-heading">
+            <div>
+              <p className="eyebrow">FIFO LOTS BREAKDOWN · {lotsModalItem.sku}</p>
+              <h2 style={{ margin: 0 }}>{lotsModalItem.name}</h2>
+            </div>
+            <button type="button" className="icon-button" aria-label="Close lots modal" onClick={() => setLotsModalItem(null)}>
+              <X size={16} />
+            </button>
+          </div>
+          {lots.filter((l) => l.item_id === lotsModalItem.id).length === 0 ? (
+            <PanelEmpty text="No FIFO lots received for this item yet." />
+          ) : (
+            <div className="table-scroll">
+              <table>
+                <thead><tr><th>Lot No.</th><th>Received</th><th>Available</th><th>Unit Cost</th><th>Lot Value</th><th>Specs</th></tr></thead>
+                <tbody>
+                  {lots.filter((l) => l.item_id === lotsModalItem.id).map((lot) => (
+                    <tr key={lot.id}>
+                      <td className="mono">{lot.lot_number}</td>
+                      <td>{lot.received_date}</td>
+                      <td><strong>{lot.available_quantity} {lot.unit}</strong></td>
+                      <td>{fmt.format(Number(lot.unit_cost || 0))}</td>
+                      <td><strong>{fmt.format(Number(lot.available_quantity || 0) * Number(lot.unit_cost || 0))}</strong></td>
+                      <td>{lot.batch_specs || '—'}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+          <div className="dialog-actions">
+            <button type="button" className="button secondary" onClick={() => setLotsModalItem(null)}>Close</button>
+          </div>
+        </section>
+      </div>
+    )}
+
+    {showTransferModal && (
+      <div
+        className="modal-backdrop"
+        style={{ position: 'fixed', inset: 0, background: 'rgba(15,23,42,0.55)', zIndex: 60, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '16px', overflowY: 'auto' }}
+        onClick={() => setShowTransferModal(false)}
+      >
+        <section className="modal-card" role="dialog" aria-modal="true" onClick={(event) => event.stopPropagation()}>
+          <div className="dialog-heading">
+            <div>
+              <p className="eyebrow">INTER-UNIT FIFO TRANSFER</p>
+              <h2 style={{ margin: 0 }}>Transfer Stock (Unit to Unit)</h2>
+            </div>
+            <button type="button" className="icon-button" aria-label="Close transfer modal" onClick={() => setShowTransferModal(false)}>
+              <X size={16} />
+            </button>
+          </div>
+          {modalError && <div className="error-box" style={{ marginBottom: '12px' }}>{modalError}</div>}
+          <form className="form-grid" onSubmit={(event) => void submitTransfer(event)}>
+            <label>
+              From Unit *
+              <select
+                disabled={props.staffLocked}
+                value={trfForm.from_cost_centre}
+                onChange={(event) => {
+                  const nextFrom = event.target.value;
+                  const altTo = trfForm.to_cost_centre === nextFrom
+                    ? (props.costCentres.find((c) => c.code !== nextFrom)?.code || '')
+                    : trfForm.to_cost_centre;
+                  setTrfForm({ ...trfForm, from_cost_centre: nextFrom, to_cost_centre: altTo });
+                }}
+              >
+                {props.costCentres.map((c) => <option key={c.code} value={c.code}>{c.name} ({c.code})</option>)}
+              </select>
+            </label>
+            <label>
+              To Unit *
+              <select required value={trfForm.to_cost_centre} onChange={(event) => setTrfForm({ ...trfForm, to_cost_centre: event.target.value })}>
+                {props.costCentres.filter((c) => c.code !== trfForm.from_cost_centre).map((c) => (
+                  <option key={c.code} value={c.code}>{c.name} ({c.code})</option>
+                ))}
+              </select>
+            </label>
+            <label className="form-wide">
+              Source FIFO Lot *
+              <select required value={trfForm.lot_id} onChange={(event) => setTrfForm({ ...trfForm, lot_id: event.target.value })}>
+                <option value="">Select lot with available stock</option>
+                {activeLots.map((lot) => (
+                  <option key={lot.id} value={lot.id}>
+                    {lot.lot_number} · {lot.item} ({lot.available_quantity} {lot.unit} @ {fmt.format(Number(lot.unit_cost))})
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label>
+              Quantity *
+              <input type="number" min="0.001" step="0.001" required value={trfForm.quantity} onChange={(event) => setTrfForm({ ...trfForm, quantity: event.target.value })} />
+            </label>
+            <label>
+              Transfer Date *
+              <input type="date" required value={trfForm.date} onChange={(event) => setTrfForm({ ...trfForm, date: event.target.value })} />
+            </label>
+            <label className="form-wide">
+              Remarks
+              <input value={trfForm.narration} onChange={(event) => setTrfForm({ ...trfForm, narration: event.target.value })} placeholder="e.g. Dispatched finished stock from Factory to Trading" />
+            </label>
+            <div className="dialog-actions form-wide">
+              <button type="button" className="button secondary" onClick={() => setShowTransferModal(false)}>Cancel</button>
+              <button type="submit" className="button primary" disabled={busy || activeLots.length === 0}>
+                {busy ? 'Transferring…' : 'Submit Stock Transfer'}
+              </button>
+            </div>
+          </form>
+        </section>
+      </div>
+    )}
   </section>;
 }
 

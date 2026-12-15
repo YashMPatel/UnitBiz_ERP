@@ -1,8 +1,8 @@
 :root {
   --font-sans: system-ui, -apple-system, 'Segoe UI', Roboto, 'Helvetica Neue', sans-serif;
   font-family: var(--font-sans);
-  font-size: 14px;
-  line-height: 1.45;
+  font-size: 15px;
+  line-height: 1.5;
   color: #0f172a;
   background: #f8fafc;
   color-scheme: light;
@@ -60,8 +60,9 @@ kbd {
 }
 
 .muted {
-  color: #64748b;
-  font-size: 12.5px;
+  color: #334155;
+  font-size: 13.5px;
+  font-weight: 500;
   line-height: 1.55;
 }
 
@@ -70,8 +71,8 @@ kbd {
 }
 
 .eyebrow {
-  color: #64748b;
-  font-size: 10.5px;
+  color: #334155;
+  font-size: 11.5px;
   font-weight: 800;
   letter-spacing: 0.8px;
   text-transform: uppercase;
@@ -79,7 +80,9 @@ kbd {
 
 .mono {
   font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-  font-size: 12px;
+  font-size: 13.5px;
+  font-weight: 600;
+  color: #0f172a;
 }
 
 /* Brand Mark — TallyBIZ dark-navy to sky-blue gradient */
@@ -1323,8 +1326,9 @@ kbd {
 
 .module-card-copy small {
   display: block;
-  font-size: 11.5px;
-  color: #64748b;
+  font-size: 12.5px;
+  font-weight: 500;
+  color: #334155;
   margin-top: 3px;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -1333,7 +1337,7 @@ kbd {
 
 .module-card-arrow {
   flex-shrink: 0;
-  color: #94a3b8;
+  color: #475569;
 }
 
 .module-card.selected .module-card-arrow,
@@ -1420,8 +1424,8 @@ kbd {
 .workspace-centre {
   display: grid;
   gap: 4px;
-  color: #475569;
-  font-size: 11px;
+  color: #1e293b;
+  font-size: 12px;
   font-weight: 700;
   letter-spacing: 0.4px;
 }
@@ -1430,13 +1434,14 @@ kbd {
 .form-grid select,
 .form-grid input:not([type="checkbox"]) {
   min-width: 150px;
-  min-height: 38px;
-  padding: 8px 11px;
+  min-height: 40px;
+  padding: 8px 12px;
   border: 1px solid #cbd5e1;
   border-radius: 7px;
   background: #ffffff;
   color: #0f172a;
-  font-size: 13px;
+  font-size: 14.5px;
+  font-weight: 500;
   letter-spacing: 0;
 }
 
@@ -1479,14 +1484,15 @@ kbd {
 
 .panel-heading h3 {
   margin: 2px 0 4px;
-  font-size: 16px;
+  font-size: 17px;
   font-weight: 700;
   color: #0f172a;
 }
 
 .panel-heading p {
-  color: #64748b;
-  font-size: 12.5px;
+  color: #334155;
+  font-size: 13.5px;
+  font-weight: 500;
 }
 
 .count-chip,
@@ -1525,12 +1531,12 @@ table {
 }
 
 th {
-  padding: 10px 10px;
+  padding: 11px 10px;
   border-bottom: 1px solid #e2e8f0;
   background: #f1f5f9;
-  color: #475569;
-  font-size: 11px;
-  font-weight: 700;
+  color: #1e293b;
+  font-size: 12px;
+  font-weight: 800;
   text-align: left;
   text-transform: uppercase;
   letter-spacing: 0.4px;
@@ -1538,10 +1544,11 @@ th {
 }
 
 td {
-  padding: 10px 10px;
+  padding: 11px 10px;
   border-bottom: 1px solid #f1f5f9;
-  color: #1e293b;
-  font-size: 12.5px;
+  color: #0f172a;
+  font-size: 14.5px;
+  font-weight: 500;
   vertical-align: middle;
   white-space: normal;
   overflow-wrap: break-word;
@@ -1645,8 +1652,8 @@ tbody tr:last-child td {
 .form-grid label {
   display: grid;
   gap: 6px;
-  color: #475569;
-  font-size: 11.5px;
+  color: #1e293b;
+  font-size: 13px;
   font-weight: 700;
 }
 
@@ -1875,13 +1882,14 @@ tbody tr:last-child td {
 
 .user-card-head strong {
   color: #0f172a;
-  font-size: 13.5px;
+  font-size: 14.5px;
 }
 
 .user-card-head small {
   overflow-wrap: anywhere;
-  color: #64748b;
-  font-size: 11.5px;
+  color: #334155;
+  font-size: 12.5px;
+  font-weight: 500;
 }
 
 .user-avatar {
@@ -2446,42 +2454,72 @@ body,
 }
 
 
-/* === UnitBiz Eye-Comfort All-Day Workspace Theme === */
+/* === UnitBiz Soothing Neutral Matte Eye-Comfort Theme === */
 html, body, #root,
 .app-shell,
+.workspace,
 .workspace-shell,
 .hub-shell,
+.login-page,
+.gateway-page,
 .main-content {
-  background: linear-gradient(180deg, #dce4ee 0%, #e4ebf3 50%, #ebf0f6 100%) !important;
-  color: #0f172a !important;
+  background: linear-gradient(180deg, #e7eaef 0%, #eceff3 55%, #f0f2f6 100%) !important;
+  color: #111827 !important;
   min-height: 100vh;
 }
+.topbar,
+.workspace-bar {
+  background: #f5f7fa !important;
+  border-bottom: 1px solid #d5dbe3 !important;
+}
+.workspace-intro,
+.panel,
 .panel-card,
 .kpi-card,
 .module-card,
 .user-card,
 .modal-card {
-  background: #f9fbfd !important;
-  border: 1px solid #cbd6e4 !important;
-  box-shadow: 0 4px 16px rgba(15, 23, 42, 0.06) !important;
+  background: #f9fafc !important;
+  border: 1px solid #d5dbe3 !important;
+  box-shadow: 0 2px 10px rgba(15, 23, 42, 0.04) !important;
+}
+.module-card:hover,
+.module-card.selected {
+  background: #eff4fa !important;
+  border-color: var(--card-accent, #0284c7) !important;
+}
+.empty-state,
+.table-scroll {
+  background: #fcfcfd !important;
+  border-color: #d5dbe3 !important;
 }
 input, select, textarea {
   background: #ffffff !important;
-  border: 1px solid #b8c6d8 !important;
-  color: #0f172a !important;
+  border: 1px solid #c3cbd6 !important;
+  color: #111827 !important;
+  font-size: 14.5px;
+  font-weight: 500;
+}
+body {
+  font-size: 14.5px;
+  font-weight: 500;
+  color: #111827;
 }
 input:focus, select:focus, textarea:focus {
-  border-color: #1d4ed8 !important;
-  box-shadow: 0 0 0 3px rgba(29, 78, 216, 0.14) !important;
+  border-color: #0284c7 !important;
+  box-shadow: 0 0 0 3px rgba(2, 132, 199, 0.14) !important;
   outline: none !important;
 }
-.table-wrap table thead th,
-table thead th {
-  background: #e6edf5 !important;
+.table-wrap table:not(.ps-table) thead th,
+table:not(.ps-table) thead th {
+  background: #e6ebf1 !important;
   color: #1e293b !important;
-  border-bottom: 1px solid #cbd6e4 !important;
+  border-bottom: 1px solid #cfd7e2 !important;
 }
-.table-wrap table tbody tr:nth-child(even),
-table tbody tr:nth-child(even) {
-  background: #f2f6fa !important;
+.table-wrap table:not(.ps-table) tbody tr:nth-child(even),
+table:not(.ps-table) tbody tr:nth-child(even) {
+  background: #f3f5f8 !important;
+}
+table:not(.ps-table) tbody tr:hover {
+  background: #eaf0f6 !important;
 }

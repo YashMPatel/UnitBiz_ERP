@@ -17,7 +17,13 @@ import {
   BuyingPanel, PaymentsPanel, ReturnsPanel, SellingPanel, TaxCompliancePanel,
 } from './TradePanels';
 import { TreasuryPayrollPanel } from './TreasuryPayrollPanel';
-import type { Company, CompanyDetails, ModuleKey, SessionUser } from './types';
+import type { Company, CompanyDetails, FixedAssetRecord, ModuleKey, SessionUser } from './types';
+
+const ACQUISITION_MODE_LABELS: Record<string, string> = {
+  PURCHASED: 'Direct Purchase (Vendor Bill)',
+  PARTNER_CONTRIBUTION: 'Partner Contribution (In-Kind)',
+  OPENING_BALANCE: 'Opening Balance',
+};
 
 const groups: { title: string; modules: [ModuleKey, string, string, LucideIcon, string][] }[] = [
   { title: 'Priority & Counter Desk', modules: [
@@ -936,7 +942,7 @@ function Workspace(props: {
       {props.module === 'approvals' && <section className="panel"><div className="panel-heading"><div><h3>Pending Maker-Checker Drafts</h3><p>Draft vouchers do not affect account balances until approved.</p></div><span className="count-chip">{props.drafts.length} pending</span></div>
         {props.drafts.length === 0 ? <EmptyState text="No pending drafts are available." /> : <div className="table-scroll"><table><thead><tr><th>Temporary No.</th><th>Date</th><th>Type</th><th>Cost Centre</th><th>Amount</th><th>Narration</th><th>Action</th></tr></thead><tbody>{props.drafts.map((voucher) => <tr key={voucher.id}><td className="mono">{voucher.number}</td><td>{voucher.date}</td><td>{voucher.type}</td><td>{voucher.cost_centre}</td><td>{formatter(props.company.currency).format(Number(voucher.gross || 0))}</td><td>{voucher.narration}</td><td><div className="button-row"><button className="button primary small-button" disabled={busy || activeRole === 'STAFF'} onClick={() => void approve(voucher.id)}>Approve &amp; Post</button><button className="button danger small-button" disabled={busy || activeRole === 'STAFF'} onClick={() => void reject(voucher.id)}>Reject</button></div></td></tr>)}</tbody></table></div>}
       </section>}
-      {(props.module === 'capital' || props.module === 'settings') && <OpeningForm company={props.company} costCentres={props.costCentres} costCentre={props.costCentre} staffLocked={props.staffLocked} onCostCentre={props.onCostCentre} onMessage={props.onMessage} onRefresh={props.onRefresh} />}
+      {props.module === 'capital' && <OpeningForm company={props.company} costCentres={props.costCentres} costCentre={props.costCentre} staffLocked={props.staffLocked} onCostCentre={props.onCostCentre} onMessage={props.onMessage} onRefresh={props.onRefresh} />}
       {props.module === 'ledger' && <LedgerPanel company={props.company} costCentre={props.costCentre} onMessage={props.onMessage} />}
       {props.module === 'petty_cash' && <TreasuryPayrollPanel company={props.company} costCentres={props.costCentres} costCentre={props.costCentre} staffLocked={props.staffLocked} onCostCentre={props.onCostCentre} onMessage={props.onMessage} onRefresh={props.onRefresh} canPay={['ADMIN', 'OWNER', 'ACCOUNTANT', 'CA'].includes(props.company.role || '')} />}
       {props.module === 'selling' && <SellingPanel company={props.company} costCentres={props.costCentres} costCentre={props.costCentre} staffLocked={props.staffLocked} onCostCentre={props.onCostCentre} onMessage={props.onMessage} onRefresh={props.onRefresh} />}
@@ -1210,13 +1216,52 @@ function OpeningForm(props: {
   const [sharePercentage, setSharePercentage] = useState('');
   const [assetName, setAssetName] = useState('');
   const [assetCategory, setAssetCategory] = useState('Machinery');
+  const [assetQty, setAssetQty] = useState('1');
+  const [assetUnitRate, setAssetUnitRate] = useState('');
+  const [assetAcqMode, setAssetAcqMode] = useState<'PURCHASED' | 'PARTNER_CONTRIBUTION' | 'OPENING_BALANCE'>('PURCHASED');
+  const [assetVendor, setAssetVendor] = useState('');
+  const [assetInvoiceRef, setAssetInvoiceRef] = useState('');
   const [depreciationRate, setDepreciationRate] = useState('10');
   const [openingType, setOpeningType] = useState('LOAN_PAYABLE');
   const [reference, setReference] = useState('');
   const [date, setDate] = useState(new Date().toISOString().slice(0, 10));
   const [description, setDescription] = useState('');
-  const [register, setRegister] = useState<{ partners: { id: number; partner_name: string; share_percentage: string }[]; contributions: { id: number; partner_name: string; share_percentage: string; amount: string; voucher: string; voucher_date: string; status: string }[]; assets: { id: number; asset_name: string; category: string; purchase_value: string; depreciation_rate: string; cost_centre: string; voucher: string; status: string }[] }>({ partners: [], contributions: [], assets: [] });
+  const [register, setRegister] = useState<{
+    partners: { id: number; partner_name: string; share_percentage: string }[];
+    contributions: { id: number; partner_name: string; share_percentage: string; amount: string; voucher: string; voucher_date: string; narration?: string; status: string }[];
+    assets: FixedAssetRecord[];
+  }>({ partners: [], contributions: [], assets: [] });
+  const [editEntry, setEditEntry] = useState<
+    | {
+        kind: 'contribution';
+        id: number;
+        voucher: string;
+        name: string;
+        rate: string;
+        amount: string;
+        voucher_date: string;
+        narration: string;
+      }
+    | {
+        kind: 'asset';
+        id: number;
+        voucher: string;
+        name: string;
+        rate: string;
+        quantity: string;
+        unit_rate: string;
+        acquisition_mode: string;
+        vendor_or_source: string;
+        invoice_ref: string;
+        amount: string;
+        voucher_date: string;
+        narration: string;
+      }
+    | null
+  >(null);
+  const [editError, setEditError] = useState('');
   const [saving, setSaving] = useState(false);
+  const isAdmin = ['ADMIN', 'OWNER'].includes(props.company.role || '');
   const [idemKey, setIdemKey] = useState(() => (crypto.randomUUID ? crypto.randomUUID() : `${Date.now()}-${Math.random().toString(36).slice(2)}`));
   const accounts = props.company.accounts;
   const bankAccounts = accounts.filter((account) => account.is_cash_or_bank || ['1000', '1010'].includes(account.code));
@@ -1242,7 +1287,21 @@ function OpeningForm(props: {
       const payload = entryKind === 'contribution'
         ? { ...base, action: 'partner_contribution', partner_name: partnerName, share_percentage: sharePercentage, bank_account: bankCode, capital_account: capitalCode }
         : entryKind === 'asset'
-          ? { ...base, action: 'fixed_asset', asset_name: assetName, category: assetCategory, depreciation_rate: depreciationRate, bank_account: bankCode, asset_account: assetCode, purchase_value: amount }
+          ? {
+              ...base,
+              action: 'fixed_asset',
+              asset_name: assetName,
+              category: assetCategory,
+              quantity: assetQty || '1',
+              unit_rate: assetUnitRate,
+              acquisition_mode: assetAcqMode,
+              vendor_or_source: assetVendor,
+              invoice_ref: assetInvoiceRef,
+              depreciation_rate: depreciationRate,
+              bank_account: bankCode,
+              asset_account: assetCode,
+              purchase_value: amount,
+            }
           : { ...base, action: 'opening_balance', entry_type: openingType, reference, debit_account: debitCode, credit_account: creditCode };
       const result = await request<{ number: string; status: 'POSTED' | 'DRAFT' }>(`/companies/${props.company.id}/capital-register/`, {
         method: 'POST',
@@ -1254,9 +1313,58 @@ function OpeningForm(props: {
         ? `Balanced voucher ${result.number} posted immediately to the unified General Ledger.`
         : `Balanced voucher ${result.number} saved as a draft for approval.`);
       setAmount('');
+      if (entryKind === 'asset') {
+        setAssetName('');
+        setAssetQty('1');
+        setAssetUnitRate('');
+        setAssetVendor('');
+        setAssetInvoiceRef('');
+      }
       await Promise.all([props.onRefresh(), refreshRegister()]);
     } catch (error) { props.onMessage(error instanceof Error ? error.message : 'Could not save opening voucher.'); }
     finally { setSaving(false); }
+  };
+
+  const saveEditEntry = async (event: FormEvent) => {
+    event.preventDefault();
+    if (!editEntry) return;
+    setSaving(true);
+    setEditError('');
+    try {
+      const payload = editEntry.kind === 'contribution'
+        ? {
+            entry_type: 'contribution',
+            partner_name: editEntry.name,
+            share_percentage: editEntry.rate,
+            amount: editEntry.amount,
+            voucher_date: editEntry.voucher_date,
+            narration: editEntry.narration,
+          }
+        : {
+            entry_type: 'asset',
+            asset_name: editEntry.name,
+            depreciation_rate: editEntry.rate,
+            quantity: editEntry.quantity,
+            unit_rate: editEntry.unit_rate,
+            acquisition_mode: editEntry.acquisition_mode,
+            vendor_or_source: editEntry.vendor_or_source,
+            invoice_ref: editEntry.invoice_ref,
+            amount: editEntry.amount,
+            voucher_date: editEntry.voucher_date,
+            narration: editEntry.narration,
+          };
+      const updated = await request<{ voucher: string; amount: string }>(
+        `/companies/${props.company.id}/capital-register/${editEntry.id}/`,
+        { method: 'PATCH', body: JSON.stringify(payload) },
+      );
+      setEditEntry(null);
+      await Promise.all([props.onRefresh(), refreshRegister()]);
+      props.onMessage(`Updated ${updated.voucher} (${formatter(props.company.currency).format(Number(updated.amount || 0))}) and synchronized General Ledger entries.`);
+    } catch (error) {
+      setEditError(error instanceof Error ? error.message : 'Could not update capital register entry.');
+    } finally {
+      setSaving(false);
+    }
   };
   return <section className="panel"><div className="panel-heading"><div><p className="eyebrow">ZERO-BALANCE START</p><h3>Partner capital, fixed assets, loans &amp; opening balances</h3><p>Enter verified balances. Admin entries post immediately; other permitted roles submit balanced drafts for approval.</p></div><div className="balance-start">{formatter(props.company.currency).format(0)}<small>New company opening amount</small></div></div>
     <div className="capital-entry-tabs" role="tablist" aria-label="Capital register entry type">
@@ -1275,7 +1383,24 @@ function OpeningForm(props: {
       {entryKind === 'asset' && <>
         <label>Asset Name<input required value={assetName} onChange={(event) => setAssetName(event.target.value)} placeholder="Machinery, Vehicles, Computers" /></label>
         <label>Asset Category<select value={assetCategory} onChange={(event) => setAssetCategory(event.target.value)}><option>Machinery</option><option>Vehicles</option><option>Computers</option><option>Furniture</option><option>Other</option></select></label>
-        <label>Purchase / Opening Value ({props.company.currency})<input type="number" required min="0.01" step="0.01" value={amount} onChange={(event) => setAmount(event.target.value)} /></label>
+        <label>Quantity<input type="number" min="0.001" step="0.001" required value={assetQty} onChange={(event) => {
+          const nextQty = event.target.value;
+          setAssetQty(nextQty);
+          const q = Number(nextQty);
+          const r = Number(assetUnitRate);
+          if (q > 0 && r > 0) setAmount((q * r).toFixed(2));
+        }} /></label>
+        <label>Unit Cost ({props.company.currency})<input type="number" min="0" step="0.01" value={assetUnitRate} onChange={(event) => {
+          const nextRate = event.target.value;
+          setAssetUnitRate(nextRate);
+          const q = Number(assetQty || '1');
+          const r = Number(nextRate);
+          if (q > 0 && r > 0) setAmount((q * r).toFixed(2));
+        }} placeholder="Auto-calculates total value" /></label>
+        <label>Purchase / Opening Value ({props.company.currency})<input type="number" required min="0.01" step="0.01" value={amount} onChange={(event) => setAmount(event.target.value)} placeholder="Quantity × Unit Cost" /></label>
+        <label>Acquisition Mode<select value={assetAcqMode} onChange={(event) => setAssetAcqMode(event.target.value as 'PURCHASED' | 'PARTNER_CONTRIBUTION' | 'OPENING_BALANCE')}><option value="PURCHASED">Direct Purchase (Vendor Bill)</option><option value="PARTNER_CONTRIBUTION">Partner Contribution (In-Kind)</option><option value="OPENING_BALANCE">Opening Balance</option></select></label>
+        <label>Vendor / Source Name<input value={assetVendor} onChange={(event) => setAssetVendor(event.target.value)} placeholder="e.g. Bharat Heavy Machines or Partner Name" /></label>
+        <label>Invoice / Bill #<input value={assetInvoiceRef} onChange={(event) => setAssetInvoiceRef(event.target.value)} placeholder="e.g. INV-2026-441 / Serial #" /></label>
         <label>Depreciation Rate %<input type="number" min="0" max="100" step="0.01" required value={depreciationRate} onChange={(event) => setDepreciationRate(event.target.value)} /></label>
         <label>Asset Account<select value={assetCode} onChange={(event) => setAssetCode(event.target.value)}>{assetAccounts.map((account) => <option key={account.code} value={account.code}>{account.code} · {account.name}</option>)}</select></label>
         <label>Paid From / Opening Offset Account<select value={bankCode} onChange={(event) => setBankCode(event.target.value)}>{openingOffsetAccounts.map((account) => <option key={account.code} value={account.code}>{account.code} · {account.name}</option>)}</select></label>
@@ -1300,9 +1425,164 @@ function OpeningForm(props: {
       <div className="form-actions"><span className="muted">Balanced double-entry posting · new companies remain at zero until verified entries are submitted.</span><button className="button primary" disabled={saving}>{saving ? 'Saving…' : props.company.role === 'ADMIN' ? 'Post Entry' : 'Submit Draft'}</button></div>
     </form>
     <div className="register-tables">
-      <div><h4>Partner Capital Contributions</h4>{register.contributions.length === 0 ? <p className="muted">No contributions recorded.</p> : <div className="table-scroll"><table><thead><tr><th>Partner</th><th>Share</th><th>Amount</th><th>Date</th><th>Voucher</th><th>Status</th></tr></thead><tbody>{register.contributions.map((row) => <tr key={row.id}><td>{row.partner_name}</td><td>{row.share_percentage}%</td><td>{formatter(props.company.currency).format(Number(row.amount))}</td><td>{row.voucher_date}</td><td className="mono">{row.voucher}</td><td><span className={`status ${row.status.toLowerCase()}`}>{row.status}</span></td></tr>)}</tbody></table></div>}</div>
-      <div><h4>Fixed Assets Register</h4>{register.assets.length === 0 ? <p className="muted">No fixed assets recorded.</p> : <div className="table-scroll"><table><thead><tr><th>Asset</th><th>Category</th><th>Value</th><th>Depreciation</th><th>Cost Centre</th><th>Voucher</th><th>Status</th></tr></thead><tbody>{register.assets.map((asset) => <tr key={asset.id}><td>{asset.asset_name}</td><td>{asset.category}</td><td>{formatter(props.company.currency).format(Number(asset.purchase_value))}</td><td>{asset.depreciation_rate}%</td><td>{asset.cost_centre}</td><td className="mono">{asset.voucher}</td><td><span className={`status ${asset.status.toLowerCase()}`}>{asset.status}</span></td></tr>)}</tbody></table></div>}</div>
+      <div><h4>Partner Capital Contributions</h4>{register.contributions.length === 0 ? <p className="muted">No contributions recorded.</p> : <div className="table-scroll"><table><thead><tr><th>Partner</th><th>Share</th><th>Amount</th><th>Date</th><th>Voucher</th><th>Status</th>{isAdmin && <th>Action</th>}</tr></thead><tbody>{register.contributions.map((row) => <tr key={row.id}><td>{row.partner_name}</td><td>{row.share_percentage}%</td><td><strong>{formatter(props.company.currency).format(Number(row.amount))}</strong></td><td>{row.voucher_date}</td><td className="mono">{row.voucher}</td><td><span className={`status ${row.status.toLowerCase()}`}>{row.status}</span></td>{isAdmin && <td><button type="button" className="button secondary small-button" disabled={row.status === 'REJECTED'} onClick={() => { setEditError(''); setEditEntry({ kind: 'contribution', id: row.id, voucher: row.voucher, name: row.partner_name, rate: row.share_percentage, amount: row.amount, voucher_date: row.voucher_date, narration: row.narration || '' }); }}>Edit</button></td>}</tr>)}</tbody></table></div>}</div>
+      <div><h4>Fixed Assets Register</h4>{register.assets.length === 0 ? <p className="muted">No fixed assets recorded.</p> : <div className="table-scroll"><table><thead><tr><th>Asset</th><th>Category</th><th>Qty &amp; Rate</th><th>Value</th><th>Source / Mode</th><th>Vendor / Bill #</th><th>Depreciation</th><th>Cost Centre</th><th>Voucher</th><th>Status</th>{isAdmin && <th>Action</th>}</tr></thead><tbody>{register.assets.map((asset) => {
+        const qtyNum = Number(asset.quantity || 1);
+        const rateNum = Number(asset.unit_rate || 0) > 0 ? Number(asset.unit_rate) : (qtyNum > 0 ? Number(asset.purchase_value) / qtyNum : Number(asset.purchase_value));
+        const modeLabel = asset.acquisition_mode_label || ACQUISITION_MODE_LABELS[asset.acquisition_mode || 'PURCHASED'] || asset.acquisition_mode || 'Direct Purchase (Vendor Bill)';
+        return <tr key={asset.id}><td>{asset.asset_name}</td><td>{asset.category}</td><td className="mono">{qtyNum} × {formatter(props.company.currency).format(rateNum)}</td><td><strong>{formatter(props.company.currency).format(Number(asset.purchase_value))}</strong></td><td><span className="pill">{modeLabel}</span></td><td>{asset.vendor_or_source || '—'}{asset.invoice_ref ? <div className="muted mono" style={{ fontSize: '0.82rem' }}>{asset.invoice_ref}</div> : null}</td><td>{asset.depreciation_rate}%</td><td>{asset.cost_centre}</td><td className="mono">{asset.voucher}</td><td><span className={`status ${asset.status.toLowerCase()}`}>{asset.status}</span></td>{isAdmin && <td><button type="button" className="button secondary small-button" disabled={asset.status === 'REJECTED'} onClick={() => { setEditError(''); setEditEntry({ kind: 'asset', id: asset.id, voucher: asset.voucher, name: asset.asset_name, rate: asset.depreciation_rate, quantity: String(asset.quantity || '1'), unit_rate: String(Number(asset.unit_rate || 0) > 0 ? asset.unit_rate : rateNum.toFixed(2)), acquisition_mode: asset.acquisition_mode || 'PURCHASED', vendor_or_source: asset.vendor_or_source || '', invoice_ref: asset.invoice_ref || '', amount: asset.purchase_value, voucher_date: asset.voucher_date || new Date().toISOString().slice(0, 10), narration: asset.narration || '' }); }}>Edit</button></td>}</tr>;
+      })}</tbody></table></div>}</div>
     </div>
+    {editEntry && (
+      <div
+        className="modal-backdrop"
+        style={{ position: 'fixed', inset: 0, background: 'rgba(15,23,42,0.55)', zIndex: 60, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '16px', overflowY: 'auto' }}
+        onClick={() => setEditEntry(null)}
+      >
+        <section
+          className="modal-card"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="capital-edit-modal-title"
+          onClick={(event) => event.stopPropagation()}
+        >
+          <div className="dialog-heading">
+            <div>
+              <p className="eyebrow">{editEntry.kind === 'contribution' ? 'EDIT PARTNER CAPITAL' : 'EDIT FIXED ASSET'}</p>
+              <h2 id="capital-edit-modal-title" style={{ margin: 0 }}>{editEntry.voucher}</h2>
+            </div>
+            <button type="button" className="icon-button" aria-label="Close edit dialog" onClick={() => setEditEntry(null)}>
+              <X size={16} />
+            </button>
+          </div>
+          {editError && <div className="error-box" style={{ marginBottom: '12px' }}>{editError}</div>}
+          <form className="form-grid" onSubmit={(event) => void saveEditEntry(event)}>
+            <label>
+              {editEntry.kind === 'contribution' ? 'Partner Name *' : 'Asset Name *'}
+              <input
+                required
+                value={editEntry.name}
+                onChange={(event) => setEditEntry({ ...editEntry, name: event.target.value })}
+              />
+            </label>
+            <label>
+              {editEntry.kind === 'contribution' ? 'Profit / Equity Share % *' : 'Depreciation % *'}
+              <input
+                type="number"
+                min="0"
+                max="100"
+                step="0.01"
+                required
+                value={editEntry.rate}
+                onChange={(event) => setEditEntry({ ...editEntry, rate: event.target.value })}
+              />
+            </label>
+            {editEntry.kind === 'asset' && <>
+              <label>
+                Quantity *
+                <input
+                  type="number"
+                  min="0.001"
+                  step="0.001"
+                  required
+                  value={editEntry.quantity}
+                  onChange={(event) => {
+                    const nextQty = event.target.value;
+                    const q = Number(nextQty);
+                    const r = Number(editEntry.unit_rate);
+                    setEditEntry({
+                      ...editEntry,
+                      quantity: nextQty,
+                      amount: q > 0 && r > 0 ? (q * r).toFixed(2) : editEntry.amount,
+                    });
+                  }}
+                />
+              </label>
+              <label>
+                Unit Cost ({props.company.currency}) *
+                <input
+                  type="number"
+                  min="0"
+                  step="0.01"
+                  required
+                  value={editEntry.unit_rate}
+                  onChange={(event) => {
+                    const nextRate = event.target.value;
+                    const q = Number(editEntry.quantity || '1');
+                    const r = Number(nextRate);
+                    setEditEntry({
+                      ...editEntry,
+                      unit_rate: nextRate,
+                      amount: q > 0 && r > 0 ? (q * r).toFixed(2) : editEntry.amount,
+                    });
+                  }}
+                />
+              </label>
+              <label>
+                Acquisition Mode
+                <select
+                  value={editEntry.acquisition_mode}
+                  onChange={(event) => setEditEntry({ ...editEntry, acquisition_mode: event.target.value })}
+                >
+                  <option value="PURCHASED">Direct Purchase (Vendor Bill)</option>
+                  <option value="PARTNER_CONTRIBUTION">Partner Contribution (In-Kind)</option>
+                  <option value="OPENING_BALANCE">Opening Balance</option>
+                </select>
+              </label>
+              <label>
+                Vendor / Source Name
+                <input
+                  value={editEntry.vendor_or_source}
+                  onChange={(event) => setEditEntry({ ...editEntry, vendor_or_source: event.target.value })}
+                  placeholder="Vendor or Partner Name"
+                />
+              </label>
+              <label>
+                Invoice / Bill #
+                <input
+                  value={editEntry.invoice_ref}
+                  onChange={(event) => setEditEntry({ ...editEntry, invoice_ref: event.target.value })}
+                  placeholder="Bill / Invoice / Serial No."
+                />
+              </label>
+            </>}
+            <label>
+              {editEntry.kind === 'asset' ? `Purchase / Opening Value (${props.company.currency}) *` : `Amount (${props.company.currency}) *`}
+              <input
+                type="number"
+                min="0.01"
+                step="0.01"
+                required
+                value={editEntry.amount}
+                onChange={(event) => setEditEntry({ ...editEntry, amount: event.target.value })}
+              />
+            </label>
+            <label>
+              Voucher Date *
+              <input
+                type="date"
+                required
+                value={editEntry.voucher_date}
+                onChange={(event) => setEditEntry({ ...editEntry, voucher_date: event.target.value })}
+              />
+            </label>
+            <label className="form-wide">
+              Narration *
+              <input
+                required
+                value={editEntry.narration}
+                onChange={(event) => setEditEntry({ ...editEntry, narration: event.target.value })}
+                placeholder="Describe the verified source document"
+              />
+            </label>
+            <div className="dialog-actions form-wide">
+              <button type="button" className="button secondary" onClick={() => setEditEntry(null)}>Cancel</button>
+              <button type="submit" className="button primary" disabled={saving}>{saving ? 'Saving…' : 'Save Changes'}</button>
+            </div>
+          </form>
+        </section>
+      </div>
+    )}
   </section>;
 }
 

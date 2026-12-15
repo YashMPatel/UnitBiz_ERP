@@ -11,7 +11,7 @@ from django.utils.crypto import get_random_string
 from django.utils import timezone
 from django.core.exceptions import PermissionDenied, ValidationError
 from django.db import transaction
-from django.db.models import Sum, Q
+from django.db.models import DecimalField, ExpressionWrapper, F, Q, Sum
 from django.apps import apps
 from django.db.utils import IntegrityError
 from django.http import HttpResponse, JsonResponse
@@ -29,7 +29,7 @@ from .models import (
     Party, PayrollLine, PayrollRun, PendingSignup, ProductionMaterial,
     ProductionOrder, StockMovement, Voucher, VoucherLine, VoucherLotAllocation,
 )
-from .services import can_view_restricted_banks, create_draft, ledger_totals, post_voucher, reject_voucher
+from .services import _check_fiscal_year, can_view_restricted_banks, create_draft, ledger_totals, post_voucher, reject_voucher
 
 MODULE_PERMISSIONS = {
     "approvals", "petty_cash", "selling", "buying", "customers", "suppliers",
@@ -1288,6 +1288,51 @@ def approval_limits(request, company_id):
         return _error(exc if isinstance(exc, (ValidationError, PermissionDenied)) else ValidationError("Approval limits are invalid."))
 
 
+def _parse_fixed_asset_fields(payload, *, existing: FixedAsset | None = None, raw_amount: Decimal = Decimal("0.00")):
+    """Validate and normalize audit-ready fixed asset quantity, unit rate, total value, and source fields."""
+    qty_default = str(existing.quantity) if existing else "1"
+    qty_raw = payload.get("quantity", qty_default)
+    quantity = Decimal(str(qty_raw if qty_raw not in (None, "") else qty_default)).quantize(Decimal("0.001"))
+    if not quantity.is_finite() or quantity <= 0:
+        raise ValidationError("Quantity must be greater than 0.")
+
+    unit_rate_supplied = "unit_rate" in payload and str(payload.get("unit_rate", "")).strip() != ""
+    if unit_rate_supplied:
+        unit_rate = Decimal(str(payload["unit_rate"])).quantize(Decimal("0.01"))
+        if not unit_rate.is_finite() or unit_rate < 0:
+            raise ValidationError("Unit cost must be 0.00 or greater.")
+    elif existing is not None and "amount" not in payload and "purchase_value" not in payload:
+        unit_rate = existing.unit_rate
+    else:
+        unit_rate = None
+
+    amount = raw_amount
+    if not amount.is_finite() or amount < 0:
+        raise ValidationError("Enter a valid positive purchase value.")
+    if amount <= 0:
+        if unit_rate is not None and unit_rate > 0:
+            amount = (quantity * unit_rate).quantize(Decimal("0.01"))
+        elif existing is not None and existing.purchase_value > 0:
+            amount = existing.purchase_value
+        else:
+            raise ValidationError("Enter an amount greater than 0.00.")
+    elif unit_rate is None or unit_rate == 0:
+        unit_rate = (amount / quantity).quantize(Decimal("0.01"))
+
+    mode_default = existing.acquisition_mode if existing else FixedAsset.AcquisitionMode.PURCHASED
+    acq_mode = str(payload.get("acquisition_mode", mode_default)).strip().upper() or mode_default
+    if acq_mode not in FixedAsset.AcquisitionMode.values:
+        raise ValidationError("Invalid acquisition mode for fixed asset.")
+
+    vendor_or_source = str(
+        payload.get("vendor_or_source", existing.vendor_or_source if existing else "")
+    ).strip()[:180]
+    invoice_ref = str(
+        payload.get("invoice_ref", existing.invoice_ref if existing else "")
+    ).strip()[:80]
+    return quantity, unit_rate, amount, acq_mode, vendor_or_source, invoice_ref
+
+
 @api_view(["GET", "POST"])
 @permission_classes([IsAuthenticated])
 @transaction.atomic
@@ -1314,14 +1359,24 @@ def capital_register(request, company_id):
                     "share_percentage": str(row.partner.share_percentage),
                     "amount": str(row.amount), "voucher": row.voucher.number,
                     "voucher_date": row.voucher.voucher_date.isoformat(),
+                    "narration": row.voucher.narration,
                     "status": row.voucher.status,
                 } for row in contributions[:200]],
                 "assets": [{
                     "id": asset.id, "asset_name": asset.asset_name, "category": asset.category,
+                    "quantity": str(asset.quantity),
+                    "unit_rate": str(asset.unit_rate),
                     "purchase_value": str(asset.purchase_value),
                     "depreciation_rate": str(asset.depreciation_rate),
+                    "acquisition_mode": asset.acquisition_mode,
+                    "acquisition_mode_label": asset.get_acquisition_mode_display(),
+                    "vendor_or_source": asset.vendor_or_source,
+                    "invoice_ref": asset.invoice_ref,
                     "cost_centre": asset.cost_centre.code,
-                    "voucher": asset.voucher.number, "status": asset.voucher.status,
+                    "voucher": asset.voucher.number,
+                    "voucher_date": asset.voucher.voucher_date.isoformat(),
+                    "narration": asset.voucher.narration,
+                    "status": asset.voucher.status,
                 } for asset in assets],
             })
 
@@ -1329,8 +1384,9 @@ def capital_register(request, company_id):
         idempotency_ref = payload.get("reference") or request.headers.get("Idempotency-Key") or None
         action = payload.get("action")
         auto_post = membership.role == Membership.Role.ADMIN
-        amount = Decimal(str(payload.get("amount", payload.get("purchase_value", "0"))))
-        if not amount.is_finite() or amount <= 0:
+        raw_amount_val = payload.get("amount", payload.get("purchase_value", "0"))
+        amount = Decimal(str(raw_amount_val if raw_amount_val not in (None, "") else "0")).quantize(Decimal("0.01"))
+        if action != "fixed_asset" and (not amount.is_finite() or amount <= 0):
             raise ValidationError("Enter an amount greater than 0.00.")
         voucher_date = date.fromisoformat(str(payload["voucher_date"]))
         centre = _cost_centre_for(membership, payload.get("cost_centre", "HO"))
@@ -1376,6 +1432,9 @@ def capital_register(request, company_id):
             category = str(payload.get("category", "")).strip()
             if not asset_name or not category:
                 raise ValidationError("Asset name and category are required.")
+            quantity, unit_rate, amount, acq_mode, vendor_or_source, invoice_ref = _parse_fixed_asset_fields(
+                payload, raw_amount=amount
+            )
             depreciation = Decimal(str(payload.get("depreciation_rate", "0")))
             if not depreciation.is_finite() or depreciation < 0 or depreciation > 100:
                 raise ValidationError("Depreciation rate must be between 0 and 100.")
@@ -1390,7 +1449,12 @@ def capital_register(request, company_id):
                     company=company, actor=request.user, voucher_type=Voucher.VoucherType.JOURNAL,
                     voucher_date=voucher_date, cost_centre=centre, narration=narration,
                     reference=idempotency_ref,
-                    metadata={"entry_kind": action, "asset_name": asset_name, "category": category},
+                    metadata={
+                        "entry_kind": action, "asset_name": asset_name, "category": category,
+                        "quantity": str(quantity), "unit_rate": str(unit_rate),
+                        "acquisition_mode": acq_mode, "vendor_or_source": vendor_or_source,
+                        "invoice_ref": invoice_ref,
+                    },
                     gross_amount=amount,
                     lines=[
                         {"account_code": asset_account.code, "debit": str(amount), "credit": "0"},
@@ -1401,8 +1465,11 @@ def capital_register(request, company_id):
                     voucher = post_voucher(voucher_id=voucher.id, actor=request.user)
                 FixedAsset.objects.create(
                     company=company, voucher=voucher, cost_centre=centre,
-                    asset_name=asset_name, category=category, purchase_value=amount,
+                    asset_name=asset_name, category=category,
+                    quantity=quantity, unit_rate=unit_rate, purchase_value=amount,
                     depreciation_rate=depreciation, purchase_date=voucher_date,
+                    acquisition_mode=acq_mode, vendor_or_source=vendor_or_source,
+                    invoice_ref=invoice_ref,
                 )
         elif action == "opening_balance":
             debit = _account(company, str(payload.get("debit_account", "")))
@@ -1471,6 +1538,176 @@ def capital_register(request, company_id):
         return _error(PermissionDenied("You do not have access to this company."))
     except (KeyError, ValueError, InvalidOperation, CompanyPartner.DoesNotExist, ValidationError, PermissionDenied) as exc:
         return _error(exc if isinstance(exc, (ValidationError, PermissionDenied)) else ValidationError("Capital register entry is invalid."))
+
+
+@api_view(["PATCH"])
+@permission_classes([IsAuthenticated])
+@transaction.atomic
+def capital_register_detail(request, company_id, entry_id):
+    try:
+        membership = _membership(request.user, company_id)
+        if membership.role not in {Membership.Role.ADMIN, Membership.Role.OWNER}:
+            raise PermissionDenied("Only Admin or Owner can edit Partner Capital or Fixed Asset entries.")
+        company = Company.objects.select_for_update().get(pk=membership.company_id)
+        payload = _json(request)
+        entry_type = str(payload.get("entry_type", "")).strip().lower()
+        if entry_type in {"contribution", "partner_contribution"}:
+            normalized_type = "contribution"
+            contrib = CapitalContribution.objects.select_for_update().select_related("partner", "voucher").get(
+                pk=entry_id, partner__company=company
+            )
+            voucher = Voucher.objects.select_for_update().get(pk=contrib.voucher_id)
+        elif entry_type in {"asset", "fixed_asset"}:
+            normalized_type = "asset"
+            asset = FixedAsset.objects.select_for_update().select_related("voucher").get(
+                pk=entry_id, company=company
+            )
+            voucher = Voucher.objects.select_for_update().get(pk=asset.voucher_id)
+        else:
+            raise ValidationError("Specify entry_type as contribution or asset.")
+
+        if voucher.status == Voucher.Status.REJECTED:
+            raise ValidationError("Rejected vouchers cannot be edited.")
+        raw_amount_val = payload.get("amount", payload.get("purchase_value", "0"))
+        amount = Decimal(str(raw_amount_val if raw_amount_val not in (None, "") else "0")).quantize(Decimal("0.01"))
+        if normalized_type == "asset":
+            quantity, unit_rate, amount, acq_mode, vendor_or_source, invoice_ref = _parse_fixed_asset_fields(
+                payload, existing=asset, raw_amount=amount
+            )
+        elif not amount.is_finite() or amount <= 0:
+            raise ValidationError("Enter an amount greater than 0.00.")
+        voucher_date = date.fromisoformat(str(payload.get("voucher_date") or voucher.voucher_date.isoformat()))
+        _check_fiscal_year(company, voucher.voucher_date)
+        _check_fiscal_year(company, voucher_date)
+        narration = str(payload.get("narration", voucher.narration)).strip()
+        if not narration:
+            raise ValidationError("Voucher narration is required.")
+
+        lines = list(voucher.lines.select_for_update().select_related("account").order_by("id"))
+        debit_lines = [ln for ln in lines if ln.debit > 0]
+        credit_lines = [ln for ln in lines if ln.credit > 0]
+        if len(debit_lines) != 1 or len(credit_lines) != 1:
+            raise ValidationError("Only standard two-line vouchers can be edited here.")
+        debit_line, credit_line = debit_lines[0], credit_lines[0]
+
+        if voucher.status == Voucher.Status.POSTED and credit_line.account.is_cash_or_bank:
+            totals = GLEntry.objects.filter(company=company, account=credit_line.account).aggregate(
+                debit=Sum("debit"), credit=Sum("credit")
+            )
+            current_bal = (totals["debit"] or Decimal("0.00")) - (totals["credit"] or Decimal("0.00"))
+            available_before_entry = current_bal + credit_line.credit
+            if available_before_entry < amount:
+                raise ValidationError(
+                    f"Insufficient live {credit_line.account.name} balance ({available_before_entry}) for {amount}."
+                )
+
+        if normalized_type == "contribution":
+            partner_name = str(payload.get("partner_name", contrib.partner.partner_name)).strip()
+            if not partner_name:
+                raise ValidationError("Partner name is required.")
+            share = Decimal(str(payload.get("share_percentage", contrib.partner.share_percentage)))
+            if not share.is_finite() or share < 0 or share > 100:
+                raise ValidationError("Profit / equity share must be between 0 and 100.")
+            partner = contrib.partner
+            if partner.partner_name != partner_name:
+                existing = CompanyPartner.objects.filter(company=company, partner_name=partner_name).first()
+                if existing:
+                    partner = existing
+                elif partner.contributions.count() <= 1:
+                    partner.partner_name = partner_name
+                    partner.save(update_fields=["partner_name"])
+                else:
+                    partner = CompanyPartner.objects.create(
+                        company=company, partner_name=partner_name, share_percentage=share
+                    )
+            if partner.share_percentage != share:
+                partner.share_percentage = share
+                partner.save(update_fields=["share_percentage"])
+            contrib.partner = partner
+            contrib.amount = amount
+            contrib.save(update_fields=["partner", "amount"])
+            voucher.metadata = {**(voucher.metadata or {}), "partner": partner.partner_name}
+        else:
+            asset_name = str(payload.get("asset_name", asset.asset_name)).strip()
+            if not asset_name:
+                raise ValidationError("Asset name is required.")
+            depreciation = Decimal(str(payload.get("depreciation_rate", asset.depreciation_rate)))
+            if not depreciation.is_finite() or depreciation < 0 or depreciation > 100:
+                raise ValidationError("Depreciation rate must be between 0 and 100.")
+            asset.asset_name = asset_name
+            asset.depreciation_rate = depreciation
+            asset.quantity = quantity
+            asset.unit_rate = unit_rate
+            asset.purchase_value = amount
+            asset.purchase_date = voucher_date
+            asset.acquisition_mode = acq_mode
+            asset.vendor_or_source = vendor_or_source
+            asset.invoice_ref = invoice_ref
+            update_asset_fields = [
+                "asset_name", "depreciation_rate", "quantity", "unit_rate",
+                "purchase_value", "purchase_date", "acquisition_mode",
+                "vendor_or_source", "invoice_ref",
+            ]
+            if "category" in payload and str(payload["category"]).strip():
+                asset.category = str(payload["category"]).strip()
+                update_asset_fields.append("category")
+            asset.save(update_fields=update_asset_fields)
+            voucher.metadata = {
+                **(voucher.metadata or {}),
+                "asset_name": asset_name,
+                "category": asset.category,
+                "quantity": str(quantity),
+                "unit_rate": str(unit_rate),
+                "acquisition_mode": acq_mode,
+                "vendor_or_source": vendor_or_source,
+                "invoice_ref": invoice_ref,
+            }
+
+        voucher.voucher_date = voucher_date
+        voucher.narration = narration
+        voucher.gross_amount = amount
+        voucher.save(update_fields=["voucher_date", "narration", "gross_amount", "metadata"])
+
+        debit_line.debit = amount
+        debit_line.save(update_fields=["debit"])
+        credit_line.credit = amount
+        credit_line.save(update_fields=["credit"])
+        if sum((ln.debit for ln in (debit_line, credit_line)), Decimal("0.00")) != sum(
+            (ln.credit for ln in (debit_line, credit_line)), Decimal("0.00")
+        ):
+            raise ValidationError("Updated voucher lines failed Dr == Cr check.")
+
+        if voucher.status == Voucher.Status.POSTED:
+            for ln in (debit_line, credit_line):
+                gl = GLEntry.objects.select_for_update().get(line=ln)
+                gl.debit = ln.debit
+                gl.credit = ln.credit
+                gl.save(update_fields=["debit", "credit"])
+
+        AuditLog.objects.create(
+            company=company, actor=request.user, action="CAPITAL_ENTRY_UPDATED",
+            entity_type="Voucher", entity_id=str(voucher.pk),
+            details={
+                "number": voucher.number,
+                "entry_type": normalized_type,
+                "amount": str(amount),
+                "voucher_date": voucher_date.isoformat(),
+            },
+        )
+        return JsonResponse({
+            "id": entry_id,
+            "entry_type": normalized_type,
+            "voucher": voucher.number,
+            "amount": str(amount),
+            "voucher_date": voucher_date.isoformat(),
+            "narration": voucher.narration,
+        })
+    except Membership.DoesNotExist:
+        return _error(PermissionDenied("You do not have access to this company."))
+    except (CapitalContribution.DoesNotExist, FixedAsset.DoesNotExist):
+        return _error(ValidationError("Capital or fixed asset entry not found in this company."))
+    except (KeyError, ValueError, InvalidOperation, ValidationError, PermissionDenied) as exc:
+        return _error(exc if isinstance(exc, (ValidationError, PermissionDenied)) else ValidationError(str(exc)))
 
 
 @api_view(["GET", "POST"])
@@ -2259,6 +2496,60 @@ def bank_reconciliation(request, company_id):
         return _error(exc if isinstance(exc, (ValidationError, PermissionDenied)) else ValidationError("Reconciliation details are invalid."))
 
 
+def _serialize_item(item, available_stock=None, stock_value=None):
+    avail = available_stock if available_stock is not None else getattr(item, "available_stock", None)
+    val = stock_value if stock_value is not None else getattr(item, "stock_value", None)
+    return {
+        "id": item.id,
+        "sku": item.sku,
+        "name": item.name,
+        "category": item.category,
+        "unit": item.unit,
+        "alt_unit": item.alt_unit,
+        "alt_unit_factor": str(item.alt_unit_factor),
+        "hsn_code": item.hsn_code,
+        "gst_rate": str(item.gst_rate),
+        "purchase_rate": str(item.purchase_rate),
+        "selling_rate": str(item.selling_rate),
+        "batch_specs": item.batch_specs,
+        "available_stock": str(avail or Decimal("0.000")),
+        "stock_value": str((val or Decimal("0.00")).quantize(Decimal("0.01"))),
+    }
+
+
+def _parse_item_fields(payload, existing=None):
+    sku = str(payload.get("sku", payload.get("code", existing.sku if existing else ""))).strip()
+    name = str(payload.get("name", existing.name if existing else "")).strip()
+    if not sku or not name:
+        raise ValidationError("Provide a unique SKU and item name.")
+    unit = str(payload.get("unit", existing.unit if existing else "pcs")).strip() or "pcs"
+    category = str(payload.get("category", existing.category if existing else InventoryItem.Category.RAW_MATERIAL)).strip().upper()
+    if category not in InventoryItem.Category.values:
+        raise ValidationError("Select a valid stock category.")
+    hsn_code = str(payload.get("hsn_code", existing.hsn_code if existing else "")).strip()
+    alt_unit = str(payload.get("alt_unit", existing.alt_unit if existing else "")).strip()
+    batch_specs = str(payload.get("batch_specs", payload.get("specs", existing.batch_specs if existing else ""))).strip()
+    try:
+        gst_rate = Decimal(str(payload.get("gst_rate", existing.gst_rate if existing else "18.00"))).quantize(Decimal("0.01"))
+        alt_unit_factor = Decimal(str(payload.get("alt_unit_factor", existing.alt_unit_factor if existing else "1.0000") or "1")).quantize(Decimal("0.0001"))
+        purchase_rate = Decimal(str(payload.get("purchase_rate", existing.purchase_rate if existing else "0.00") or "0")).quantize(Decimal("0.01"))
+        selling_rate = Decimal(str(payload.get("selling_rate", existing.selling_rate if existing else "0.00") or "0")).quantize(Decimal("0.01"))
+    except (ValueError, TypeError, InvalidOperation) as exc:
+        raise ValidationError("GST rate, conversion factor, and prices must be valid numbers.") from exc
+    if not gst_rate.is_finite() or gst_rate < 0 or gst_rate > 100:
+        raise ValidationError("GST rate must be between 0 and 100.")
+    if not alt_unit_factor.is_finite() or alt_unit_factor <= 0:
+        raise ValidationError("Alternate unit conversion factor must be greater than 0.")
+    if not purchase_rate.is_finite() or purchase_rate < 0 or not selling_rate.is_finite() or selling_rate < 0:
+        raise ValidationError("Purchase and selling rates cannot be negative.")
+    return {
+        "sku": sku, "name": name, "category": category, "unit": unit,
+        "alt_unit": alt_unit, "alt_unit_factor": alt_unit_factor, "hsn_code": hsn_code,
+        "gst_rate": gst_rate, "purchase_rate": purchase_rate, "selling_rate": selling_rate,
+        "batch_specs": batch_specs,
+    }
+
+
 @api_view(["GET", "POST"])
 @permission_classes([IsAuthenticated])
 def inventory_items(request, company_id):
@@ -2267,31 +2558,202 @@ def inventory_items(request, company_id):
         if request.method == "GET":
             if not any(_has_module_access(membership, module) for module in ("stock", "selling", "returns", "buying", "production")):
                 return _error(PermissionDenied("Your role does not have inventory access."))
-            items = InventoryItem.objects.filter(company=membership.company).annotate(
-                available_stock=Sum("lots__available_quantity")
+            lot_val_expr = ExpressionWrapper(
+                F("lots__available_quantity") * F("lots__unit_cost"),
+                output_field=DecimalField(max_digits=20, decimal_places=4),
             )
-            return JsonResponse([{
-                "id": item.id, "sku": item.sku, "name": item.name,
-                "unit": item.unit, "batch_specs": item.batch_specs,
-                "available_stock": str(item.available_stock or Decimal("0.000")),
-            } for item in items.order_by("sku")], safe=False)
+            items = InventoryItem.objects.filter(company=membership.company).annotate(
+                available_stock=Sum("lots__available_quantity"),
+                stock_value=Sum(lot_val_expr),
+            )
+            return JsonResponse([_serialize_item(item) for item in items.order_by("sku")], safe=False)
         if not _has_module_access(membership, "stock"):
             return _error(PermissionDenied("Your role does not have Stock access."))
         payload = _json(request)
+        fields = _parse_item_fields(payload)
+        if InventoryItem.objects.filter(company=membership.company, sku=fields["sku"]).exists():
+            raise ValidationError("That SKU code already exists in this company.")
         item = InventoryItem.objects.create(
-            company=membership.company, sku=str(payload["sku"]).strip(),
-            name=str(payload["name"]).strip(), unit=str(payload.get("unit", "pcs")).strip(),
-            batch_specs=str(payload.get("batch_specs", "")).strip(), created_by=request.user,
+            company=membership.company, created_by=request.user, **fields,
         )
         AuditLog.objects.create(
             company=membership.company, actor=request.user, action="STOCK_ITEM_CREATED",
-            entity_type="InventoryItem", entity_id=str(item.pk), details={"sku": item.sku},
+            entity_type="InventoryItem", entity_id=str(item.pk), details={"sku": item.sku, "name": item.name},
         )
-        return JsonResponse({"id": item.id, "sku": item.sku, "name": item.name}, status=201)
-    except Membership.DoesNotExist as exc:
+        return JsonResponse(_serialize_item(item, Decimal("0.000"), Decimal("0.00")), status=201)
+    except Membership.DoesNotExist:
         return _error(PermissionDenied("You do not have access to this company."))
-    except (KeyError, ValueError, ValidationError) as exc:
-        return _error(ValidationError("Provide a unique SKU and item name."))
+    except (IntegrityError, KeyError, ValueError, InvalidOperation, ValidationError, PermissionDenied) as exc:
+        return _error(exc if isinstance(exc, (ValidationError, PermissionDenied)) else ValidationError("Provide a unique SKU and valid item details."))
+
+
+@api_view(["PATCH"])
+@permission_classes([IsAuthenticated])
+def inventory_item_detail(request, company_id, item_id):
+    try:
+        membership = _membership(request.user, company_id)
+        if not _has_module_access(membership, "stock"):
+            return _error(PermissionDenied("Your role does not have Stock access."))
+        item = InventoryItem.objects.get(company=membership.company, pk=item_id)
+        payload = _json(request)
+        fields = _parse_item_fields(payload, existing=item)
+        if InventoryItem.objects.filter(company=membership.company, sku=fields["sku"]).exclude(pk=item.pk).exists():
+            raise ValidationError("Another stock item already uses that SKU code.")
+        for key, value in fields.items():
+            setattr(item, key, value)
+        item.save()
+        agg = InventoryLot.objects.filter(company=membership.company, item=item).aggregate(
+            avail=Sum("available_quantity"),
+            val=Sum(ExpressionWrapper(F("available_quantity") * F("unit_cost"), output_field=DecimalField(max_digits=20, decimal_places=4))),
+        )
+        AuditLog.objects.create(
+            company=membership.company, actor=request.user, action="STOCK_ITEM_UPDATED",
+            entity_type="InventoryItem", entity_id=str(item.pk), details={"sku": item.sku, "name": item.name},
+        )
+        return JsonResponse(_serialize_item(item, agg["avail"] or Decimal("0.000"), agg["val"] or Decimal("0.00")))
+    except Membership.DoesNotExist:
+        return _error(PermissionDenied("You do not have access to this company."))
+    except InventoryItem.DoesNotExist:
+        return _error(ValidationError("Stock item was not found in this company."))
+    except (IntegrityError, KeyError, ValueError, InvalidOperation, ValidationError, PermissionDenied) as exc:
+        return _error(exc if isinstance(exc, (ValidationError, PermissionDenied)) else ValidationError("Invalid stock item details."))
+
+
+@api_view(["GET", "POST"])
+@permission_classes([IsAuthenticated])
+def stock_transfers(request, company_id):
+    try:
+        membership = _membership(request.user, company_id)
+        if not (_has_module_access(membership, "stock") or _has_module_access(membership, "stock_ledger")):
+            return _error(PermissionDenied("Your role does not have Stock transfer access."))
+        company = membership.company
+        if request.method == "GET":
+            qs = Voucher.objects.filter(
+                company=company, voucher_type="INV", metadata__entry_kind="stock_transfer"
+            ).select_related("cost_centre").order_by("-voucher_date", "-id")
+            return JsonResponse([{
+                "id": v.id,
+                "number": v.number,
+                "date": v.voucher_date.isoformat(),
+                "status": v.status,
+                "from_cost_centre": (v.metadata or {}).get("from_cost_centre", ""),
+                "to_cost_centre": (v.metadata or {}).get("to_cost_centre", v.cost_centre.code),
+                "source_lot": (v.metadata or {}).get("source_lot", ""),
+                "dest_lot": (v.metadata or {}).get("dest_lot", ""),
+                "quantity": (v.metadata or {}).get("transfer_quantity", ""),
+                "narration": v.narration,
+            } for v in qs[:100]], safe=False)
+
+        if not _has_module_access(membership, "stock"):
+            return _error(PermissionDenied("Your role does not have Stock access."))
+        payload = _json(request)
+        from_code = str(payload.get("from_cost_centre", "")).strip()
+        to_code = str(payload.get("to_cost_centre", "")).strip()
+        from_cc = _cost_centre_for(membership, from_code)
+        to_cc = CostCentre.objects.get(company=company, code=to_code)
+        if from_cc.pk == to_cc.pk:
+            raise ValidationError("From Unit and To Unit must be different.")
+        lot = InventoryLot.objects.get(company=company, pk=payload["lot_id"])
+        qty = Decimal(str(payload.get("quantity", "0"))).quantize(Decimal("0.001"))
+        if not qty.is_finite() or qty <= 0:
+            raise ValidationError("Transfer quantity must be greater than 0.")
+        if lot.available_quantity < qty:
+            raise ValidationError(f"Lot {lot.lot_number} only has {lot.available_quantity} available.")
+        transfer_date = date.fromisoformat(str(payload.get("date") or date.today().isoformat()))
+        val = max((qty * lot.unit_cost).quantize(Decimal("0.01")), Decimal("0.01"))
+        narration = str(payload.get("narration", "")).strip() or f"Unit Stock Transfer {lot.lot_number}: {from_cc.code} → {to_cc.code}"
+        idem_ref = payload.get("reference") or request.headers.get("Idempotency-Key") or None
+        with transaction.atomic():
+            base_dest = f"{lot.lot_number}-{to_cc.code}"[:34]
+            dest_lot_num = base_dest
+            suffix = 1
+            while InventoryLot.objects.filter(company=company, lot_number=dest_lot_num).exists():
+                suffix += 1
+                dest_lot_num = f"{base_dest}-{suffix}"[:40]
+            dest_lot = InventoryLot.objects.create(
+                company=company, item=lot.item, lot_number=dest_lot_num,
+                received_date=transfer_date, available_quantity=Decimal("0.000"),
+                unit_cost=lot.unit_cost,
+                batch_specs=f"Transferred from {from_cc.code} ({lot.lot_number})",
+                created_by=request.user,
+            )
+            voucher = create_draft(
+                company=company, actor=request.user, voucher_type="INV",
+                voucher_date=transfer_date, cost_centre=to_cc, narration=narration,
+                reference=idem_ref, gross_amount=val, base_amount=val,
+                metadata={
+                    "entry_kind": "stock_transfer",
+                    "from_cost_centre": from_cc.code,
+                    "to_cost_centre": to_cc.code,
+                    "source_lot": lot.lot_number,
+                    "dest_lot": dest_lot.lot_number,
+                    "transfer_quantity": str(qty),
+                },
+                lines=[
+                    {"account_code": "1200", "debit": str(val), "credit": "0", "description": f"Stock received in {to_cc.name}"},
+                    {"account_code": "1200", "debit": "0", "credit": str(val), "description": f"Stock moved from {from_cc.name}"},
+                ],
+                lot_allocations=[
+                    {"lot_id": lot.id, "quantity": str(qty), "direction": "OUT"},
+                    {"lot_id": dest_lot.id, "quantity": str(qty), "direction": "IN"},
+                ],
+            )
+            if membership.role == Membership.Role.ADMIN:
+                voucher = post_voucher(voucher_id=voucher.id, actor=request.user)
+        return JsonResponse({"id": voucher.id, "number": voucher.number, "status": voucher.status, "dest_lot": dest_lot.lot_number}, status=201)
+    except Membership.DoesNotExist:
+        return _error(PermissionDenied("You do not have access to this company."))
+    except (CostCentre.DoesNotExist, InventoryLot.DoesNotExist):
+        return _error(ValidationError("Select valid company units and stock lot."))
+    except (KeyError, ValueError, InvalidOperation, ValidationError, PermissionDenied) as exc:
+        return _error(exc if isinstance(exc, (ValidationError, PermissionDenied)) else ValidationError(str(exc)))
+
+
+def _serialize_party(party, outstanding=Decimal("0.00")):
+    return {
+        "id": party.id,
+        "party_type": party.party_type,
+        "entity_type": party.entity_type,
+        "gst_category": party.gst_category,
+        "name": party.name,
+        "email": party.email,
+        "phone": party.phone,
+        "tax_id": party.tax_id,
+        "city": party.city,
+        "postal_code": party.postal_code,
+        "address": party.address,
+        "outstanding_balance": str(outstanding.quantize(Decimal("0.01"))),
+    }
+
+
+def _parse_party_fields(payload, existing=None):
+    name = str(payload.get("name", existing.name if existing else "")).strip()
+    if not name:
+        raise ValidationError("Party name is required.")
+    email = str(payload.get("email", existing.email if existing else "")).strip()
+    if email:
+        try:
+            validate_email(email)
+        except ValidationError as exc:
+            raise ValidationError("Enter a valid email address.") from exc
+    phone = _validate_phone(payload.get("phone", existing.phone if existing else ""))
+    entity_type = str(payload.get("entity_type", existing.entity_type if existing else Party.EntityType.INDIVIDUAL)).strip().upper()
+    if entity_type not in Party.EntityType.values:
+        raise ValidationError("Select B2B, Proprietorship, or Individual party type.")
+    gst_category = str(payload.get("gst_category", existing.gst_category if existing else Party.GstCategory.UNREGISTERED)).strip().upper()
+    if gst_category not in Party.GstCategory.values:
+        raise ValidationError("Select a valid GST category.")
+    return {
+        "name": name,
+        "email": email,
+        "phone": phone,
+        "tax_id": str(payload.get("tax_id", existing.tax_id if existing else "")).strip(),
+        "entity_type": entity_type,
+        "gst_category": gst_category,
+        "city": str(payload.get("city", existing.city if existing else "")).strip(),
+        "postal_code": str(payload.get("postal_code", existing.postal_code if existing else "")).strip(),
+        "address": str(payload.get("address", existing.address if existing else "")).strip(),
+    }
 
 
 @api_view(["GET", "POST"])
@@ -2314,31 +2776,88 @@ def parties(request, company_id):
             else:
                 allowed_types = [kind for kind, module in party_module.items() if _has_module_access(membership, module)]
                 rows = rows.filter(party_type__in=allowed_types)
-            return JsonResponse([{
-                "id": party.id, "party_type": party.party_type, "name": party.name,
-                "email": party.email, "phone": party.phone, "tax_id": party.tax_id,
-            } for party in rows], safe=False)
+            party_list = list(rows)
+            bal_map = {}
+            if party_list:
+                gl_rows = GLEntry.objects.filter(
+                    company=membership.company,
+                    voucher__party_id__in=[p.id for p in party_list],
+                    account__code__regex=r"^(1100|2100|1400)",
+                ).values("voucher__party_id", "voucher__party__party_type", "account__code").annotate(
+                    debit=Sum("debit"), credit=Sum("credit")
+                )
+                for row in gl_rows:
+                    pid = row["voucher__party_id"]
+                    p_kind = row["voucher__party__party_type"]
+                    d = row["debit"] or Decimal("0.00")
+                    c = row["credit"] or Decimal("0.00")
+                    acc_code = row["account__code"]
+                    if p_kind == Party.PartyType.CUSTOMER and acc_code.startswith("1100"):
+                        bal_map[pid] = bal_map.get(pid, Decimal("0.00")) + (d - c)
+                    elif p_kind == Party.PartyType.SUPPLIER and acc_code.startswith("2100"):
+                        bal_map[pid] = bal_map.get(pid, Decimal("0.00")) + (c - d)
+                    elif p_kind == Party.PartyType.WORKER and acc_code.startswith("1400"):
+                        bal_map[pid] = bal_map.get(pid, Decimal("0.00")) + (d - c)
+            return JsonResponse([
+                _serialize_party(party, bal_map.get(party.id, Decimal("0.00")))
+                for party in party_list
+            ], safe=False)
         payload = _json(request)
         party_type = payload.get("party_type")
         if party_type not in Party.PartyType.values:
             raise ValidationError("Select Customer, Supplier, or Staff / Worker.")
         if not _has_module_access(membership, party_module[party_type]):
             return _error(PermissionDenied("Your role does not have access to this party directory."))
+        fields = _parse_party_fields(payload)
+        if Party.objects.filter(company=membership.company, party_type=party_type, name__iexact=fields["name"]).exists():
+            raise ValidationError(f"{fields['name']} already exists in this directory.")
         party = Party.objects.create(
-            company=membership.company, party_type=party_type,
-            name=str(payload["name"]).strip(), email=str(payload.get("email", "")).strip(),
-            phone=_validate_phone(payload.get("phone", "")), tax_id=str(payload.get("tax_id", "")).strip(),
-            created_by=request.user,
+            company=membership.company, party_type=party_type, created_by=request.user, **fields,
         )
         AuditLog.objects.create(
             company=membership.company, actor=request.user, action="PARTY_CREATED",
             entity_type="Party", entity_id=str(party.pk), details={"type": party.party_type, "name": party.name},
         )
-        return JsonResponse({"id": party.id, "name": party.name, "party_type": party.party_type}, status=201)
-    except Membership.DoesNotExist as exc:
+        return JsonResponse(_serialize_party(party), status=201)
+    except Membership.DoesNotExist:
         return _error(PermissionDenied("You do not have access to this company."))
-    except (KeyError, ValueError, ValidationError) as exc:
-        return _error(exc if isinstance(exc, ValidationError) else ValidationError("Party details are incomplete."))
+    except (IntegrityError, KeyError, ValueError, ValidationError, PermissionDenied) as exc:
+        return _error(exc if isinstance(exc, (ValidationError, PermissionDenied)) else ValidationError("Party details are incomplete."))
+
+
+@api_view(["PATCH"])
+@permission_classes([IsAuthenticated])
+def party_detail(request, company_id, party_id):
+    try:
+        membership = _membership(request.user, company_id)
+        party_module = {
+            Party.PartyType.CUSTOMER: "customers",
+            Party.PartyType.SUPPLIER: "suppliers",
+            Party.PartyType.WORKER: "petty_cash",
+        }
+        party = Party.objects.get(company=membership.company, pk=party_id, active=True)
+        if not _has_module_access(membership, party_module.get(party.party_type, "")):
+            return _error(PermissionDenied("Your role does not have access to update this party."))
+        payload = _json(request)
+        fields = _parse_party_fields(payload, existing=party)
+        if Party.objects.filter(
+            company=membership.company, party_type=party.party_type, name__iexact=fields["name"]
+        ).exclude(pk=party.pk).exists():
+            raise ValidationError(f"Another record named {fields['name']} already exists.")
+        for key, value in fields.items():
+            setattr(party, key, value)
+        party.save()
+        AuditLog.objects.create(
+            company=membership.company, actor=request.user, action="PARTY_UPDATED",
+            entity_type="Party", entity_id=str(party.pk), details={"type": party.party_type, "name": party.name},
+        )
+        return JsonResponse(_serialize_party(party))
+    except Membership.DoesNotExist:
+        return _error(PermissionDenied("You do not have access to this company."))
+    except Party.DoesNotExist:
+        return _error(ValidationError("Party was not found in this company."))
+    except (IntegrityError, KeyError, ValueError, ValidationError, PermissionDenied) as exc:
+        return _error(exc if isinstance(exc, (ValidationError, PermissionDenied)) else ValidationError("Party details are invalid."))
 
 
 @api_view(["GET"])

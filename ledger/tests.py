@@ -1195,6 +1195,70 @@ class FullBusinessCycleE2ETest(TestCase):
         tb_codes = {row["code"] for row in rep.json()["trial_balance"]}
         self.assertIn("1005", tb_codes)
 
+        # Admin edits posted Capital Contribution & Fixed Asset amounts with GL & AuditLog sync; Accountant gets 403
+        reg = admin_c.get(f"/api/companies/{company.id}/capital-register/").json()
+        contrib_id = reg["contributions"][0]["id"]
+        self.assertEqual(
+            acc_c.patch(f"/api/companies/{company.id}/capital-register/{contrib_id}/", {
+                "entry_type": "contribution", "amount": "600000.00",
+            }, format="json").status_code,
+            403,
+        )
+        edit_cap = admin_c.patch(f"/api/companies/{company.id}/capital-register/{contrib_id}/", {
+            "entry_type": "contribution",
+            "partner_name": "Founder Reserve Updated",
+            "share_percentage": "80.00",
+            "amount": "600000.00",
+            "voucher_date": "2026-04-02",
+            "narration": "Corrected Partner Contribution",
+        }, format="json")
+        self.assertEqual(edit_cap.status_code, 200, edit_cap.content)
+        self.assertEqual(Decimal(edit_cap.json()["amount"]), Decimal("600000.00"))
+        self.assertEqual(ledger_totals(company)["variance"], Decimal("0.00"))
+        banks_edited = {b["code"]: Decimal(b["balance"]) for b in admin_c.get(f"/api/companies/{company.id}/treasury/").json()["bank_accounts"]}
+        self.assertEqual(banks_edited["1005"], Decimal("575000.00"))
+
+        ast_create = admin_c.post(f"/api/companies/{company.id}/capital-register/", {
+            "action": "fixed_asset", "asset_name": "Lathe", "category": "Machinery",
+            "quantity": "2", "unit_rate": "5000.00",
+            "acquisition_mode": "PURCHASED", "vendor_or_source": "Bharat Heavy Machines",
+            "invoice_ref": "BILL-FA-101",
+            "depreciation_rate": "10",
+            "bank_account": "1006", "asset_account": "1500",
+            "voucher_date": "2026-04-07", "cost_centre": "HO", "narration": "Initial Lathe entry",
+        }, format="json", HTTP_IDEMPOTENCY_KEY="bk-ast-edit-1")
+        self.assertEqual(ast_create.status_code, 201, ast_create.content)
+        created_asset = admin_c.get(f"/api/companies/{company.id}/capital-register/").json()["assets"][0]
+        self.assertEqual(Decimal(created_asset["purchase_value"]), Decimal("10000.00"))
+        self.assertEqual(Decimal(created_asset["quantity"]), Decimal("2.000"))
+        self.assertEqual(Decimal(created_asset["unit_rate"]), Decimal("5000.00"))
+        self.assertEqual(created_asset["acquisition_mode"], "PURCHASED")
+        self.assertEqual(created_asset["vendor_or_source"], "Bharat Heavy Machines")
+        self.assertEqual(created_asset["invoice_ref"], "BILL-FA-101")
+        asset_id = created_asset["id"]
+        edit_ast = admin_c.patch(f"/api/companies/{company.id}/capital-register/{asset_id}/", {
+            "entry_type": "asset",
+            "asset_name": "CNC Lathe Pro",
+            "quantity": "3",
+            "unit_rate": "5000.00",
+            "acquisition_mode": "PARTNER_CONTRIBUTION",
+            "vendor_or_source": "Partner A",
+            "invoice_ref": "BILL-FA-901",
+            "depreciation_rate": "15.00",
+            "voucher_date": "2026-04-08",
+            "narration": "Corrected Lathe Value",
+        }, format="json")
+        self.assertEqual(edit_ast.status_code, 200, edit_ast.content)
+        self.assertEqual(Decimal(edit_ast.json()["amount"]), Decimal("15000.00"))
+        edited_asset = admin_c.get(f"/api/companies/{company.id}/capital-register/").json()["assets"][0]
+        self.assertEqual(Decimal(edited_asset["quantity"]), Decimal("3.000"))
+        self.assertEqual(Decimal(edited_asset["unit_rate"]), Decimal("5000.00"))
+        self.assertEqual(edited_asset["acquisition_mode"], "PARTNER_CONTRIBUTION")
+        self.assertEqual(edited_asset["vendor_or_source"], "Partner A")
+        self.assertEqual(edited_asset["invoice_ref"], "BILL-FA-901")
+        self.assertEqual(ledger_totals(company)["variance"], Decimal("0.00"))
+        self.assertTrue(company.audit_logs.filter(action="CAPITAL_ENTRY_UPDATED").exists())
+
         cors_res = APIClient().options(
             f"/api/companies/{company.id}/treasury/",
             HTTP_ORIGIN="http://localhost:5173",
@@ -1203,3 +1267,112 @@ class FullBusinessCycleE2ETest(TestCase):
         )
         self.assertEqual(cors_res.status_code, 200)
         self.assertIn("idempotency-key", cors_res.headers.get("Access-Control-Allow-Headers", "").lower())
+
+    def test_party_and_stock_master_edit_and_unit_transfer(self):
+        _, company, admin_c, acc_c, _, factory_c, _ = self._setup_company_and_roles(code="MAST1", username_prefix="mst")
+
+        # Customer create + PATCH edit with full GST/City/Postal fields + outstanding balance check
+        cust = admin_c.post(f"/api/companies/{company.id}/parties/", {
+            "party_type": "CUSTOMER",
+            "entity_type": "B2B",
+            "gst_category": "REGISTERED_REGULAR",
+            "name": "Apex Retail Pvt Ltd",
+            "tax_id": "24AABCA1111A1Z5",
+            "phone": "+91 9876543210",
+            "email": "apex@example.com",
+            "city": "Ahmedabad",
+            "postal_code": "380015",
+            "address": "SG Highway",
+        }, format="json")
+        self.assertEqual(cust.status_code, 201, cust.content)
+        cust_id = cust.json()["id"]
+        cust_patch = admin_c.patch(f"/api/companies/{company.id}/parties/{cust_id}/", {
+            "name": "Apex Retail Enterprise",
+            "entity_type": "PROPRIETORSHIP",
+            "gst_category": "SEZ",
+            "city": "Surat",
+            "postal_code": "395007",
+            "phone": "+91 9876500001",
+            "email": "billing@apex.com",
+            "tax_id": "24AABCA1111A1Z5",
+            "address": "Diamond Bourse Road",
+        }, format="json")
+        self.assertEqual(cust_patch.status_code, 200, cust_patch.content)
+        self.assertEqual(cust_patch.json()["city"], "Surat")
+        self.assertEqual(cust_patch.json()["gst_category"], "SEZ")
+
+        # Supplier create + edit
+        sup = admin_c.post(f"/api/companies/{company.id}/parties/", {
+            "party_type": "SUPPLIER",
+            "entity_type": "B2B",
+            "gst_category": "REGISTERED_REGULAR",
+            "name": "Steel Mills Co",
+            "city": "Vadodara",
+        }, format="json")
+        self.assertEqual(sup.status_code, 201, sup.content)
+        sup_id = sup.json()["id"]
+
+        # Stock Item create + PATCH edit via /stock-items/ alias + FIFO Lot + Unit-to-Unit transfer
+        it = admin_c.post(f"/api/companies/{company.id}/stock-items/", {
+            "sku": "STL-01",
+            "name": "Steel Sheet",
+            "category": "RAW_MATERIAL",
+            "unit": "kg",
+            "hsn_code": "7219",
+            "gst_rate": "18.00",
+            "alt_unit": "Sheet",
+            "alt_unit_factor": "2.5",
+            "purchase_rate": "100.00",
+            "selling_rate": "140.00",
+            "batch_specs": "Grade 304",
+        }, format="json")
+        self.assertEqual(it.status_code, 201, it.content)
+        item_id = it.json()["id"]
+
+        it_edit = admin_c.patch(f"/api/companies/{company.id}/stock-items/{item_id}/", {
+            "sku": "STL-01",
+            "name": "SS 304 Sheet",
+            "category": "FINISHED_GOODS",
+            "unit": "kg",
+            "hsn_code": "721990",
+            "gst_rate": "12.00",
+            "alt_unit": "Sheet",
+            "alt_unit_factor": "2.0",
+            "purchase_rate": "110.00",
+            "selling_rate": "165.00",
+            "batch_specs": "2mm Polished",
+        }, format="json")
+        self.assertEqual(it_edit.status_code, 200, it_edit.content)
+        self.assertEqual(it_edit.json()["name"], "SS 304 Sheet")
+        self.assertEqual(Decimal(it_edit.json()["gst_rate"]), Decimal("12.00"))
+        self.assertEqual(Decimal(it_edit.json()["selling_rate"]), Decimal("165.00"))
+
+        # Receive FIFO Lot (10 kg @ 100 = 1000) -> stock_value = 1000.00 & Supplier outstanding = 1000.00
+        pur = factory_c.post(f"/api/companies/{company.id}/lots/", {
+            "voucher_type": "PUR", "party_id": sup_id, "item_id": item_id,
+            "lot_number": "MST-LOT-1", "received_date": "2026-04-02",
+            "quantity": "10", "unit_cost": "100.00", "tax_amount": "0.00",
+            "tax_lines": [], "cost_centre": "FACTORY",
+        }, format="json", HTTP_IDEMPOTENCY_KEY="mst-pur-1")
+        self.assertEqual(pur.status_code, 201, pur.content)
+        self.assertEqual(acc_c.post(f"/api/vouchers/{pur.json()['voucher_id']}/approve/", {}, format="json").status_code, 200)
+
+        items_list = admin_c.get(f"/api/companies/{company.id}/items/").json()
+        self.assertEqual(Decimal(items_list[0]["available_stock"]), Decimal("10.000"))
+        self.assertEqual(Decimal(items_list[0]["stock_value"]), Decimal("1000.00"))
+        sup_list = admin_c.get(f"/api/companies/{company.id}/parties/?type=SUPPLIER").json()
+        self.assertEqual(Decimal(sup_list[0]["outstanding_balance"]), Decimal("1000.00"))
+
+        # Unit-to-Unit Stock Transfer (FACTORY -> TRADING for 4 kg) keeps total qty=10 & Dr==Cr
+        trf = admin_c.post(f"/api/companies/{company.id}/stock-transfers/", {
+            "from_cost_centre": "FACTORY",
+            "to_cost_centre": "TRADING",
+            "lot_id": pur.json()["lot_id"],
+            "quantity": "4",
+            "date": "2026-04-03",
+        }, format="json", HTTP_IDEMPOTENCY_KEY="mst-trf-1")
+        self.assertEqual(trf.status_code, 201, trf.content)
+        self.assertEqual(trf.json()["status"], "POSTED")
+        self.assertEqual(InventoryLot.objects.get(pk=pur.json()["lot_id"]).available_quantity, Decimal("6.000"))
+        self.assertEqual(InventoryLot.objects.get(company=company, lot_number=trf.json()["dest_lot"]).available_quantity, Decimal("4.000"))
+        self.assertEqual(ledger_totals(company)["variance"], Decimal("0.00"))

@@ -119,12 +119,28 @@ class Party(models.Model):
         SUPPLIER = "SUPPLIER", "Supplier / Creditor"
         WORKER = "WORKER", "Staff / Worker"
 
+    class EntityType(models.TextChoices):
+        B2B = "B2B", "B2B"
+        PROPRIETORSHIP = "PROPRIETORSHIP", "Proprietorship"
+        INDIVIDUAL = "INDIVIDUAL", "Individual"
+
+    class GstCategory(models.TextChoices):
+        REGISTERED_REGULAR = "REGISTERED_REGULAR", "Registered Regular"
+        COMPOSITION = "COMPOSITION", "Composition"
+        UNREGISTERED = "UNREGISTERED", "Unregistered"
+        SEZ = "SEZ", "SEZ"
+
     company = models.ForeignKey(Company, on_delete=models.CASCADE, related_name="parties")
     party_type = models.CharField(max_length=12, choices=PartyType.choices)
+    entity_type = models.CharField(max_length=20, choices=EntityType.choices, default=EntityType.INDIVIDUAL)
+    gst_category = models.CharField(max_length=24, choices=GstCategory.choices, default=GstCategory.UNREGISTERED)
     name = models.CharField(max_length=180)
     email = models.EmailField(blank=True)
     phone = models.CharField(max_length=40, blank=True)
     tax_id = models.CharField(max_length=40, blank=True)
+    city = models.CharField(max_length=100, blank=True)
+    postal_code = models.CharField(max_length=24, blank=True)
+    address = models.CharField(max_length=300, blank=True)
     active = models.BooleanField(default=True)
     created_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
@@ -236,16 +252,32 @@ class CapitalContribution(models.Model):
 
 
 class FixedAsset(models.Model):
+    class AcquisitionMode(models.TextChoices):
+        PURCHASED = "PURCHASED", "Direct Purchase (Vendor Bill)"
+        PARTNER_CONTRIBUTION = "PARTNER_CONTRIBUTION", "Partner Contribution (In-Kind)"
+        OPENING_BALANCE = "OPENING_BALANCE", "Opening Balance"
+
     company = models.ForeignKey(Company, on_delete=models.CASCADE, related_name="fixed_assets")
     voucher = models.OneToOneField(Voucher, on_delete=models.PROTECT, related_name="fixed_asset")
     cost_centre = models.ForeignKey(CostCentre, on_delete=models.PROTECT, related_name="fixed_assets")
     asset_name = models.CharField(max_length=160)
     category = models.CharField(max_length=80)
+    quantity = models.DecimalField(
+        max_digits=12, decimal_places=3, default=Decimal("1.000"), validators=[MinValueValidator(Decimal("0.001"))]
+    )
+    unit_rate = models.DecimalField(
+        max_digits=16, decimal_places=2, default=Decimal("0.00"), validators=[MinValueValidator(Decimal("0.00"))]
+    )
     purchase_value = models.DecimalField(max_digits=16, decimal_places=2)
     depreciation_rate = models.DecimalField(
         max_digits=5, decimal_places=2, validators=[MinValueValidator(Decimal("0.00")), MaxValueValidator(Decimal("100.00"))]
     )
     purchase_date = models.DateField()
+    acquisition_mode = models.CharField(
+        max_length=24, choices=AcquisitionMode.choices, default=AcquisitionMode.PURCHASED
+    )
+    vendor_or_source = models.CharField(max_length=180, blank=True)
+    invoice_ref = models.CharField(max_length=80, blank=True)
 
     class Meta:
         ordering = ["asset_name"]
@@ -274,11 +306,25 @@ class GLEntry(models.Model):
 
 
 class InventoryItem(models.Model):
+    class Category(models.TextChoices):
+        RAW_MATERIAL = "RAW_MATERIAL", "Raw Material"
+        FINISHED_GOODS = "FINISHED_GOODS", "Finished Goods"
+        PACKAGING = "PACKAGING", "Packaging"
+        CONSUMABLES = "CONSUMABLES", "Consumables"
+        UTILITY = "UTILITY", "Utility"
+
     company = models.ForeignKey(Company, on_delete=models.CASCADE, related_name="inventory_items")
     created_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True)
     sku = models.CharField(max_length=40)
     name = models.CharField(max_length=120)
+    category = models.CharField(max_length=24, choices=Category.choices, default=Category.RAW_MATERIAL)
     unit = models.CharField(max_length=16, default="pcs")
+    alt_unit = models.CharField(max_length=16, blank=True)
+    alt_unit_factor = models.DecimalField(max_digits=16, decimal_places=4, default=Decimal("1.0000"))
+    hsn_code = models.CharField(max_length=24, blank=True)
+    gst_rate = models.DecimalField(max_digits=5, decimal_places=2, default=Decimal("18.00"))
+    purchase_rate = models.DecimalField(max_digits=16, decimal_places=2, default=Decimal("0.00"))
+    selling_rate = models.DecimalField(max_digits=16, decimal_places=2, default=Decimal("0.00"))
     batch_specs = models.CharField(max_length=240, blank=True)
 
     class Meta:

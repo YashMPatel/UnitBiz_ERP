@@ -1,10 +1,11 @@
 import { useEffect, useState } from 'react';
 import type { FormEvent } from 'react';
-import { ArrowLeftRight, Code2, Edit2, Layers, Plus, Printer, Search, ShieldCheck, X } from 'lucide-react';
+import { ArrowLeftRight, Code2, Edit2, Eye, EyeOff, KeyRound, Layers, Lock, Plus, Printer, Search, ShieldCheck, X } from 'lucide-react';
 import { request } from './api';
 import {
   LedgerStatementPrint, PayslipPrint, ReturnNotePrint, SalesInvoicePrint,
 } from './PrintSuite';
+import { ProductionPanel } from './ProductionPanel';
 import type { LedgerPrintEntry, PayslipPrintData } from './PrintSuite';
 import type { Company, CompanyDetails, ModuleKey, PartyRecord, StockItemRecord } from './types';
 
@@ -834,6 +835,16 @@ export function BuyingPanel(props: PanelProps) {
 }
 
 export function InventoryPanel(props: PanelProps & { module: 'stock' | 'stock_ledger' | 'production' }) {
+  if (props.module === 'production') {
+    return (
+      <ProductionPanel
+        company={props.company}
+        staffLocked={props.staffLocked}
+        onMessage={props.onMessage}
+        onRefresh={props.onRefresh}
+      />
+    );
+  }
   const emptyItemForm = () => ({
     sku: '',
     name: '',
@@ -850,8 +861,6 @@ export function InventoryPanel(props: PanelProps & { module: 'stock' | 'stock_le
   const [items, setItems] = useState<Item[]>([]);
   const [lots, setLots] = useState<Lot[]>([]);
   const [movements, setMovements] = useState<Record<string, string>[]>([]);
-  const [boms, setBoms] = useState<Bom[]>([]);
-  const [orders, setOrders] = useState<Record<string, string>[]>([]);
   const [error, setError] = useState('');
   const [modalError, setModalError] = useState('');
   const [showItemModal, setShowItemModal] = useState(false);
@@ -868,17 +877,14 @@ export function InventoryPanel(props: PanelProps & { module: 'stock' | 'stock_le
     narration: '',
   });
   const [lotForm, setLotForm] = useState({ item_id: '', lot_number: '', received_date: today(), quantity: '', unit_cost: '', batch_specs: '' });
-  const [bomForm, setBomForm] = useState({ code: '', name: '', output_item_id: '', component_id: '', component_quantity: '1' });
-  const [bomLines, setBomLines] = useState<{ item_id: string; quantity: string }[]>([]);
-  const [orderForm, setOrderForm] = useState({ bom_id: '', order_number: '', output_lot: '', output_quantity: '1' });
-  const [picked, setPicked] = useState<Record<number, string>>({});
+  const [selectedItemFilter, setSelectedItemFilter] = useState('');
   const [selectedLotFilter, setSelectedLotFilter] = useState('');
   const [searchItem, setSearchItem] = useState('');
   const [busy, setBusy] = useState(false);
   const [idemKey, setIdemKey] = useState(() => newIdemKey());
   const fmt = money(props.company.currency);
 
-  const refresh = async (lotFilter = selectedLotFilter) => {
+  const refresh = async (lotFilter = selectedLotFilter, itemFilter = selectedItemFilter) => {
     const [itemRows, lotRows] = await Promise.all([
       request<Item[]>(`/companies/${props.company.id}/items/`),
       request<Lot[]>(`/companies/${props.company.id}/lots/`),
@@ -886,21 +892,16 @@ export function InventoryPanel(props: PanelProps & { module: 'stock' | 'stock_le
     setItems(itemRows);
     setLots(lotRows);
     if (props.module === 'stock_ledger') {
-      const q = lotFilter ? `?lot=${encodeURIComponent(lotFilter)}` : '';
+      const params = new URLSearchParams();
+      if (lotFilter) params.set('lot', lotFilter);
+      else if (itemFilter) params.set('item', itemFilter);
+      const q = params.toString() ? `?${params.toString()}` : '';
       setMovements(await request<Record<string, string>[]>(`/companies/${props.company.id}/stock-movements/${q}`));
-    }
-    if (props.module === 'production') {
-      const [bomRows, orderRows] = await Promise.all([
-        request<Bom[]>(`/companies/${props.company.id}/boms/`),
-        request<Record<string, string>[]>(`/companies/${props.company.id}/production-orders/`),
-      ]);
-      setBoms(bomRows);
-      setOrders(orderRows);
     }
   };
   useEffect(() => {
-    void refresh(selectedLotFilter).catch((reason: unknown) => setError(reason instanceof Error ? reason.message : 'Could not load inventory.'));
-  }, [props.company.id, props.module, selectedLotFilter]);
+    void refresh(selectedLotFilter, selectedItemFilter).catch((reason: unknown) => setError(reason instanceof Error ? reason.message : 'Could not load inventory.'));
+  }, [props.company.id, props.module, selectedLotFilter, selectedItemFilter]);
 
   const openNewItemModal = () => {
     setEditingItemId(null);
@@ -928,7 +929,6 @@ export function InventoryPanel(props: PanelProps & { module: 'stock' | 'stock_le
     setShowItemModal(true);
   };
 
-  const selectedBom = boms.find((bom) => String(bom.id) === orderForm.bom_id);
   const submitItem = async (event: FormEvent) => {
     event.preventDefault();
     setBusy(true);
@@ -999,51 +999,6 @@ export function InventoryPanel(props: PanelProps & { module: 'stock' | 'stock_le
     } catch (reason) { setError(reason instanceof Error ? reason.message : 'Could not create stock receipt.'); }
     finally { setBusy(false); }
   };
-  const addBomLine = () => {
-    if (!bomForm.component_id || Number(bomForm.component_quantity) <= 0) return;
-    setBomLines((lines) => [...lines, { item_id: bomForm.component_id, quantity: bomForm.component_quantity }]);
-    setBomForm({ ...bomForm, component_id: '', component_quantity: '1' });
-  };
-  const submitBom = async (event: FormEvent) => {
-    event.preventDefault();
-    setBusy(true);
-    try {
-      const lines = [...bomLines, ...(bomForm.component_id ? [{ item_id: bomForm.component_id, quantity: bomForm.component_quantity }] : [])];
-      await request(`/companies/${props.company.id}/boms/`, {
-        method: 'POST',
-        body: JSON.stringify({
-          code: bomForm.code, name: bomForm.name, output_item_id: bomForm.output_item_id,
-          cost_centre: 'FACTORY',
-          lines: lines.map((line) => ({ item_id: Number(line.item_id), quantity: line.quantity })),
-        }),
-      });
-      setBomForm({ code: '', name: '', output_item_id: '', component_id: '', component_quantity: '1' });
-      setBomLines([]);
-      await refresh();
-      props.onMessage('Factory BOM created.');
-    } catch (reason) { setError(reason instanceof Error ? reason.message : 'Could not create BOM.'); }
-    finally { setBusy(false); }
-  };
-  const submitOrder = async (event: FormEvent) => {
-    event.preventDefault();
-    setBusy(true);
-    try {
-      const materials = Object.entries(picked).filter(([, quantity]) => Number(quantity) > 0)
-        .map(([lot_id, quantity]) => ({ lot_id: Number(lot_id), quantity }));
-      const result = await request<{ number: string }>(`/companies/${props.company.id}/production-orders/`, {
-        method: 'POST',
-        headers: { 'Idempotency-Key': idemKey },
-        body: JSON.stringify({ ...orderForm, bom_id: Number(orderForm.bom_id), materials, cost_centre: 'FACTORY' }),
-      });
-      setIdemKey(newIdemKey());
-      setOrderForm({ bom_id: '', order_number: '', output_lot: '', output_quantity: '1' });
-      setPicked({});
-      await refresh();
-      await props.onRefresh();
-      props.onMessage(`Production order draft ${result.number} created; approve it to move stock.`);
-    } catch (reason) { setError(reason instanceof Error ? reason.message : 'Could not create production order.'); }
-    finally { setBusy(false); }
-  };
 
   const totalValuation = lots.reduce((sum, lot) => sum + Number(lot.available_quantity || 0) * Number(lot.unit_cost || 0), 0);
   const lowStockCount = items.filter((it) => it.category !== 'UTILITY' && Number(it.available_stock || 0) <= 5).length;
@@ -1052,11 +1007,19 @@ export function InventoryPanel(props: PanelProps & { module: 'stock' | 'stock_le
     return !q || `${it.sku} ${it.name} ${it.category || ''} ${it.hsn_code || ''} ${it.batch_specs}`.toLowerCase().includes(q);
   });
   const activeLots = lots.filter((lot) => Number(lot.available_quantity || 0) > 0);
+  const activeLotsByItem = activeLots.reduce<Map<number, Lot[]>>((map, lt) => {
+    const list = map.get(lt.item_id) || [];
+    list.push(lt);
+    map.set(lt.item_id, list);
+    return map;
+  }, new Map());
+  const multiLotItems = items.filter((it) => (activeLotsByItem.get(it.id)?.length || 0) > 1);
+  const visibleLedgerLots = lots.filter((lt) => !selectedItemFilter || lt.item_id === Number(selectedItemFilter));
 
   return <section className="panel">
     <div className="panel-heading">
       <div>
-        <h3>{props.module === 'production' ? 'Factory BOM & order-wise production' : props.module === 'stock_ledger' ? 'Lot-wise stock movement ledger' : 'Stock Items & FIFO Inventory Master'}</h3>
+        <h3>{props.module === 'stock_ledger' ? 'Lot-wise stock movement ledger' : 'Stock Items & FIFO Inventory Master'}</h3>
         <p>FIFO lots stay separate; stock changes only when the associated balanced voucher is approved.</p>
       </div>
       {props.module === 'stock' ? (
@@ -1194,60 +1157,122 @@ export function InventoryPanel(props: PanelProps & { module: 'stock' | 'stock_le
       <>
         <div className="form-grid" style={{ marginBottom: '12px' }}>
           <label>
-            Filter by Lot
+            Filter by Item (Multi-Lot Indicator)
+            <select
+              value={selectedItemFilter}
+              onChange={(event) => {
+                setSelectedItemFilter(event.target.value);
+                setSelectedLotFilter('');
+              }}
+            >
+              <option value="">All Stock Items ({items.length})</option>
+              {items.map((it) => {
+                const count = activeLotsByItem.get(it.id)?.length || 0;
+                const totalLotsForItem = lots.filter((l) => l.item_id === it.id).length;
+                return (
+                  <option key={it.id} value={it.id}>
+                    {it.sku} · {it.name} {count > 1 ? `(${count} Active Lots — FIFO Oldest 1st)` : totalLotsForItem > 0 ? `(${count} active / ${totalLotsForItem} total)` : '(No lots)'}
+                  </option>
+                );
+              })}
+            </select>
+          </label>
+          <label>
+            Filter by FIFO Lot (Oldest Listed First)
             <select value={selectedLotFilter} onChange={(event) => setSelectedLotFilter(event.target.value)}>
-              <option value="">All lots</option>
-              {lots.map((lot) => <option key={lot.id} value={lot.id}>{lot.lot_number} · {lot.item} ({lot.available_quantity} {lot.unit})</option>)}
+              <option value="">
+                {selectedItemFilter
+                  ? `All Lots for Selected Item (${visibleLedgerLots.length})`
+                  : `All Lots (${lots.length})`}
+              </option>
+              {visibleLedgerLots.map((lot) => {
+                const itemActiveList = activeLotsByItem.get(lot.item_id) || [];
+                const fifoRank = itemActiveList.findIndex((x) => x.id === lot.id);
+                const fifoTag = itemActiveList.length > 1 && fifoRank === 0
+                  ? ' [OLDEST — DELIVER 1st]'
+                  : itemActiveList.length > 1 && fifoRank > 0
+                    ? ` [FIFO #${fifoRank + 1}]`
+                    : '';
+                return (
+                  <option key={lot.id} value={lot.id}>
+                    {lot.lot_number} · {lot.item} · {lot.received_date} ({lot.available_quantity} {lot.unit}){fifoTag}
+                  </option>
+                );
+              })}
             </select>
           </label>
         </div>
+
+        {(selectedItemFilter ? activeLotsByItem.get(Number(selectedItemFilter)) || [] : []).length > 1 && (
+          <div style={{ background: '#fffbeb', border: '1px solid #fde68a', borderRadius: '10px', padding: '10px 14px', marginBottom: '12px' }}>
+            <div style={{ fontSize: '13px', fontWeight: 800, color: '#92400e', marginBottom: '6px' }}>
+              Multiple Active Lots Detected — Deliver Oldest Lot First (FIFO Dispatch Order):
+            </div>
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: '8px' }}>
+              {(activeLotsByItem.get(Number(selectedItemFilter)) || []).map((lt, rank) => (
+                <button
+                  key={lt.id}
+                  type="button"
+                  onClick={() => setSelectedLotFilter(String(lt.id))}
+                  style={{
+                    padding: '5px 10px',
+                    borderRadius: '8px',
+                    border: rank === 0 ? '1px solid #d97706' : '1px solid #cbd5e1',
+                    background: String(lt.id) === selectedLotFilter ? '#0f172a' : rank === 0 ? '#fef3c7' : '#fff',
+                    color: String(lt.id) === selectedLotFilter ? '#fff' : '#0f172a',
+                    fontSize: '12.5px',
+                    fontWeight: 700,
+                    cursor: 'pointer',
+                  }}
+                >
+                  #{rank + 1} {rank === 0 ? 'OLDEST (Deliver 1st): ' : ''}{lt.lot_number} ({lt.received_date} · {lt.available_quantity} {lt.unit})
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {!selectedItemFilter && multiLotItems.length > 0 && (
+          <div style={{ background: '#f0f9ff', border: '1px solid #bae6fd', borderRadius: '10px', padding: '10px 14px', marginBottom: '12px' }}>
+            <div style={{ fontSize: '13px', fontWeight: 800, color: '#0369a1', marginBottom: '6px' }}>
+              Items with Multiple Lots ({multiLotItems.length}) — Click to inspect Oldest Lot First:
+            </div>
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: '8px' }}>
+              {multiLotItems.map((it) => {
+                const itLots = activeLotsByItem.get(it.id) || [];
+                const oldest = itLots[0];
+                return (
+                  <button
+                    key={it.id}
+                    type="button"
+                    onClick={() => {
+                      setSelectedItemFilter(String(it.id));
+                      setSelectedLotFilter('');
+                    }}
+                    style={{
+                      padding: '5px 10px',
+                      borderRadius: '8px',
+                      border: '1px solid #bae6fd',
+                      background: '#fff',
+                      color: '#0f172a',
+                      fontSize: '12.5px',
+                      fontWeight: 700,
+                      cursor: 'pointer',
+                    }}
+                  >
+                    {it.sku} · {it.name} ({itLots.length} lots) → Deliver <span className="mono">{oldest.lot_number}</span> 1st ({oldest.received_date})
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        )}
+
         {movements.length === 0 ? <PanelEmpty text="No approved stock movements yet." /> : <div className="table-scroll"><table><thead><tr><th>Date</th><th>Item</th><th>Lot No.</th><th>Voucher</th><th>Cost Centre</th><th>In (+)</th><th>Out (-)</th><th>Balance</th></tr></thead><tbody>
           {movements.map((row, index) => <tr key={`${row.id}-${index}`}><td>{row.date}</td><td>{row.item}</td><td className="mono">{row.lot}</td><td className="mono">{row.voucher}</td><td>{row.cost_centre}</td><td style={{ color: Number(row.quantity_in) > 0 ? '#15803d' : undefined, fontWeight: 700 }}>{Number(row.quantity_in) > 0 ? `+${row.quantity_in}` : '—'}</td><td style={{ color: Number(row.quantity_out) > 0 ? '#dc2626' : undefined, fontWeight: 700 }}>{Number(row.quantity_out) > 0 ? `-${row.quantity_out}` : '—'}</td><td style={{ fontWeight: 800 }}>{row.balance}</td></tr>)}
         </tbody></table></div>}
       </>
     )}
-    {props.module === 'production' && <>
-      <form className="form-grid" onSubmit={(event) => void submitBom(event)}><h4 className="form-wide">Create order-specific BOM</h4>
-        <label>BOM code<input required value={bomForm.code} onChange={(event) => setBomForm({ ...bomForm, code: event.target.value })} /></label>
-        <label>BOM name<input required value={bomForm.name} onChange={(event) => setBomForm({ ...bomForm, name: event.target.value })} /></label>
-        <label>Finished item<select required value={bomForm.output_item_id} onChange={(event) => setBomForm({ ...bomForm, output_item_id: event.target.value })}><option value="">Select finished item</option>{items.map((item) => <option key={item.id} value={item.id}>{item.sku} · {item.name}</option>)}</select></label>
-        <label>Component item<select value={bomForm.component_id} onChange={(event) => setBomForm({ ...bomForm, component_id: event.target.value })}><option value="">Select component</option>{items.filter((item) => item.id !== Number(bomForm.output_item_id)).map((item) => <option key={item.id} value={item.id}>{item.sku} · {item.name}</option>)}</select></label>
-        <label>Qty per output<input type="number" min="0.001" step="0.001" value={bomForm.component_quantity} onChange={(event) => setBomForm({ ...bomForm, component_quantity: event.target.value })} /></label>
-        <button type="button" className="button secondary" onClick={addBomLine}>+ Stage component</button>
-        {bomLines.length > 0 && (
-          <div className="table-scroll form-wide">
-            <table>
-              <thead><tr><th>Staged Raw Material</th><th>Qty per Output</th><th>Action</th></tr></thead>
-              <tbody>
-                {bomLines.map((ln, idx) => {
-                  const it = items.find((i) => String(i.id) === ln.item_id);
-                  return (
-                    <tr key={`${ln.item_id}-${idx}`}>
-                      <td>{it ? `${it.sku} · ${it.name}` : ln.item_id}</td>
-                      <td>{ln.quantity} {it?.unit || ''}</td>
-                      <td><button type="button" className="button danger small-button" onClick={() => setBomLines(bomLines.filter((_, i) => i !== idx))}>Remove</button></td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
-          </div>
-        )}
-        <div className="form-actions form-wide"><span>{bomLines.length} staged component(s)</span><button className="button primary" disabled={busy}>Save BOM</button></div>
-      </form>
-      <form className="form-grid" onSubmit={(event) => void submitOrder(event)}><h4 className="form-wide">Create production order</h4>
-        <label>BOM<select required value={orderForm.bom_id} onChange={(event) => { setOrderForm({ ...orderForm, bom_id: event.target.value }); setPicked({}); }}><option value="">Select BOM</option>{boms.map((bom) => <option key={bom.id} value={bom.id}>{bom.code} · {bom.name}</option>)}</select></label>
-        <label>Order number<input required value={orderForm.order_number} onChange={(event) => setOrderForm({ ...orderForm, order_number: event.target.value })} /></label>
-        <label>Output lot<input required value={orderForm.output_lot} onChange={(event) => setOrderForm({ ...orderForm, output_lot: event.target.value })} /></label>
-        <label>Output quantity<input type="number" min="0.001" step="0.001" required value={orderForm.output_quantity} onChange={(event) => setOrderForm({ ...orderForm, output_quantity: event.target.value })} /></label>
-        {selectedBom?.lines.map((line) => <div className="form-wide" key={line.item_id}>
-          <strong>{line.item} ({line.sku}) — required {(Number(line.quantity) * Number(orderForm.output_quantity)).toFixed(3)}</strong>
-          {lots.filter((lot) => lot.item_id === line.item_id).map((lot) => <label key={lot.id}>{lot.lot_number} · available {lot.available_quantity} · cost {lot.unit_cost}<input type="number" min="0" step="0.001" max={lot.available_quantity} value={picked[lot.id] || ''} onChange={(event) => setPicked({ ...picked, [lot.id]: event.target.value })} /></label>)}
-        </div>)}
-        <div className="form-actions form-wide"><span>Manually allocate exact BOM quantities from oldest lots.</span><button className="button primary" disabled={busy}>Save production draft</button></div>
-      </form>
-      <h4>Factory orders</h4>{orders.length === 0 ? <PanelEmpty text="No production orders yet." /> : <div className="table-scroll"><table><thead><tr><th>Order</th><th>BOM</th><th>Output lot</th><th>Qty</th><th>Status</th></tr></thead><tbody>{orders.map((order) => <tr key={order.id}><td className="mono">{order.order_number}</td><td>{order.bom}</td><td className="mono">{order.output_lot}</td><td>{order.output_quantity}</td><td><span className={`status ${String(order.status || 'draft').toLowerCase()}`}>{order.status}</span></td></tr>)}</tbody></table></div>}
-    </>}
     {props.module === 'stock' && lots.length > 0 && (
       <div style={{ marginTop: '18px' }}>
         <h4>FIFO Lots Register ({lots.length})</h4>
@@ -1457,11 +1482,6 @@ export function InventoryPanel(props: PanelProps & { module: 'stock' | 'stock_le
   </section>;
 }
 
-type Bom = {
-  id: number; code: string; name: string; output_item: string; output_sku: string;
-  cost_centre: string; lines: { item_id: number; item: string; sku: string; quantity: string }[];
-};
-
 export function LedgerPanel({ company, costCentre, onMessage }: {
   company: CompanyDetails; costCentre: string; onMessage: (value: string) => void;
 }) {
@@ -1475,6 +1495,35 @@ export function LedgerPanel({ company, costCentre, onMessage }: {
   const [from, setFrom] = useState('');
   const [to, setTo] = useState('');
   const [print, setPrint] = useState(false);
+  const [expandedVouchers, setExpandedVouchers] = useState<Record<string, boolean>>({});
+  const [viewVoucher, setViewVoucher] = useState<string | null>(null);
+  const [fullVoucher, setFullVoucher] = useState<any | null>(null);
+  const [itemMap, setItemMap] = useState<Record<number, { name: string; hsn?: string }>>({});
+  const [loadingVoucher, setLoadingVoucher] = useState(false);
+  const openVoucherModal = (vNo: string) => {
+    setViewVoucher(vNo);
+    setFullVoucher(null);
+    setLoadingVoucher(true);
+    void Promise.all([
+      request<any[]>(`/companies/${company.id}/vouchers/`).catch(() => []),
+      Object.keys(itemMap).length === 0
+        ? request<any[]>(`/companies/${company.id}/items/`).catch(() => [])
+        : Promise.resolve(null),
+    ])
+      .then(([list, items]) => {
+        const found = (Array.isArray(list) ? list : []).find((v) => v.number === vNo) || null;
+        setFullVoucher(found);
+        if (Array.isArray(items) && items.length > 0) {
+          const map: Record<number, { name: string; hsn?: string }> = {};
+          items.forEach((it: any) => {
+            map[Number(it.id)] = { name: String(it.name || `Item #${it.id}`), hsn: it.hsn_code || it.hsn || '' };
+          });
+          setItemMap(map);
+        }
+      })
+      .finally(() => setLoadingVoucher(false));
+  };
+  const toggleVoucher = (vNo: string) => setExpandedVouchers((prev) => ({ ...prev, [vNo]: !prev[vNo] }));
   useEffect(() => {
     const params = new URLSearchParams();
     if (costCentre !== 'ALL') params.set('cost_centre', costCentre);
@@ -1534,23 +1583,175 @@ export function LedgerPanel({ company, costCentre, onMessage }: {
       <label>To date<input type="date" value={to} onChange={(event) => setTo(event.target.value)} /></label>
       <button className="button secondary" type="button" onClick={() => setPrint((value) => !value)}><Printer size={15} />{print ? 'Hide print preview' : 'Print ledger statement'}</button>
     </div>
-    {!data ? <PanelEmpty text="Loading ledger…" /> : data.entries.length === 0 ? <PanelEmpty text="No posted transactions match these filters." /> : <div className="table-scroll"><table><thead><tr><th>Date</th><th>Voucher</th><th>Account / party</th><th>Cost Centre</th><th>Gross / Base</th><th>Tax</th><th>Other Cuts</th><th>Status</th><th>Debit</th><th>Credit</th></tr></thead><tbody>
-      {data.entries.map((entry, index) => {
-        const badgeStatus = getLedgerStatus(entry);
-        return <tr key={`${entry.voucher}-${index}`}>
-          <td>{entry.date}</td>
-          <td className="mono">{entry.voucher}</td>
-          <td>{entry.account}{entry.party ? ` · ${entry.party}` : ''}</td>
-          <td>{entry.cost_centre}</td>
-          <td>{fmt.format(Number(entry.gross || 0))} / {fmt.format(Number(entry.base || 0))}</td>
-          <td>{fmt.format(Number(entry.tax || 0))}</td>
-          <td>{fmt.format(Number(entry.other_cuts || 0))}</td>
-          <td><span className={`status ${badgeStatus.toLowerCase()}`}>{badgeStatus}</span></td>
-          <td>{fmt.format(Number(entry.debit))}</td>
-          <td>{fmt.format(Number(entry.credit))}</td>
-        </tr>;
-      })}
-    </tbody></table></div>}
+    {!data ? <PanelEmpty text="Loading ledger…" /> : data.entries.length === 0 ? <PanelEmpty text="No posted transactions match these filters." /> : (() => {
+      const grouped = Object.values(data.entries.reduce((acc, entry) => {
+        const key = entry.voucher;
+        if (!acc[key]) acc[key] = { voucher: key, lines: [] as typeof data.entries };
+        acc[key].lines.push(entry);
+        return acc;
+      }, {} as Record<string, { voucher: string; lines: typeof data.entries }>));
+      return <div className="table-scroll"><table><thead><tr><th style={{ width: 38 }}></th><th>Date</th><th>Voucher</th><th>Account / party</th><th>Cost Centre</th><th>Gross / Base</th><th>Tax</th><th>Other Cuts</th><th>Status</th><th>Debit</th><th>Credit</th></tr></thead><tbody>
+        {grouped.flatMap((group) => {
+          const first = group.lines[0];
+          const badgeStatus = getLedgerStatus(first);
+          const hasMulti = group.lines.length > 1;
+          const isOpen = !!expandedVouchers[group.voucher];
+          const sumDr = group.lines.reduce((s, l) => s + Number(l.debit || 0), 0);
+          const sumCr = group.lines.reduce((s, l) => s + Number(l.credit || 0), 0);
+          const summaryRow = (
+            <tr key={`sum-${group.voucher}`} style={{ background: isOpen ? '#f8fafc' : undefined }}>
+              <td style={{ textAlign: 'center', padding: '6px 4px' }}>
+                {hasMulti && (
+                  <button
+                    type="button"
+                    onClick={() => toggleVoucher(group.voucher)}
+                    title={isOpen ? 'Collapse entries' : `Expand ${group.lines.length} entries`}
+                    style={{ border: 'none', background: 'transparent', cursor: 'pointer', fontSize: 19, fontWeight: 700, color: '#1e293b', padding: '0 4px', lineHeight: 1 }}
+                  >
+                    {isOpen ? '▾' : '▸'}
+                  </button>
+                )}
+              </td>
+              <td>{first.date}</td>
+              <td className="mono">
+                <button
+                  type="button"
+                  onClick={() => openVoucherModal(group.voucher)}
+                  style={{ border: 'none', background: 'transparent', color: '#2563eb', fontWeight: 700, cursor: 'pointer', padding: 0, textDecoration: 'underline', fontFamily: 'inherit' }}
+                >
+                  {group.voucher}
+                </button>
+              </td>
+              <td>{first.party ? first.party : first.account}{hasMulti ? <small style={{ color: '#64748b', marginLeft: 6 }}>({group.lines.length} lines)</small> : null}</td>
+              <td>{first.cost_centre}</td>
+              <td>{fmt.format(Number(first.gross || 0))} / {fmt.format(Number(first.base || 0))}</td>
+              <td>{fmt.format(Number(first.tax || 0))}</td>
+              <td>{fmt.format(Number(first.other_cuts || 0))}</td>
+              <td><span className={`status ${badgeStatus.toLowerCase()}`}>{badgeStatus}</span></td>
+              <td><b>{fmt.format(sumDr)}</b></td>
+              <td><b>{fmt.format(sumCr)}</b></td>
+            </tr>
+          );
+          if (!isOpen || !hasMulti) return [summaryRow];
+          const detailRows = group.lines.map((entry, idx) => (
+            <tr key={`det-${group.voucher}-${idx}`} style={{ background: '#f1f5f9', fontSize: 12.5 }}>
+              <td></td>
+              <td style={{ color: '#64748b' }}>↳</td>
+              <td className="mono" style={{ color: '#64748b' }}>{entry.voucher}</td>
+              <td>{entry.account}{entry.party ? ` · ${entry.party}` : ''}</td>
+              <td>{entry.cost_centre}</td>
+              <td>{fmt.format(Number(entry.gross || 0))} / {fmt.format(Number(entry.base || 0))}</td>
+              <td>{fmt.format(Number(entry.tax || 0))}</td>
+              <td>{fmt.format(Number(entry.other_cuts || 0))}</td>
+              <td></td>
+              <td>{fmt.format(Number(entry.debit))}</td>
+              <td>{fmt.format(Number(entry.credit))}</td>
+            </tr>
+          ));
+          return [summaryRow, ...detailRows];
+        })}
+      </tbody></table></div>;
+    })()}
+    {viewVoucher && data && (() => {
+      const vLines = data.entries.filter((e) => e.voucher === viewVoucher);
+      if (vLines.length === 0) return null;
+      const head = vLines[0];
+      const meta = (fullVoucher?.metadata || {}) as Record<string, any>;
+      const lineItems = Array.isArray(meta.line_items) ? meta.line_items : [];
+      const totalDr = vLines.reduce((s, l) => s + Number(l.debit || 0), 0);
+      const totalCr = vLines.reduce((s, l) => s + Number(l.credit || 0), 0);
+      const supInv = meta.supplier_bill_no || meta.supplier_invoice_no || meta.invoice_no || '—';
+      const recMode = meta.receipt_mode || meta.transport_mode || '—';
+      const vehNo = meta.vehicle_lr_no || meta.transport_ref || meta.vehicle_no || '—';
+      const dueDate = meta.due_date || '—';
+      return (
+        <div style={{ position: 'fixed', top: 64, left: 0, right: 0, bottom: 0, background: '#f8fafc', zIndex: 9999, overflowY: 'auto', padding: '14px 24px', borderTop: '1px solid #cbd5e1' }}>
+          <div style={{ background: '#fff', borderRadius: 12, maxWidth: 1280, margin: '0 auto', width: '100%', padding: '18px 24px', boxShadow: '0 4px 20px rgba(15,23,42,0.08)', border: '1px solid #e2e8f0' }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12, borderBottom: '1px solid #e2e8f0', paddingBottom: 10 }}>
+              <div>
+                <h3 style={{ margin: 0 }}>Invoice / Voucher: <span className="mono">{head.voucher}</span></h3>
+                <div style={{ fontSize: 12, color: '#64748b', marginTop: 2 }}>{head.party || '—'} · {head.cost_centre} · {head.voucher_type || '—'}</div>
+              </div>
+              <button className="button small-button" type="button" onClick={() => setViewVoucher(null)} style={{ fontWeight: 600 }}>← Back</button>
+            </div>
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: 8, fontSize: 12.5, background: '#f8fafc', padding: 12, borderRadius: 8, marginBottom: 14, border: '1px solid #e2e8f0' }}>
+              <div><b>Date:</b> {head.date}</div>
+              <div><b>Due Date:</b> {dueDate}</div>
+              <div><b>Status:</b> {fullVoucher?.status || head.payment_status || 'POSTED'}</div>
+              <div><b>Supplier Inv #:</b> {supInv}</div>
+              <div><b>Transport Mode:</b> {recMode}</div>
+              <div><b>Vehicle / LR No.:</b> {vehNo}</div>
+              <div><b>Gross / Base:</b> {fmt.format(Number(head.gross || 0))} / {fmt.format(Number(head.base || 0))}</div>
+              <div><b>Tax / Cuts:</b> {fmt.format(Number(head.tax || 0))} / {fmt.format(Number(head.other_cuts || 0))}</div>
+              <div><b>Cost Centre:</b> {head.cost_centre}</div>
+              <div style={{ gridColumn: '1 / -1' }}><b>Narration:</b> {fullVoucher?.narration || head.narration || '—'}</div>
+            </div>
+            {loadingVoucher ? (
+              <div style={{ fontSize: 13, color: '#64748b', marginBottom: 12 }}>Loading invoice line items…</div>
+            ) : lineItems.length > 0 && (
+              <div style={{ marginBottom: 16 }}>
+                <div style={{ fontSize: 12.5, fontWeight: 700, color: '#334155', marginBottom: 6 }}>Itemized Invoice Details</div>
+                <table style={{ width: '100%', fontSize: 12.5, borderCollapse: 'collapse', border: '1px solid #e2e8f0' }}>
+                  <thead>
+                    <tr style={{ background: '#f1f5f9', textAlign: 'left', color: '#475569' }}>
+                      <th style={{ padding: '6px 8px' }}>Item / Description</th>
+                      <th style={{ padding: '6px 8px' }}>Lot #</th>
+                      <th style={{ padding: '6px 8px', textAlign: 'right' }}>Qty</th>
+                      <th style={{ padding: '6px 8px', textAlign: 'right' }}>Rate</th>
+                      <th style={{ padding: '6px 8px', textAlign: 'right' }}>Amount</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {lineItems.map((it: any, idx: number) => {
+                      const info = itemMap[Number(it.item_id)];
+                      const displayName = it.item_name || info?.name || `Item #${it.item_id || ''}`;
+                      const hsn = it.hsn_code || info?.hsn || '';
+                      const qtyNum = Number(it.billed_qty || it.quantity || 0);
+                      const rateNum = Number(it.unit_cost || it.unit_price || 0);
+                      const amtNum = it.line_total ? Number(it.line_total) : (qtyNum * rateNum);
+                      return (
+                        <tr key={idx} style={{ borderTop: '1px solid #e2e8f0' }}>
+                          <td style={{ padding: '6px 8px' }}>{displayName}{hsn ? ` (HSN ${hsn})` : ''}</td>
+                          <td style={{ padding: '6px 8px' }} className="mono">{it.lot_number || '—'}</td>
+                          <td style={{ padding: '6px 8px', textAlign: 'right' }}>{it.billed_qty || it.quantity || '—'} {it.billed_unit || it.unit || ''}</td>
+                          <td style={{ padding: '6px 8px', textAlign: 'right' }}>{rateNum > 0 ? fmt.format(rateNum) : '—'}</td>
+                          <td style={{ padding: '6px 8px', textAlign: 'right' }}><b>{amtNum > 0 ? fmt.format(amtNum) : '—'}</b></td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
+            <div style={{ fontSize: 12.5, fontWeight: 700, color: '#334155', marginBottom: 6 }}>General Ledger Posting (Double-Entry)</div>
+            <table style={{ width: '100%', fontSize: 13, borderCollapse: 'collapse', marginBottom: 14 }}>
+              <thead>
+                <tr style={{ borderBottom: '2px solid #e2e8f0', textAlign: 'left', color: '#475569' }}>
+                  <th style={{ padding: '6px 4px' }}>Account</th>
+                  <th style={{ padding: '6px 4px', textAlign: 'right' }}>Debit</th>
+                  <th style={{ padding: '6px 4px', textAlign: 'right' }}>Credit</th>
+                </tr>
+              </thead>
+              <tbody>
+                {vLines.map((l, i) => (
+                  <tr key={i} style={{ borderBottom: '1px solid #f1f5f9' }}>
+                    <td style={{ padding: '6px 4px' }}>{l.account}</td>
+                    <td style={{ padding: '6px 4px', textAlign: 'right' }}>{fmt.format(Number(l.debit || 0))}</td>
+                    <td style={{ padding: '6px 4px', textAlign: 'right' }}>{fmt.format(Number(l.credit || 0))}</td>
+                  </tr>
+                ))}
+                <tr style={{ borderTop: '2px solid #cbd5e1', fontWeight: 700, background: '#f8fafc' }}>
+                  <td style={{ padding: '8px 4px' }}>Total</td>
+                  <td style={{ padding: '8px 4px', textAlign: 'right' }}>{fmt.format(totalDr)}</td>
+                  <td style={{ padding: '8px 4px', textAlign: 'right' }}>{fmt.format(totalCr)}</td>
+                </tr>
+              </tbody>
+            </table>
+
+          </div>
+        </div>
+      );
+    })()}
     {print && <LedgerStatementPrint company={{ name: company.name }} accountName={company.accounts.find((account) => account.code === accountCode)?.name || folder} period={`${from || 'Beginning'} — ${to || 'Today'}`} currency={company.currency} entries={printEntries} />}
   </section>;
 }
@@ -2033,7 +2234,8 @@ type Signup = {
 const CROSS_COMPANY_ROLES = ['ADMIN', 'OWNER', 'CA', 'CEO', 'GM'];
 type RoleLimits = { MANAGER: string; GM: string; CEO: string; CA: string };
 const makeTempPassword = () => {
-  const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  // Unambiguous alphabet (excludes 0/O, 1/I/L, 2/Z, 5/S, 8/B) so manual typing never confuses characters
+  const alphabet = 'ACDEFGHJKMNPQRTUVWXY34679';
   const bytes = crypto.getRandomValues(new Uint8Array(4));
   return `UB@${Array.from(bytes, (byte) => alphabet[byte % alphabet.length]).join('')}`;
 };
@@ -2085,7 +2287,18 @@ export function UserAccessPanel({ company, onMessage, onRefreshCompanies, curren
   const [editing, setEditing] = useState<Member | null>(null);
   const [editPermissions, setEditPermissions] = useState<ModuleKey[]>([]);
   const [detailModal, setDetailModal] = useState<(Member & { full_name: string }) | null>(null);
+  const [resetModal, setResetModal] = useState<{ member: Member; password: string } | null>(null);
+  const [showResetPw, setShowResetPw] = useState(true);
+  const [viewPwModal, setViewPwModal] = useState<{
+    member: Member;
+    loading: boolean;
+    password: string;
+    has_password: boolean;
+    show: boolean;
+    error: string;
+  } | null>(null);
   const [tempPassword, setTempPassword] = useState('');
+  const [copiedTemp, setCopiedTemp] = useState(false);
   const [limits, setLimits] = useState<RoleLimits>({ MANAGER: '25000.00', GM: '100000.00', CEO: '500000.00', CA: '1000000.00' });
   const [activeTab, setActiveTab] = useState<'users' | 'create' | 'limits'>('users');
   const [error, setError] = useState('');
@@ -2117,12 +2330,15 @@ export function UserAccessPanel({ company, onMessage, onRefreshCompanies, curren
     setBusy(true);
     setError('');
     try {
-      const result = await request<{ temporary_password: string; message: string }>(`/companies/${company.id}/users/`, {
+      const result = await request<{ id: number; temporary_password: string; message: string }>(`/companies/${company.id}/users/`, {
         method: 'POST', body: JSON.stringify({ ...form, permissions }),
       });
       setTempPassword(result.temporary_password || '');
-      if (result.temporary_password && navigator.clipboard) {
-        await navigator.clipboard.writeText(`${form.username}\n${result.temporary_password}`).catch(() => undefined);
+      if (result.temporary_password) {
+        setCopiedTemp(true);
+        if (navigator.clipboard) {
+          await navigator.clipboard.writeText(result.temporary_password).catch(() => undefined);
+        }
       }
       setForm({
         username: 'ho_staff_', full_name: '', phone: '', address: '', email: '', role: 'STAFF',
@@ -2208,19 +2424,63 @@ export function UserAccessPanel({ company, onMessage, onRefreshCompanies, curren
     } catch (reason) { setError(reason instanceof Error ? reason.message : 'Could not update user status.'); }
     finally { setBusy(false); }
   };
-  const resetPassword = async (member: Member) => {
-    const password = makeTempPassword();
-    if (!window.confirm(`Reset the password for ${member.username} to a new temporary UB@XXXX password?`)) return;
+  const resetPassword = (member: Member) => {
+    setError('');
+    setCopiedTemp(false);
+    setShowResetPw(true);
+    setResetModal({ member, password: makeTempPassword() });
+  };
+  const submitResetPassword = async (event: FormEvent) => {
+    event.preventDefault();
+    if (!resetModal) return;
+    const cleanPw = resetModal.password.trim();
+    if (cleanPw.length < 6) {
+      setError('Password must be at least 6 characters.');
+      return;
+    }
     setBusy(true);
+    setError('');
     try {
       await request(`/companies/${company.id}/users/`, {
-        method: 'PATCH', body: JSON.stringify({ user_id: member.id, reset_password: password }),
+        method: 'PATCH',
+        body: JSON.stringify({ user_id: resetModal.member.id, reset_password: cleanPw }),
       });
-      setTempPassword(password);
-      if (navigator.clipboard) await navigator.clipboard.writeText(`${member.username}\n${password}`).catch(() => undefined);
-      onMessage(`Temporary password reset for ${member.username}.`);
-    } catch (reason) { setError(reason instanceof Error ? reason.message : 'Could not reset the password.'); }
-    finally { setBusy(false); }
+      setTempPassword(cleanPw);
+      if (navigator.clipboard) await navigator.clipboard.writeText(cleanPw).catch(() => undefined);
+      setCopiedTemp(true);
+      onMessage(`Password reset for ${resetModal.member.username}. New password is ready to use.`);
+      setResetModal(null);
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : 'Could not reset the password.');
+    } finally {
+      setBusy(false);
+    }
+  };
+  const openViewPassword = async (member: Member) => {
+    setCopiedTemp(false);
+    setViewPwModal({ member, loading: true, password: '', has_password: false, show: true, error: '' });
+    try {
+      const data = await request<{ username: string; password: string; has_password: boolean }>(
+        `/companies/${company.id}/users/${member.id}/view-password/`,
+      );
+      setViewPwModal({
+        member,
+        loading: false,
+        password: data.password || '',
+        has_password: Boolean(data.has_password),
+        show: true,
+        error: '',
+      });
+    } catch (reason) {
+      setViewPwModal({
+        member,
+        loading: false,
+        password: '',
+        has_password: false,
+        show: true,
+        error: reason instanceof Error ? reason.message : 'Could not retrieve saved password.',
+      });
+    }
   };
   const beginEdit = (member: Member) => {
     setError('');
@@ -2269,7 +2529,27 @@ export function UserAccessPanel({ company, onMessage, onRefreshCompanies, curren
       </div>
     )}
     {error && <div className="error-box">{error}</div>}
-    {tempPassword && <div className="notice">Temporary password (copy and share securely): <strong className="mono">{tempPassword}</strong></div>}
+    {tempPassword && (
+      <div className="notice" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
+        <span>
+          New temporary password (share securely):{' '}
+          <strong className="mono" style={{ fontSize: '16px', letterSpacing: '1px', background: '#ffffff', padding: '2px 8px', borderRadius: '6px', border: '1px solid #bae6fd' }}>
+            {tempPassword}
+          </strong>
+        </span>
+        <button
+          type="button"
+          className="button secondary small-button"
+          onClick={() => {
+            if (navigator.clipboard) {
+              void navigator.clipboard.writeText(tempPassword).then(() => setCopiedTemp(true)).catch(() => undefined);
+            }
+          }}
+        >
+          {copiedTemp ? 'Copied Password!' : 'Copy Password'}
+        </button>
+      </div>
+    )}
     {admin && activeTab === 'limits' && <div className="approval-matrix">
       <div className="panel-heading"><div><h3>Approval Limit Matrix</h3><p>Limits apply in {company.currency}; zero blocks approval at that role. Owner / Admin is unlimited.</p></div><button className="button primary" disabled={busy} onClick={() => void saveLimits()}>{busy ? 'Saving…' : 'Save Approval Limits'}</button></div>
       <div className="form-grid">{(['MANAGER', 'GM', 'CEO', 'CA'] as const).map((role) => <label key={role}>{role === 'GM' ? 'General Manager' : role} limit ({company.currency})
@@ -2359,38 +2639,59 @@ export function UserAccessPanel({ company, onMessage, onRefreshCompanies, curren
       </form>
     )}
     {admin && activeTab === 'users' && <>
-      <h3 className="user-list-title">Approved Users</h3><div className="user-card-grid user-grid" style={{ alignItems: 'start' }}>
+      <h3 className="user-list-title">Approved / Active Users ({members.filter((member) => member.active).length})</h3><div className="user-card-grid user-grid">
         {members.filter((member) => member.active).map((member) => {
           const effectiveCount = getEffectivePermissions(member).length;
           const displayName = [member.first_name, member.last_name].filter(Boolean).join(' ') || member.username;
           const initials = `${member.first_name?.[0] || member.username[0]}${member.last_name?.[0] || ''}`.toUpperCase();
+          const isAdminRole = ['ADMIN', 'OWNER'].includes(member.role);
           return <article className="user-card" key={member.id}>
             <button
               type="button"
               className="user-card-head"
               onClick={() => openDetailModal(member)}
               title="Click to view and edit user details"
-              style={{ background: 'transparent', border: 'none', padding: 0, width: '100%', textAlign: 'left', cursor: 'pointer' }}
+              style={{ background: 'transparent', border: 'none', padding: 0, textAlign: 'left', cursor: 'pointer' }}
             >
               <span className="user-avatar">{initials}</span>
               <div>
-                <strong>{displayName}</strong>
-                <small>ID: {member.username} · {member.email}</small>
-                <small>{member.phone || 'No phone number'}{member.address ? ` · ${member.address}` : ''}</small>
+                <strong title={displayName}>{displayName}</strong>
+                <small title={`ID: ${member.username} · ${member.phone || 'No phone'} · ${member.email}`}>
+                  ID: <b>{member.username}</b> · {member.phone || 'No phone'} · {member.email}
+                </small>
+                <small title={member.address || 'No address added'}>{member.address || '\u00A0'}</small>
               </div>
             </button>
-            <div className="user-card-tags"><span>{member.role === 'OWNER' ? 'Owner / Admin · UNLIMITED' : member.role}</span><span>Company Lock: {company.code || company.name}</span><span>Cost Centre Lock: {member.cost_centre || 'All centres'}</span><span>Permissions ({effectiveCount}/17)</span></div>
-            <div className="user-card-actions">
-              <button type="button" className="button secondary small-button" onClick={() => openDetailModal(member)}>
-                Edit &amp; Save
+            <div className="user-card-controls">
+              <span className={`user-pill ${isAdminRole ? 'admin' : 'role'}`}>
+                {member.role === 'OWNER' ? 'OWNER' : member.role}
+              </span>
+              <span className="user-pill unit">
+                {member.cost_centre || 'All Centres'}
+              </span>
+              <span
+                className="user-pill company"
+                title={(member.company_ids && member.company_ids.length > 0
+                  ? member.company_ids.map((cid) => adminCompanies.find((c) => c.id === cid)?.code || String(cid)).join(', ')
+                  : (company.code || company.name))}
+              >
+                {member.company_ids && member.company_ids.length > 1
+                  ? member.company_ids.map((cid) => adminCompanies.find((c) => c.id === cid)?.code || String(cid)).join(', ')
+                  : (company.code || company.name)}
+              </span>
+              <button type="button" className="user-btn perm" onClick={() => beginEdit(member)}>
+                <Lock size={13} /> Permissions ({effectiveCount}/17)
               </button>
-              <button type="button" className="button secondary small-button" onClick={() => beginEdit(member)}>
-                Permissions ({effectiveCount}/17)
+              <button type="button" className="user-btn reset" disabled={busy} onClick={() => void resetPassword(member)}>
+                <KeyRound size={13} /> Reset Password
               </button>
-              <button type="button" className="button secondary small-button" disabled={busy} onClick={() => void resetPassword(member)}>
-                Reset Password
+              <button type="button" className="user-btn viewpw" onClick={() => void openViewPassword(member)}>
+                <Eye size={13} /> View Password
               </button>
-              <button type="button" className="button secondary small-button" disabled={busy || member.id === currentUserId} onClick={() => void saveApproval(member, false)}>
+              <button type="button" className="user-btn edit" onClick={() => openDetailModal(member)}>
+                <Edit2 size={13} /> Edit &amp; Save
+              </button>
+              <button type="button" className="user-btn danger" disabled={busy || member.id === currentUserId} onClick={() => void saveApproval(member, false)}>
                 Deactivate
               </button>
             </div>
@@ -2632,6 +2933,169 @@ export function UserAccessPanel({ company, onMessage, onRefreshCompanies, curren
       <div className="permission-grid">{moduleLabels.map(([key, title]) => <label key={key}><input type="checkbox" disabled={['ADMIN', 'OWNER'].includes(editing.role)} checked={['ADMIN', 'OWNER'].includes(editing.role) || editPermissions.includes(key)} onChange={(event) => setEditPermissions((current) => event.target.checked ? [...current, key] : current.filter((value) => value !== key))} />{title}</label>)}</div>
       <div className="dialog-actions"><button className="button secondary" onClick={() => setEditing(null)}>Cancel</button><button className="button primary" disabled={busy} onClick={() => void updateMember(editing, ['ADMIN', 'OWNER'].includes(editing.role) ? ALL_MODULE_KEYS : editPermissions)}>Save</button></div>
     </section></div>}
+    {resetModal && (
+      <div
+        className="modal-backdrop"
+        style={{ position: 'fixed', inset: 0, background: 'rgba(15,23,42,0.55)', zIndex: 70, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '16px' }}
+        onClick={() => setResetModal(null)}
+      >
+        <section className="modal-card" style={{ width: '100%', maxWidth: '460px' }} role="dialog" aria-modal="true" onClick={(e) => e.stopPropagation()}>
+          <div className="dialog-heading">
+            <div>
+              <p className="eyebrow">RESET USER PASSWORD</p>
+              <h2 style={{ margin: 0 }}>{resetModal.member.username}</h2>
+              <div className="muted" style={{ fontSize: '13px' }}>
+                {[resetModal.member.first_name, resetModal.member.last_name].filter(Boolean).join(' ') || resetModal.member.email}
+              </div>
+            </div>
+            <button type="button" className="icon-button" aria-label="Close reset modal" onClick={() => setResetModal(null)}>×</button>
+          </div>
+          {error && <div className="error-box" style={{ marginBottom: '12px' }}>{error}</div>}
+          <form onSubmit={(e) => void submitResetPassword(e)} style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
+            <label>
+              New Password (minimum 6 characters) *
+              <div style={{ display: 'flex', gap: '8px', marginTop: '4px', alignItems: 'center' }}>
+                <div style={{ position: 'relative', flex: 1 }}>
+                  <input
+                    required
+                    minLength={6}
+                    type={showResetPw ? 'text' : 'password'}
+                    className="mono"
+                    style={{ fontSize: '16px', letterSpacing: '0.8px', fontWeight: 700, paddingRight: '58px' }}
+                    value={resetModal.password}
+                    onChange={(e) => setResetModal({ ...resetModal, password: e.target.value })}
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowResetPw((v) => !v)}
+                    style={{
+                      position: 'absolute', right: '8px', top: '50%', transform: 'translateY(-50%)',
+                      border: 'none', background: 'transparent', color: '#0369a1', fontWeight: 700, fontSize: '12px',
+                      display: 'inline-flex', alignItems: 'center', gap: '4px',
+                    }}
+                  >
+                    {showResetPw ? <><EyeOff size={14} /> Hide</> : <><Eye size={14} /> Show</>}
+                  </button>
+                </div>
+                <button
+                  type="button"
+                  className="button secondary"
+                  onClick={() => setResetModal({ ...resetModal, password: makeTempPassword() })}
+                >
+                  Generate
+                </button>
+              </div>
+            </label>
+            <div className="dialog-actions" style={{ justifyContent: 'space-between' }}>
+              <button
+                type="button"
+                className="button secondary"
+                onClick={() => {
+                  if (navigator.clipboard) {
+                    void navigator.clipboard.writeText(resetModal.password.trim()).then(() => setCopiedTemp(true)).catch(() => undefined);
+                  }
+                }}
+              >
+                {copiedTemp ? 'Copied!' : 'Copy Password'}
+              </button>
+              <div className="button-row">
+                <button type="button" className="button secondary" onClick={() => setResetModal(null)}>Cancel</button>
+                <button type="submit" className="button primary" disabled={busy}>
+                  {busy ? 'Saving…' : 'Save New Password'}
+                </button>
+              </div>
+            </div>
+          </form>
+        </section>
+      </div>
+    )}
+    {viewPwModal && (
+      <div
+        className="modal-backdrop"
+        style={{ position: 'fixed', inset: 0, background: 'rgba(15,23,42,0.55)', zIndex: 70, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '16px' }}
+        onClick={() => setViewPwModal(null)}
+      >
+        <section className="modal-card" style={{ width: '100%', maxWidth: '470px' }} role="dialog" aria-modal="true" onClick={(e) => e.stopPropagation()}>
+          <div className="dialog-heading">
+            <div>
+              <p className="eyebrow">ADMIN CREDENTIAL VAULT (ENCRYPTED)</p>
+              <h2 style={{ margin: 0 }}>{[viewPwModal.member.first_name, viewPwModal.member.last_name].filter(Boolean).join(' ') || viewPwModal.member.username}</h2>
+            </div>
+            <button type="button" className="icon-button" aria-label="Close view password modal" onClick={() => setViewPwModal(null)}>×</button>
+          </div>
+          {viewPwModal.error && <div className="error-box" style={{ marginBottom: '12px' }}>{viewPwModal.error}</div>}
+          <div style={{ display: 'grid', gap: '12px' }}>
+            <div style={{ background: '#f8fafc', border: '1px solid #cbd5e1', borderRadius: '8px', padding: '12px 14px', display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px' }}>
+              <div>
+                <div className="muted" style={{ fontSize: '12px', marginBottom: '2px' }}>USERNAME / USER ID</div>
+                <strong className="mono" style={{ fontSize: '16px' }}>{viewPwModal.member.username}</strong>
+              </div>
+              <button
+                type="button"
+                className="button secondary small-button"
+                onClick={() => {
+                  if (navigator.clipboard) {
+                    void navigator.clipboard.writeText(viewPwModal.member.username).catch(() => undefined);
+                  }
+                }}
+              >
+                Copy ID
+              </button>
+            </div>
+            {viewPwModal.loading ? (
+              <div style={{ padding: '16px', textAlign: 'center', color: '#334155' }}>Decrypting stored credential…</div>
+            ) : viewPwModal.has_password ? (
+              <div style={{ background: '#f0fdf4', border: '1px solid #86efac', borderRadius: '8px', padding: '14px' }}>
+                <div style={{ fontSize: '12px', fontWeight: 700, color: '#166534', marginBottom: '4px' }}>CURRENT LOGIN PASSWORD</div>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '10px' }}>
+                  <strong className="mono" style={{ fontSize: '20px', letterSpacing: '1px', color: '#0f172a' }}>
+                    {viewPwModal.show ? viewPwModal.password : '••••••••'}
+                  </strong>
+                  <div className="button-row">
+                    <button
+                      type="button"
+                      className="button secondary small-button"
+                      onClick={() => setViewPwModal({ ...viewPwModal, show: !viewPwModal.show })}
+                    >
+                      {viewPwModal.show ? <><EyeOff size={13} /> Hide</> : <><Eye size={13} /> Show</>}
+                    </button>
+                    <button
+                      type="button"
+                      className="button primary small-button"
+                      onClick={() => {
+                        if (navigator.clipboard) {
+                          void navigator.clipboard.writeText(viewPwModal.password).then(() => setCopiedTemp(true)).catch(() => undefined);
+                        }
+                      }}
+                    >
+                      {copiedTemp ? 'Copied!' : 'Copy'}
+                    </button>
+                  </div>
+                </div>
+              </div>
+            ) : (
+              <div style={{ background: '#fffbeb', border: '1px solid #fde68a', borderRadius: '8px', padding: '12px 14px', fontSize: '13.5px', color: '#78350f' }}>
+                This legacy account was created before the Admin credential vault was enabled. Set a password once via <strong>Reset Password</strong>, and it will stay permanently viewable here.
+              </div>
+            )}
+          </div>
+          <div className="dialog-actions" style={{ marginTop: '14px' }}>
+            <button
+              type="button"
+              className="button secondary"
+              onClick={() => {
+                const target = viewPwModal.member;
+                setViewPwModal(null);
+                resetPassword(target);
+              }}
+            >
+              <KeyRound size={14} /> Reset Password
+            </button>
+            <button type="button" className="button primary" onClick={() => setViewPwModal(null)}>Close</button>
+          </div>
+        </section>
+      </div>
+    )}
   </section>;
 }
 

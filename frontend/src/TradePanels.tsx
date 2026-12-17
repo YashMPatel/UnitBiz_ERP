@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import type { FormEvent } from 'react';
 import {
-  CheckCircle, Download, FileText, Landmark, Plus, Printer, Search, X, XCircle,
+  CheckCircle, Download, FileText, Landmark, Plus, Printer, Search, Trash2, X, XCircle,
 } from 'lucide-react';
 import { request } from './api';
 import {
@@ -40,12 +40,167 @@ const exportCsv = (rows: Record<string, string | number>[], filename: string) =>
   URL.revokeObjectURL(url);
 };
 
-type Party = { id: number; party_type: string; name: string; email: string; phone: string; tax_id: string };
-type Item = { id: number; sku: string; name: string; unit: string; batch_specs: string; available_stock?: string };
+type Party = {
+  id: number; party_type: string; name: string; email: string; phone: string;
+  tax_id: string; gst_category?: string; city?: string;
+};
+type Item = {
+  id: number; sku: string; name: string; category?: string;
+  unit: string; alt_unit?: string; alt_unit_factor?: string;
+  hsn_code?: string; gst_rate?: string; purchase_rate?: string; selling_rate?: string;
+  batch_specs: string; available_stock?: string;
+};
 type Lot = {
   id: number; item_id: number; sku: string; item: string; unit: string; unit_cost: string;
   lot_number: string; received_date: string; available_quantity: string; batch_specs: string;
 };
+
+const snapGstSlab = (rate?: string | number): string => {
+  const num = Number(rate ?? 18);
+  if (!Number.isFinite(num)) return '18';
+  return GST_SLABS.reduce((best, slab) =>
+    Math.abs(Number(slab) - num) < Math.abs(Number(best) - num) ? slab : best
+  );
+};
+
+const inferGstSplitFromParty = (
+  company: CompanyDetails,
+  party?: Party,
+): { taxType: 'CGST_SGST' | 'IGST'; note: string } => {
+  if (company.tax_regime !== 'GST') return { taxType: 'CGST_SGST', note: 'HST / VAT' };
+  if (!party) return { taxType: 'CGST_SGST', note: '' };
+  const gstin = String(party.tax_id || '').trim().toUpperCase();
+  if (party.gst_category === 'SEZ') {
+    return { taxType: 'IGST', note: `${gstin || 'SEZ'} · SEZ Supply → Auto IGST` };
+  }
+  const stateMatch = /^(\d{2})/.exec(gstin);
+  if (stateMatch) {
+    const stateCode = stateMatch[1];
+    if (stateCode !== '24') {
+      return { taxType: 'IGST', note: `GSTIN ${gstin} (State ${stateCode} ≠ 24) → Auto IGST` };
+    }
+    return { taxType: 'CGST_SGST', note: `GSTIN ${gstin} (State 24) → Auto CGST + SGST` };
+  }
+  return { taxType: 'CGST_SGST', note: `${party.gst_category || 'Unregistered'} → CGST + SGST` };
+};
+
+const generateDefaultLotNumber = (
+  sku: string | undefined,
+  recDate: string,
+  existingLots: Lot[],
+  extraUsed: string[],
+): string => {
+  const prefix = (sku || 'PUR').replace(/[^A-Za-z0-9]/g, '').toUpperCase().slice(0, 8) || 'PUR';
+  const ymd = (recDate || today()).replace(/-/g, '').slice(2);
+  const taken = new Set([
+    ...existingLots.map((l) => l.lot_number.trim().toUpperCase()),
+    ...extraUsed.map((x) => x.trim().toUpperCase()).filter(Boolean),
+  ]);
+  for (let i = 1; i < 9999; i += 1) {
+    const candidate = `LOT-${prefix}-${ymd}-${String(i).padStart(2, '0')}`;
+    if (!taken.has(candidate.toUpperCase())) return candidate;
+  }
+  return `LOT-${prefix}-${Date.now()}`;
+};
+
+const itemHasAltUnit = (it?: Item | null) => {
+  if (!it) return false;
+  const conv = Number(it.alt_unit_factor || 0);
+  return Boolean(
+    it.alt_unit && conv > 0 && it.alt_unit.trim().toLowerCase() !== (it.unit || '').trim().toLowerCase()
+  );
+};
+
+function QuickNewItemModal(props: {
+  company: CompanyDetails;
+  existingItems: Item[];
+  onClose: () => void;
+  onCreated: (created: Item) => void;
+}) {
+  const nextSkuNum = props.existingItems.length + 1;
+  const [form, setForm] = useState({
+    sku: `ITM-${String(nextSkuNum).padStart(4, '0')}`,
+    name: '',
+    category: 'RAW_MATERIAL',
+    unit: 'Kg',
+    alt_unit: '',
+    alt_unit_factor: '1',
+    hsn_code: '',
+    gst_rate: '18',
+    purchase_rate: '0',
+    selling_rate: '0',
+    batch_specs: '',
+  });
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState('');
+
+  const submit = async (event: FormEvent) => {
+    event.preventDefault();
+    setSaving(true);
+    setError('');
+    try {
+      const created = await request<Item>(`/companies/${props.company.id}/stock-items/`, {
+        method: 'POST',
+        body: JSON.stringify(form),
+      });
+      props.onCreated(created);
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : 'Could not create item.');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <div className="modal-backdrop" style={{ zIndex: 90 }} onClick={props.onClose}>
+      <section className="modal-card" style={{ width: '560px', maxWidth: '95vw' }} onClick={(e) => e.stopPropagation()}>
+        <div className="dialog-heading">
+          <div>
+            <p className="eyebrow">STOCK ITEM MASTER</p>
+            <h3 style={{ margin: 0 }}>+ Add New Item</h3>
+          </div>
+          <button type="button" className="icon-button" onClick={props.onClose}><X size={16} /></button>
+        </div>
+        {error && <div className="error-box" style={{ marginBottom: '10px' }}>{error}</div>}
+        <form className="form-grid" onSubmit={(e) => void submit(e)}>
+          <label>SKU / Code *<input required value={form.sku} onChange={(e) => setForm({ ...form, sku: e.target.value })} /></label>
+          <label>Item Name *<input required value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} placeholder="e.g. Poly Yarn 20D" /></label>
+          <label>Category
+            <select value={form.category} onChange={(e) => setForm({ ...form, category: e.target.value })}>
+              <option value="RAW_MATERIAL">Raw Material</option>
+              <option value="FINISHED_GOODS">Finished Goods</option>
+              <option value="PACKAGING">Packaging</option>
+              <option value="CONSUMABLES">Consumables</option>
+              <option value="UTILITY">Free / Utility</option>
+            </select>
+          </label>
+          <label>Primary Unit *
+            <select value={form.unit} onChange={(e) => setForm({ ...form, unit: e.target.value })}>
+              {['Kg', 'Ltr', 'Mtr', 'Nos', 'Pcs', 'Box', 'Drum', 'Roll', 'Ton'].map((u) => (
+                <option key={u} value={u}>{u}</option>
+              ))}
+            </select>
+          </label>
+          <label>Alt Unit (Optional)<input value={form.alt_unit} onChange={(e) => setForm({ ...form, alt_unit: e.target.value })} placeholder="e.g. Kg / Nos" /></label>
+          <label>1 Primary = Alt Factor<input type="number" min="0.0001" step="0.0001" value={form.alt_unit_factor} onChange={(e) => setForm({ ...form, alt_unit_factor: e.target.value })} /></label>
+          <label>HSN / SAC<input value={form.hsn_code} onChange={(e) => setForm({ ...form, hsn_code: e.target.value })} placeholder="e.g. 3907" /></label>
+          <label>GST %
+            <select value={form.gst_rate} onChange={(e) => setForm({ ...form, gst_rate: e.target.value })}>
+              {GST_SLABS.map((s) => <option key={s} value={s}>{s}%</option>)}
+            </select>
+          </label>
+          <label>Purchase Rate ({props.company.currency})<input type="number" min="0" step="0.01" value={form.purchase_rate} onChange={(e) => setForm({ ...form, purchase_rate: e.target.value })} /></label>
+          <label>Selling Rate ({props.company.currency})<input type="number" min="0" step="0.01" value={form.selling_rate} onChange={(e) => setForm({ ...form, selling_rate: e.target.value })} /></label>
+          <label className="form-wide">Specs / Notes<input value={form.batch_specs} onChange={(e) => setForm({ ...form, batch_specs: e.target.value })} placeholder="Grade / GSM / Color" /></label>
+          <div className="dialog-actions form-wide">
+            <button type="button" className="button secondary" onClick={props.onClose}>Cancel</button>
+            <button type="submit" className="button primary" disabled={saving}>{saving ? 'Saving…' : 'Save & Select Item'}</button>
+          </div>
+        </form>
+      </section>
+    </div>
+  );
+}
 type VoucherRow = {
   id: number; number: string; type: string; date: string; status: 'DRAFT' | 'POSTED' | 'REJECTED';
   narration: string; cost_centre: string; party_id?: number | null; party: string; party_tax_id?: string;
@@ -108,7 +263,9 @@ const buildTaxLines = (
 /* ============================================================================
    1. FULL MULTI-LINE SELLING PANEL (FIFO Lot Picker + GST/HST + A4 Print)
    ============================================================================ */
-type SaleLineDraft = { item_id: string; unit_price: string; selectedLots: Record<number, string> };
+type SaleLineDraft = {
+  item_id: string; unit_price: string; is_foc?: boolean; discount_percentage?: string; selectedLots: Record<number, string>;
+};
 
 export function SellingPanel(props: PanelProps) {
   const fmt = new Intl.NumberFormat(props.company.currency === 'INR' ? 'en-IN' : undefined, {
@@ -124,17 +281,20 @@ export function SellingPanel(props: PanelProps) {
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState<'ALL' | 'POSTED' | 'DRAFT'>('ALL');
   const [showModal, setShowModal] = useState(false);
+  const [editingId, setEditingId] = useState<number | null>(null);
+  const [newItemRowIdx, setNewItemRowIdx] = useState<number | null>(null);
   const [printVoucher, setPrintVoucher] = useState<VoucherRow | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [idemKey, setIdemKey] = useState(() => newIdemKey());
 
   const [form, setForm] = useState({
+    doc_type: 'TAX_INVOICE' as 'TAX_INVOICE' | 'PROFORMA' | 'CHALLAN' | 'JOB_WORK', transport_ref: '',
     date: today(), due_date: addDays(today(), 30), cost_centre: defaultCC,
     party_id: '', payment_mode: 'CREDIT' as 'CREDIT' | 'CASH' | 'BANK',
     tax_rate: '18', tax_type: 'CGST_SGST', narration: '',
   });
-  const [lines, setLines] = useState<SaleLineDraft[]>([{ item_id: '', unit_price: '', selectedLots: {} }]);
+  const [lines, setLines] = useState<SaleLineDraft[]>([{ item_id: '', unit_price: '', is_foc: false, discount_percentage: '0', selectedLots: {} }]);
 
   const refresh = async () => {
     const [partyRows, itemRows, lotRows, vRows] = await Promise.all([
@@ -153,14 +313,19 @@ export function SellingPanel(props: PanelProps) {
     void refresh().catch((r: unknown) => setError(r instanceof Error ? r.message : 'Could not load sales register.'));
   }, [props.company.id]);
 
+  const selectedCustomer = customers.find((c) => String(c.id) === form.party_id);
+  const gstAutoInfo = inferGstSplitFromParty(props.company, selectedCustomer);
+
   // Totals across lines
   const computedLines = lines.map((ln) => {
     const itemObj = items.find((it) => String(it.id) === ln.item_id);
     const itemLots = lots.filter((lt) => lt.item_id === itemObj?.id);
     const picked = itemLots.filter((lt) => Number(ln.selectedLots[lt.id] || 0) > 0);
-    const qty = picked.reduce((s, lt) => s + Number(ln.selectedLots[lt.id]), 0);
+    const qty = form.doc_type === 'PROFORMA' ? Number(ln.selectedLots[0] || 0) : picked.reduce((s, lt) => s + Number(ln.selectedLots[lt.id]), 0);
     const cogs = picked.reduce((s, lt) => s + Number(ln.selectedLots[lt.id]) * Number(lt.unit_cost), 0);
-    const lineBase = Math.round(qty * Number(ln.unit_price || 0) * 100) / 100;
+    const rate = ln.is_foc ? 0 : Number(ln.unit_price || 0);
+    const disc = ln.is_foc ? 0 : Math.min(100, Math.max(0, Number(ln.discount_percentage || 0)));
+    const lineBase = Math.round(qty * rate * (1 - disc / 100) * 100) / 100;
     return { ...ln, itemObj, itemLots, picked, qty, cogs, lineBase };
   });
   const totalBase = Math.round(computedLines.reduce((s, l) => s + l.lineBase, 0) * 100) / 100;
@@ -175,8 +340,12 @@ export function SellingPanel(props: PanelProps) {
     setError('');
     try {
       if (!form.party_id) throw new Error('Choose a Customer.');
-      if (computedLines.length === 0 || computedLines.some((l) => !l.itemObj || l.qty <= 0 || Number(l.unit_price) <= 0)) {
-        throw new Error('Each line needs an item, unit price, and exact positive quantities picked from FIFO lots.');
+      const isProforma = form.doc_type === 'PROFORMA';
+      if (computedLines.length === 0 || computedLines.some((l) => !l.itemObj || l.qty <= 0 || (!l.is_foc && Number(l.unit_price) <= 0))) {
+        throw new Error(isProforma ? 'Each line needs an item, rate, and quantity.' : 'Each line needs an item, unit price (unless FOC), and exact positive quantities picked from FIFO lots.');
+      }
+      if (totalGross <= 0) {
+        throw new Error('Invoice grand total must be greater than 0.00; keep at least one billed row alongside any FOC item.');
       }
       const lotMap = new Map<number, number>();
       for (const l of computedLines) {
@@ -216,21 +385,21 @@ export function SellingPanel(props: PanelProps) {
         line_total: l.lineBase.toFixed(2),
       }));
 
-      const res = await request<{ id: number; number: string }>(`/companies/${props.company.id}/vouchers/`, {
-        method: 'POST',
+      const res = await request<{ id: number; number: string }>(editingId ? `/vouchers/${editingId}/` : `/companies/${props.company.id}/vouchers/`, {
+        method: editingId ? 'PATCH' : 'POST',
         headers: { 'Idempotency-Key': idemKey },
         body: JSON.stringify({
           voucher_type: 'SAL',
           date: form.date,
           cost_centre: props.staffLocked ? props.company.default_cost_centre : form.cost_centre,
           party_id: Number(form.party_id),
-          narration: form.narration.trim() || `Sales: ${lineItemsMeta.map((x) => `${x.item_name} (${x.quantity})`).join(', ')}`,
+          narration: [form.doc_type === 'PROFORMA' ? '[PROFORMA INVOICE]' : form.doc_type === 'CHALLAN' ? '[DELIVERY CHALLAN]' : form.doc_type === 'JOB_WORK' ? '[JOB WORK INVOICE · SAC 9988]' : '', form.transport_ref ? `Dispatch/LR: ${form.transport_ref.trim()}` : '', form.narration.trim() || `Sales: ${lineItemsMeta.map((x) => `${x.item_name} (${x.quantity})`).join(', ')}`].filter(Boolean).join(' · '),
           lines: glLines,
           gross_amount: totalGross.toFixed(2),
           base_amount: totalBase.toFixed(2),
           tax_amount: totalTax.toFixed(2),
           payment_status: form.payment_mode === 'CREDIT' ? 'UNPAID' : 'PAID',
-          lot_allocations: lotAllocations,
+          lot_allocations: form.doc_type === 'PROFORMA' ? [] : lotAllocations,
           metadata: {
             ...(lineItemsMeta.length === 1 ? { item_id: lineItemsMeta[0].item_id, quantity: lineItemsMeta[0].quantity } : {}),
             total_quantity: totalQty.toFixed(3),
@@ -239,12 +408,14 @@ export function SellingPanel(props: PanelProps) {
             due_date: form.due_date,
             tax_rate: form.tax_rate,
             tax_type: form.tax_type,
+            doc_type: form.doc_type,
+            transport_ref: form.transport_ref,
             line_items: lineItemsMeta,
           },
         }),
       });
       setIdemKey(newIdemKey());
-      setShowModal(false);
+      setShowModal(false); setEditingId(null);
       setLines([{ item_id: '', unit_price: '', selectedLots: {} }]);
       setForm({ ...form, narration: '' });
       await refresh();
@@ -359,6 +530,74 @@ export function SellingPanel(props: PanelProps) {
                         <button type="button" className="button secondary small-button" onClick={() => setPrintVoucher(v)}>
                           <Printer size={12} /> Print
                         </button>
+                        <button type="button" className="button secondary small-button" onClick={() => {
+                          const meta = (v.metadata || {}) as Record<string, any>;
+                          setEditingId(v.id);
+                          setForm({
+                            doc_type: (meta.doc_type || 'TAX_INVOICE') as any,
+                            transport_ref: String(meta.transport_ref || ''),
+                            date: v.date,
+                            due_date: String(meta.due_date || addDays(v.date, 30)),
+                            cost_centre: v.cost_centre || defaultCC,
+                            party_id: String(v.party_id || ''),
+                            payment_mode: (meta.payment_mode || 'CREDIT') as any,
+                            tax_rate: String(meta.tax_rate || '18'),
+                            tax_type: String(meta.tax_type || 'CGST_SGST'),
+                            narration: v.narration || '',
+                          });
+                          const mLines = Array.isArray(meta.line_items) ? meta.line_items : [];
+                          if (mLines.length > 0) {
+                            setLines(mLines.map((ml: any) => ({
+                              item_id: String(ml.item_id || ''),
+                              unit_price: String(ml.unit_price || '0'),
+                              is_foc: Number(ml.unit_price || 0) === 0,
+                              discount_percentage: '0',
+                              selectedLots: {},
+                            })));
+                          }
+                          setShowModal(true);
+                        }}>Edit</button>
+                        <button type="button" className="button danger small-button" disabled={busy} onClick={async () => {
+                          if (!window.confirm(`Delete invoice ${v.number}?`)) return;
+                          setBusy(true);
+                          try {
+                            await request(`/vouchers/${v.id}/`, { method: 'DELETE' });
+                            props.onMessage(`Deleted ${v.number}.`);
+                            await refresh(); await props.onRefresh();
+                          } catch (err) {
+                            setError(err instanceof Error ? err.message : 'Unable to delete invoice.');
+                          } finally {
+                            setBusy(false);
+                          }
+                        }}>Delete</button>
+                        {String((v.metadata as Record<string, unknown> | undefined)?.doc_type || '') === 'PROFORMA' && (
+                          <button type="button" className="button primary small-button" onClick={() => {
+                            const meta = (v.metadata || {}) as Record<string, any>;
+                            const metaLines = Array.isArray(meta.line_items) ? meta.line_items : [];
+                            setForm({
+                              doc_type: 'TAX_INVOICE',
+                              transport_ref: String(meta.transport_ref || ''),
+                              date: today(),
+                              due_date: addDays(today(), 30),
+                              cost_centre: v.cost_centre || defaultCC,
+                              party_id: String(v.party_id || ''),
+                              payment_mode: (meta.payment_mode || 'CREDIT') as any,
+                              tax_rate: String(meta.tax_rate || '18'),
+                              tax_type: String(meta.tax_type || 'CGST_SGST'),
+                              narration: `Converted from Proforma ${v.number}`,
+                            });
+                            if (metaLines.length > 0) {
+                              setLines(metaLines.map((ml: any) => ({
+                                item_id: String(ml.item_id || ''),
+                                unit_price: String(ml.unit_price || '0'),
+                                is_foc: Number(ml.unit_price || 0) === 0,
+                                discount_percentage: '0',
+                                selectedLots: {},
+                              })));
+                            }
+                            setShowModal(true);
+                          }}>Convert → Tax Invoice</button>
+                        )}
                         {canApprove && v.status === 'DRAFT' && (
                           <>
                             <button type="button" className="button primary small-button" disabled={busy} onClick={() => void approveOrReject(v.id, 'approve')}>Approve</button>
@@ -377,19 +616,42 @@ export function SellingPanel(props: PanelProps) {
 
       {showModal && (
         <div className="modal-backdrop">
-          <section className="modal-card" style={{ width: '940px', maxWidth: '96vw', maxHeight: '92vh', overflowY: 'auto' }}>
+          <section className="modal-card" style={{ width: '82vw', maxWidth: '1320px', maxHeight: '92vh', overflowY: 'auto' }}>
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '10px' }}>
               <h3>Create Sales Invoice (Multi-Line + FIFO Lot Picker)</h3>
               <button type="button" className="button secondary small-button" onClick={() => setShowModal(false)}><X size={15} /></button>
             </div>
             {error && <div className="error-box">{error}</div>}
             <form onSubmit={(e) => void submitSale(e)} style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
+              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '10px', background: '#f8fafc', padding: '10px 12px', borderRadius: '8px', border: '1px solid #cbd5e1' }}>
+                <label>Document Type *
+                  <select value={form.doc_type} onChange={(e) => setForm({ ...form, doc_type: e.target.value as any })}>
+                    <option value="TAX_INVOICE">Tax Invoice (GST + Stock Out)</option>
+                    <option value="PROFORMA">Proforma Invoice (PI / Estimate — No Stock Out)</option>
+                    <option value="CHALLAN">Delivery Challan (Dispatch + Stock Out)</option>
+                    <option value="JOB_WORK">Job Work Invoice (SAC 9988 · Conversion Charges)</option>
+                  </select>
+                </label>
+                <label>Dispatch / Transport / Vehicle / LR No.
+                  <input placeholder="e.g. VRL Logistics · LR-8841 · GJ-01-AB-1234" value={form.transport_ref} onChange={(e) => setForm({ ...form, transport_ref: e.target.value })} />
+                </label>
+              </div>
               <div className="form-grid">
                 <label>Customer *
-                  <select required value={form.party_id} onChange={(e) => setForm({ ...form, party_id: e.target.value })}>
+                  <select
+                    required
+                    value={form.party_id}
+                    onChange={(e) => {
+                      const nextPartyId = e.target.value;
+                      const partyObj = customers.find((c) => String(c.id) === nextPartyId);
+                      const detected = inferGstSplitFromParty(props.company, partyObj);
+                      setForm({ ...form, party_id: nextPartyId, tax_type: detected.taxType });
+                    }}
+                  >
                     <option value="">Select customer</option>
-                    {customers.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
+                    {customers.map((c) => <option key={c.id} value={c.id}>{c.name}{c.tax_id ? ` (${c.tax_id})` : ''}</option>)}
                   </select>
+                  {gstAutoInfo.note && <small className="muted" style={{ color: '#0369a1', fontWeight: 600 }}>{gstAutoInfo.note}</small>}
                 </label>
                 <label>Cost Centre *
                   <select disabled={props.staffLocked} value={form.cost_centre} onChange={(e) => setForm({ ...form, cost_centre: e.target.value })}>
@@ -420,27 +682,62 @@ export function SellingPanel(props: PanelProps) {
                 )}
               </div>
 
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
                 <strong>Invoice Line Items ({lines.length})</strong>
-                <button type="button" className="button secondary small-button" onClick={() => setLines([...lines, { item_id: '', unit_price: '', selectedLots: {} }])}>
-                  + Add Item Row
-                </button>
+                <div className="button-row">
+                  <button type="button" className="button secondary small-button" onClick={() => setNewItemRowIdx(lines.length - 1)}>
+                    + New Item
+                  </button>
+                  <button type="button" className="button secondary small-button" onClick={() => setLines([...lines, { item_id: '', unit_price: '', is_foc: false, discount_percentage: '0', selectedLots: {} }])}>
+                    + Add Item Row
+                  </button>
+                </div>
               </div>
 
               {computedLines.map((ln, idx) => (
                 <div key={idx} style={{ border: '1px solid #cbd5e1', borderRadius: '8px', padding: '12px', background: '#f8fafc' }}>
-                  <div style={{ display: 'grid', gridTemplateColumns: lines.length > 1 ? '2fr 1fr 1fr auto' : '2fr 1fr 1fr', gap: '10px', alignItems: 'end', marginBottom: '10px' }}>
+                  <div style={{ display: 'grid', gridTemplateColumns: lines.length > 1 ? '2fr 80px 76px 1fr 56px 76px 1fr auto' : '2fr 80px 76px 1fr 56px 76px 1fr', gap: '8px', alignItems: 'end', marginBottom: '10px' }}>
                     <label>Stock Item *
-                      <select required value={ln.item_id} onChange={(e) => { const n = [...lines]; n[idx] = { item_id: e.target.value, unit_price: ln.unit_price, selectedLots: {} }; setLines(n); }}>
+                      <select
+                        required
+                        value={ln.item_id}
+                        onChange={(e) => {
+                          const pickedItem = items.find((it) => String(it.id) === e.target.value);
+                          const n = [...lines];
+                          n[idx] = {
+                            item_id: e.target.value,
+                            unit_price: pickedItem && Number(pickedItem.selling_rate || 0) > 0 ? String(pickedItem.selling_rate) : ln.unit_price,
+                            is_foc: ln.is_foc || false,
+                            discount_percentage: ln.discount_percentage ?? '0',
+                            selectedLots: {},
+                          };
+                          setLines(n);
+                          if (pickedItem?.gst_rate !== undefined) {
+                            setForm((cur) => ({ ...cur, tax_rate: snapGstSlab(pickedItem.gst_rate) }));
+                          }
+                        }}
+                      >
                         <option value="">Select item</option>
-                        {items.map((it) => <option key={it.id} value={it.id}>{it.sku} · {it.name} (Avail: {it.available_stock ?? '0'} {it.unit})</option>)}
+                        {items.map((it) => <option key={it.id} value={it.id}>{it.sku} · {it.name} ({it.unit} · Avail: {it.available_stock ?? '0'})</option>)}
                       </select>
                     </label>
-                    <label>Unit Sale Price ({props.company.currency}) *
-                      <input type="number" min="0.01" step="0.01" required value={ln.unit_price} onChange={(e) => { const n = [...lines]; n[idx] = { ...ln, unit_price: e.target.value }; setLines(n); }} />
+                    <label>HSN
+                      <input readOnly value={ln.itemObj?.hsn_code || '—'} style={{ textAlign: 'center', background: '#f1f5f9', color: '#0369a1', fontWeight: 700 }} />
+                    </label>
+                    <label>Unit
+                      <input readOnly value={ln.itemObj?.unit || '—'} style={{ textAlign: 'center', background: '#f1f5f9', fontWeight: 700 }} />
+                    </label>
+                    <label>Sale Price ({props.company.currency}) *
+                      <input type="number" min="0" step="0.01" disabled={Boolean(ln.is_foc)} required={!ln.is_foc} value={ln.is_foc ? '0' : ln.unit_price} onChange={(e) => { const n = [...lines]; n[idx] = { ...ln, unit_price: e.target.value }; setLines(n); }} />
+                    </label>
+                    <label style={{ textAlign: 'center' }}>FOC
+                      <input type="checkbox" checked={Boolean(ln.is_foc)} onChange={(e) => { const n = [...lines]; n[idx] = { ...ln, is_foc: e.target.checked, unit_price: e.target.checked ? '0' : ln.unit_price }; setLines(n); }} style={{ width: '18px', height: '18px', margin: '8px auto 0' }} />
+                    </label>
+                    <label>Disc %
+                      <input type="number" min="0" max="100" step="0.01" disabled={Boolean(ln.is_foc)} value={ln.discount_percentage ?? '0'} onChange={(e) => { const n = [...lines]; n[idx] = { ...ln, discount_percentage: e.target.value }; setLines(n); }} />
                     </label>
                     <div>
-                      <span className="muted" style={{ fontSize: '11px' }}>Line Qty / Base Total</span>
+                      <span className="muted" style={{ fontSize: '11px' }}>Qty / Line Net</span>
                       <div style={{ fontWeight: 700, marginTop: '4px' }}>{ln.qty.toFixed(3)} {ln.itemObj?.unit || ''} · {fmt.format(ln.lineBase)}</div>
                     </div>
                     {lines.length > 1 && (
@@ -448,16 +745,30 @@ export function SellingPanel(props: PanelProps) {
                     )}
                   </div>
 
-                  {ln.itemObj && (
+                  {ln.itemObj && form.doc_type === 'PROFORMA' && (
+                    <div style={{ display: 'flex', gap: '10px', alignItems: 'center', background: '#eff6ff', padding: '8px 12px', borderRadius: '6px', border: '1px solid #bae6fd' }}>
+                      <strong style={{ fontSize: '12.5px', color: '#0369a1' }}>Proforma Order Qty ({ln.itemObj.unit}):</strong>
+                      <input type="number" step="0.001" min="0.001" required value={ln.selectedLots[0] || ''} onChange={(e) => { const n = [...lines]; n[idx] = { ...ln, selectedLots: { 0: e.target.value } }; setLines(n); }} style={{ width: '160px', background: '#fff' }} />
+                      <span className="muted" style={{ fontSize: '12px' }}>No FIFO stock is deducted on a Proforma Invoice until converted to Tax Invoice.</span>
+                    </div>
+                  )}
+                  {ln.itemObj && form.doc_type !== 'PROFORMA' && (
                     <div className="table-scroll" style={{ background: '#fff' }}>
                       <table>
                         <thead><tr><th>FIFO Lot No.</th><th>Received</th><th>Available Qty</th><th>Unit Cost</th><th>Batch Specs</th><th>Pick Exact Qty</th></tr></thead>
                         <tbody>
                           {ln.itemLots.length === 0 ? (
                             <tr><td colSpan={6}>No lots available for {ln.itemObj.name}.</td></tr>
-                          ) : ln.itemLots.map((lt) => (
+                          ) : ln.itemLots.map((lt, ltIdx) => (
                             <tr key={lt.id}>
-                              <td className="mono">{lt.lot_number}</td>
+                              <td className="mono">
+                                {lt.lot_number}{' '}
+                                {ltIdx === 0 && ln.itemLots.filter((x) => Number(x.available_quantity) > 0).length > 1 && Number(lt.available_quantity) > 0 && (
+                                  <span style={{ fontSize: '10.5px', background: '#fef3c7', color: '#92400e', padding: '1px 6px', borderRadius: '999px', fontWeight: 800 }}>
+                                    OLDEST (Deliver 1st)
+                                  </span>
+                                )}
+                              </td>
                               <td>{lt.received_date}</td>
                               <td>{lt.available_quantity} {lt.unit}</td>
                               <td>{lt.unit_cost}</td>
@@ -501,26 +812,72 @@ export function SellingPanel(props: PanelProps) {
         </div>
       )}
 
+      {newItemRowIdx !== null && (
+        <QuickNewItemModal
+          company={props.company}
+          existingItems={items}
+          onClose={() => setNewItemRowIdx(null)}
+          onCreated={(created) => {
+            setItems((prev) => [...prev, created]);
+            setLines((prev) => prev.map((row, rIdx) => (
+              rIdx === newItemRowIdx
+                ? {
+                  ...row,
+                  item_id: String(created.id),
+                  unit_price: Number(created.selling_rate || 0) > 0 ? String(created.selling_rate) : row.unit_price,
+                  selectedLots: {},
+                }
+                : row
+            )));
+            if (created.gst_rate !== undefined) {
+              setForm((cur) => ({ ...cur, tax_rate: snapGstSlab(created.gst_rate) }));
+            }
+            setNewItemRowIdx(null);
+            props.onMessage(`Created item ${created.sku} · ${created.name} (${created.unit}).`);
+          }}
+        />
+      )}
+
       {printVoucher && (
         <div className="print-preview">
-          <button className="button secondary" onClick={() => setPrintVoucher(null)}>Close invoice preview</button>
           <SalesInvoicePrint
-            company={{ name: props.company.name }}
-            customer={{ name: printVoucher.party || 'Customer', taxId: printVoucher.party_tax_id }}
+            onClose={() => setPrintVoucher(null)}
+            transportRef={String((printVoucher.metadata as any)?.transport_ref || '')}
+            company={{
+              name: props.company.name,
+              address: (props.company as any).address || 'Plot 42, GIDC Industrial Estate, Odhav, Ahmedabad, Gujarat - 382415',
+              taxId: (props.company as any).gstin || (props.company as any).tax_id || '24AABCU9603R1ZM',
+              registrationId: (props.company as any).pan || 'AABCU9603R',
+              state: (props.company as any).state || (props.company.country === 'IN' ? 'Gujarat (24)' : props.company.country),
+              phone: (props.company as any).phone || '+91 79 2287 4410',
+              email: (props.company as any).email || 'accounts@unitbiz.in',
+            }}
+            customer={(() => {
+              const pObj = customers.find((c) => c.id === printVoucher.party_id || c.name === printVoucher.party);
+              return { name: printVoucher.party || 'Customer', taxId: printVoucher.party_tax_id || pObj?.tax_id, address: (pObj as any)?.address, state: (pObj as any)?.state };
+            })()}
             invoiceNumber={printVoucher.number}
             invoiceDate={printVoucher.date}
             dueDate={printVoucher.metadata?.due_date}
             currency={props.company.currency}
+            taxRate={Number(printVoucher.metadata?.tax_rate || 18)}
+            taxType={String(printVoucher.metadata?.tax_type || 'CGST_SGST')}
+            approvalStatus={printVoucher.status}
             lines={(printVoucher.metadata?.line_items || [{
               item_name: printVoucher.narration, quantity: 1, unit: 'Lot', unit_price: printVoucher.base, line_total: printVoucher.base,
-            }]).map((li) => ({
-              description: li.item_name || printVoucher.narration,
-              quantity: Number(li.quantity || 1),
-              unit: li.unit || '',
-              unitPrice: Number(li.unit_price || printVoucher.base || 0),
-              taxAmount: 0,
-              lineTotal: Number(li.line_total || printVoucher.base || 0),
-            }))}
+            }]).map((li: any) => {
+              const itObj = items.find((it) => it.id === li.item_id || it.sku === li.sku);
+              return {
+                description: li.item_name || printVoucher.narration,
+                hsnCode: li.hsn_code || itObj?.hsn_code || '-',
+                quantity: Number(li.quantity || 1),
+                unit: li.unit || itObj?.unit || '',
+                unitPrice: Number(li.unit_price || printVoucher.base || 0),
+                discountPct: Number(li.discount_percentage || 0),
+                taxAmount: 0,
+                lineTotal: Number(li.line_total || printVoucher.base || 0),
+              };
+            })}
             grossAmount={Number(printVoucher.gross || 0)}
             baseAmount={Number(printVoucher.base || 0)}
             taxAmount={Number(printVoucher.tax || 0)}
@@ -536,12 +893,23 @@ export function SellingPanel(props: PanelProps) {
 /* ============================================================================
    2. FULL MULTI-LINE BUYING PANEL (Distinct Lots + Input Tax + A4 Print)
    ============================================================================ */
-type BuyLineDraft = { item_id: string; lot_number: string; quantity: string; unit_cost: string; batch_specs: string };
+type BuyLineDraft = {
+  item_id: string;
+  billed_unit: string;
+  lot_number: string;
+  lot_manual?: boolean;
+  quantity: string;
+  unit_cost: string;
+  discount_percentage: string;
+  is_foc: boolean;
+  batch_specs: string;
+};
 
 export function BuyingPanel(props: PanelProps) {
   const fmt = new Intl.NumberFormat(props.company.currency === 'INR' ? 'en-IN' : undefined, {
     style: 'currency', currency: props.company.currency, minimumFractionDigits: 2,
   });
+  const symbol = props.company.currency === 'INR' ? '₹' : '$';
   const defaultCC = props.staffLocked ? (props.company.default_cost_centre || 'FACTORY') : (props.costCentre === 'ALL' ? 'FACTORY' : props.costCentre);
   const canApprove = ['ADMIN', 'OWNER', 'ACCOUNTANT', 'CA', 'MANAGER', 'GM', 'CEO'].includes(props.company.role || '');
 
@@ -551,16 +919,33 @@ export function BuyingPanel(props: PanelProps) {
   const [bills, setBills] = useState<VoucherRow[]>([]);
   const [search, setSearch] = useState('');
   const [showModal, setShowModal] = useState(false);
+  const [editingId, setEditingId] = useState<number | null>(null);
+  const [showDumpModal, setShowDumpModal] = useState(false);
+  const [dumpRows, setDumpRows] = useState<{ item_id: string; quantity: string; unit_cost: string; lot_number: string }[]>([{ item_id: '', quantity: '', unit_cost: '', lot_number: `LOT-OP-${today().replace(/-/g, '').slice(2)}-01` }]);
+  const [showLotsRegister, setShowLotsRegister] = useState(false);
+  const [newItemRowIdx, setNewItemRowIdx] = useState<number | null>(null);
+  const [dualDraft, setDualDraft] = useState<Record<string, string>>({});
   const [printBill, setPrintBill] = useState<VoucherRow | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [idemKey, setIdemKey] = useState(() => newIdemKey());
 
   const [form, setForm] = useState({
-    supplier_id: '', received_date: today(), due_date: addDays(today(), 30),
+    supplier_id: '', supplier_bill_no: '', receipt_mode: 'Road Transport (LR / Truck)', vehicle_lr_no: '', received_date: today(), due_date: addDays(today(), 30),
     tax_rate: '18', tax_type: 'CGST_SGST', cost_centre: defaultCC, narration: '',
   });
-  const [lines, setLines] = useState<BuyLineDraft[]>([{ item_id: '', lot_number: '', quantity: '', unit_cost: '', batch_specs: '' }]);
+  const makeBlankLine = (recDate: string, lotRows: Lot[], currentLines: BuyLineDraft[]): BuyLineDraft => ({
+    item_id: '',
+    billed_unit: '',
+    lot_number: generateDefaultLotNumber(undefined, recDate, lotRows, currentLines.map((l) => l.lot_number)),
+    lot_manual: false,
+    quantity: '1',
+    unit_cost: '0',
+    discount_percentage: '0',
+    is_foc: false,
+    batch_specs: '',
+  });
+  const [lines, setLines] = useState<BuyLineDraft[]>([makeBlankLine(today(), [], [])]);
 
   const refresh = async () => {
     const [partyRows, itemRows, lotRows, vRows] = await Promise.all([
@@ -579,9 +964,106 @@ export function BuyingPanel(props: PanelProps) {
     void refresh().catch((r: unknown) => setError(r instanceof Error ? r.message : 'Could not load purchases.'));
   }, [props.company.id]);
 
-  const totalBase = Math.round(lines.reduce((s, l) => s + Number(l.quantity || 0) * Number(l.unit_cost || 0), 0) * 100) / 100;
+  const selectedSupplier = suppliers.find((s) => String(s.id) === form.supplier_id);
+  const gstAutoInfo = inferGstSplitFromParty(props.company, selectedSupplier);
+
+  const computedBuyLines = lines.map((ln) => {
+    const itemObj = items.find((it) => String(it.id) === ln.item_id);
+    const hasAlt = itemHasAltUnit(itemObj);
+    const conv = Number(itemObj?.alt_unit_factor || 1);
+    const activeUnit = ln.billed_unit || itemObj?.unit || '';
+    const isAltSelected = hasAlt && activeUnit.toLowerCase() === String(itemObj?.alt_unit || '').toLowerCase();
+    const billedQty = Number(ln.quantity || 0);
+    const stockQty = isAltSelected && conv > 0 ? billedQty / conv : billedQty;
+    const rateNum = ln.is_foc ? 0 : Number(ln.unit_cost || 0);
+    const discNum = ln.is_foc ? 0 : Math.min(100, Math.max(0, Number(ln.discount_percentage || 0)));
+    const grossLine = billedQty * rateNum;
+    const netLine = Math.max(0, Math.round((grossLine - (grossLine * discNum) / 100) * 100) / 100);
+    const stockUnitCost = ln.is_foc || billedQty <= 0 || stockQty <= 0 ? 0 : (billedQty * rateNum) / stockQty;
+    return { ...ln, itemObj, hasAlt, conv, activeUnit, isAltSelected, billedQty, stockQty, netLine, stockUnitCost };
+  });
+
+  const totalBase = Math.round(computedBuyLines.reduce((s, l) => s + l.netLine, 0) * 100) / 100;
   const totalTax = Math.round(totalBase * Number(form.tax_rate || 0)) / 100;
   const totalGross = Math.round((totalBase + totalTax) * 100) / 100;
+
+  const selectItemForRow = (idx: number, nextItem: Item | undefined) => {
+    setDualDraft((prev) => {
+      const n = { ...prev };
+      delete n[`${idx}-base`];
+      delete n[`${idx}-alt`];
+      return n;
+    });
+    setLines((prev) => {
+      const otherLots = prev.filter((_, i) => i !== idx).map((x) => x.lot_number);
+      return prev.map((row, i) => {
+        if (i !== idx) return row;
+        if (!nextItem) return { ...row, item_id: '', billed_unit: '', unit_cost: '0' };
+        const defaultRate = Number(nextItem.purchase_rate || 0) > 0 ? String(nextItem.purchase_rate) : row.unit_cost;
+        const autoLot = row.lot_manual
+          ? row.lot_number
+          : generateDefaultLotNumber(nextItem.sku, form.received_date, lots, otherLots);
+        return {
+          ...row,
+          item_id: String(nextItem.id),
+          billed_unit: nextItem.unit,
+          lot_number: autoLot,
+          unit_cost: row.is_foc ? '0' : defaultRate,
+          batch_specs: row.batch_specs || nextItem.batch_specs || '',
+        };
+      });
+    });
+    if (nextItem?.gst_rate !== undefined) {
+      setForm((cur) => ({ ...cur, tax_rate: snapGstSlab(nextItem.gst_rate) }));
+    }
+  };
+
+  const changeBillUnit = (idx: number, nextUnit: string) => {
+    setDualDraft((prev) => {
+      const n = { ...prev };
+      delete n[`${idx}-base`];
+      delete n[`${idx}-alt`];
+      return n;
+    });
+    setLines((prev) => prev.map((row, i) => {
+      if (i !== idx) return row;
+      const itemObj = items.find((it) => String(it.id) === row.item_id);
+      if (!itemObj || !itemHasAltUnit(itemObj)) return { ...row, billed_unit: itemObj?.unit || '' };
+      const conv = Number(itemObj.alt_unit_factor || 1);
+      const prevUnit = row.billed_unit || itemObj.unit;
+      const wasAlt = prevUnit.toLowerCase() === String(itemObj.alt_unit || '').toLowerCase();
+      const isAlt = nextUnit.toLowerCase() === String(itemObj.alt_unit || '').toLowerCase();
+      if (wasAlt === isAlt) return { ...row, billed_unit: nextUnit };
+      const oldQty = parseFloat(row.quantity) || 0;
+      const nextQty = oldQty > 0 ? Number((isAlt ? oldQty * conv : oldQty / conv).toFixed(isAlt ? 2 : 4)).toString() : row.quantity;
+      const oldRate = parseFloat(row.unit_cost) || 0;
+      const baseRate = oldRate > 0 ? oldRate : Number(itemObj.purchase_rate || 0);
+      const nextRate = row.is_foc ? '0' : (isAlt ? (oldRate > 0 ? oldRate / conv : baseRate / conv) : (oldRate > 0 ? oldRate * conv : baseRate)).toFixed(2);
+      return { ...row, billed_unit: nextUnit, quantity: nextQty, unit_cost: nextRate };
+    }));
+  };
+
+  const handleDualBuyQty = (idx: number, mode: 'base' | 'alt', rawVal: string, isAltSelected: boolean, conv: number) => {
+    const isDirect = (mode === 'alt' && isAltSelected) || (mode === 'base' && !isAltSelected);
+    if (isDirect) {
+      setDualDraft((prev) => {
+        const n = { ...prev };
+        delete n[`${idx}-${mode === 'base' ? 'alt' : 'base'}`];
+        return n;
+      });
+      setLines((prev) => prev.map((r, i) => (i === idx ? { ...r, quantity: rawVal } : r)));
+    } else {
+      setDualDraft((prev) => ({ ...prev, [`${idx}-${mode}`]: rawVal }));
+      setLines((prev) => prev.map((r, i) => {
+        if (i !== idx) return r;
+        if (rawVal === '') return { ...r, quantity: '' };
+        const num = parseFloat(rawVal);
+        if (Number.isNaN(num)) return r;
+        const converted = mode === 'base' ? num * conv : num / conv;
+        return { ...r, quantity: Number(converted.toFixed(mode === 'base' ? 2 : 4)).toString() };
+      }));
+    }
+  };
 
   const submitBill = async (event: FormEvent) => {
     event.preventDefault();
@@ -589,8 +1071,11 @@ export function BuyingPanel(props: PanelProps) {
     setError('');
     try {
       if (!form.supplier_id) throw new Error('Choose a Supplier.');
-      if (lines.some((l) => !l.item_id || !l.lot_number.trim() || Number(l.quantity) <= 0 || Number(l.unit_cost) <= 0)) {
-        throw new Error('Each line needs an item, unique lot number, positive qty, and positive unit cost.');
+      if (computedBuyLines.some((l) => !l.item_id || !l.lot_number.trim() || l.stockQty <= 0 || (!l.is_foc && Number(l.unit_cost) <= 0))) {
+        throw new Error('Each line needs an item, unique lot number, positive quantity, and positive rate (unless marked FOC).');
+      }
+      if (totalGross <= 0) {
+        throw new Error('Purchase bill total must be greater than 0.00; keep at least one priced row alongside any FOC item.');
       }
       let taxLines: { account_code: string; amount: string }[] = [];
       if (totalTax > 0) {
@@ -606,32 +1091,84 @@ export function BuyingPanel(props: PanelProps) {
           ].filter((x) => Number(x.amount) > 0);
         }
       }
-      const res = await request<{ number: string }>(`/companies/${props.company.id}/lots/`, {
-        method: 'POST',
-        headers: { 'Idempotency-Key': idemKey },
-        body: JSON.stringify({
-          voucher_type: 'PUR',
-          party_id: Number(form.supplier_id),
-          received_date: form.received_date,
-          due_date: form.due_date,
-          tax_rate: form.tax_rate,
-          tax_type: form.tax_type,
-          tax_amount: totalTax.toFixed(2),
-          tax_lines: taxLines,
-          cost_centre: props.staffLocked ? props.company.default_cost_centre : form.cost_centre,
-          narration: form.narration.trim(),
-          items: lines.map((l) => ({
-            item_id: Number(l.item_id),
-            lot_number: l.lot_number.trim(),
-            quantity: l.quantity,
-            unit_cost: l.unit_cost,
-            batch_specs: l.batch_specs.trim(),
-          })),
-        }),
-      });
+      let res: { number: string };
+      if (editingId) {
+        const netBase = computedBuyLines.reduce((s, l) => s + (l.is_foc ? 0 : l.stockQty * l.stockUnitCost), 0);
+        const grossTotal = netBase + totalTax;
+        const patchLines = [
+          { account_code: '1200', debit: netBase.toFixed(2), credit: '0.00', description: 'Inventory' },
+          ...taxLines.map((t) => ({ account_code: t.account_code, debit: t.amount, credit: '0.00', description: 'Input Tax' })),
+          { account_code: '2100', debit: '0.00', credit: grossTotal.toFixed(2), description: 'Accounts Payable' },
+        ];
+        res = await request<{ number: string }>(`/vouchers/${editingId}/`, {
+          method: 'PATCH',
+          body: JSON.stringify({
+            date: form.received_date,
+            cost_centre: props.staffLocked ? props.company.default_cost_centre : form.cost_centre,
+            party_id: Number(form.supplier_id),
+            narration: form.narration.trim(),
+            gross_amount: grossTotal.toFixed(2),
+            base_amount: netBase.toFixed(2),
+            tax_amount: totalTax.toFixed(2),
+            payment_status: 'UNPAID',
+            lines: patchLines,
+            metadata: {
+              due_date: form.due_date,
+              tax_rate: form.tax_rate,
+              tax_type: form.tax_type,
+              supplier_bill_no: form.supplier_bill_no,
+              receipt_mode: form.receipt_mode,
+              vehicle_lr_no: form.vehicle_lr_no,
+              line_items: computedBuyLines.map((l) => ({
+                item_id: Number(l.item_id),
+                lot_number: l.lot_number.trim(),
+                quantity: l.stockQty.toFixed(3),
+                billed_qty: l.billedQty.toFixed(3),
+                billed_unit: l.activeUnit || l.itemObj?.unit || '',
+                unit_cost: l.is_foc ? '0.0000' : l.stockUnitCost.toFixed(4),
+                discount_percentage: l.is_foc ? '0' : (l.discount_percentage || '0'),
+                is_foc: l.is_foc,
+                batch_specs: l.batch_specs.trim(),
+              })),
+            },
+          }),
+        });
+      } else {
+        res = await request<{ number: string }>(`/companies/${props.company.id}/lots/`, {
+          method: 'POST',
+          headers: { 'Idempotency-Key': idemKey },
+          body: JSON.stringify({
+            voucher_type: 'PUR',
+            party_id: Number(form.supplier_id),
+            received_date: form.received_date,
+            due_date: form.due_date,
+            supplier_bill_no: form.supplier_bill_no.trim(),
+            receipt_mode: form.receipt_mode,
+            vehicle_lr_no: form.vehicle_lr_no.trim(),
+            transport_ref: form.vehicle_lr_no.trim(),
+            tax_rate: form.tax_rate,
+            tax_type: form.tax_type,
+            tax_amount: totalTax.toFixed(2),
+            tax_lines: taxLines,
+            cost_centre: props.staffLocked ? props.company.default_cost_centre : form.cost_centre,
+            narration: form.narration.trim(),
+            items: computedBuyLines.map((l) => ({
+              item_id: Number(l.item_id),
+              lot_number: l.lot_number.trim(),
+              quantity: l.stockQty.toFixed(3),
+              billed_qty: l.billedQty.toFixed(3),
+              billed_unit: l.activeUnit || l.itemObj?.unit || '',
+              unit_cost: l.is_foc ? '0.0000' : l.stockUnitCost.toFixed(4),
+              discount_percentage: l.is_foc ? '0' : (l.discount_percentage || '0'),
+              is_foc: l.is_foc,
+              batch_specs: l.batch_specs.trim(),
+            })),
+          }),
+        });
+      }
       setIdemKey(newIdemKey());
-      setShowModal(false);
-      setLines([{ item_id: '', lot_number: '', quantity: '', unit_cost: '', batch_specs: '' }]);
+      setShowModal(false); setEditingId(null);
+      setLines([makeBlankLine(form.received_date, lots, [])]);
       await refresh();
       await props.onRefresh();
       props.onMessage(`Supplier bill & distinct lot(s) saved as ${res.number}; stock increases after approval.`);
@@ -667,14 +1204,34 @@ export function BuyingPanel(props: PanelProps) {
             <h3>Purchase Bills &amp; Inward Lots (Multi-Line + ITC)</h3>
             <p>Each line creates a unique FIFO Lot (stock = 0 until Checker approves TMP-PUR-* draft).</p>
           </div>
-          <div className="button-row">
-            <button type="button" className="button secondary small-button" onClick={() => exportCsv(visibleBills.map((b) => ({
+          <div className="button-row" style={{ gap: '8px', flexWrap: 'nowrap' }}>
+            <button
+              type="button"
+              className="button secondary"
+              style={{ background: '#fef3c7', color: '#92400e', borderColor: '#f59e0b', fontWeight: 700 }}
+              onClick={() => {
+                setDumpRows([{ item_id: '', quantity: '', unit_cost: '', lot_number: `LOT-OP-${today().replace(/-/g, '').slice(2)}-01` }]);
+                setShowDumpModal(true);
+              }}
+            >
+              <Plus size={14} /> Stock Dump
+            </button>
+            <button type="button" className="button secondary" onClick={() => exportCsv(visibleBills.map((b) => ({
               BillNo: b.number, Supplier: b.party, Date: b.date, Base: b.base, InputTax: b.tax, Gross: b.gross, Status: b.status,
             })), 'UnitBiz_Purchases')}>
               <Download size={14} /> Export CSV
             </button>
-            <button type="button" className="button primary" onClick={() => { setError(''); setShowModal(true); }}>
-              <Plus size={15} /> + New Purchase Bill &amp; Lots
+            <button
+              type="button"
+              className="button primary"
+              onClick={() => {
+                setError('');
+                setEditingId(null); setDualDraft({});
+                setLines([makeBlankLine(form.received_date, lots, [])]);
+                setShowModal(true);
+              }}
+            >
+              <Plus size={15} /> + New Purchase Bill
             </button>
           </div>
         </div>
@@ -686,17 +1243,19 @@ export function BuyingPanel(props: PanelProps) {
 
         {error && <div className="error-box">{error}</div>}
         {visibleBills.length === 0 ? (
-          <div className="empty-state"><span>No purchase bills recorded yet. Click <strong>+ New Purchase Bill &amp; Lots</strong>.</span></div>
+          <div className="empty-state"><span>No purchase bills recorded yet. Click <strong>+ New Purchase Bill</strong>.</span></div>
         ) : (
           <div className="table-scroll">
             <table>
-              <thead><tr><th>Bill #</th><th>Supplier</th><th>Date</th><th>Centre</th><th>Net</th><th>Input Tax</th><th>Total Payable</th><th>Approval</th><th>Payment</th><th>Actions</th></tr></thead>
+              <thead><tr><th>Bill #</th><th>Party Inv #</th><th>Supplier</th><th>Posting Date</th><th>Due Date</th><th>Centre</th><th>Net</th><th>Input Tax</th><th>Total Payable</th><th>Approval</th><th>Payment</th><th>Actions</th></tr></thead>
               <tbody>
                 {visibleBills.map((b) => (
                   <tr key={b.id}>
                     <td className="mono">{b.number}</td>
+                    <td className="mono" style={{ color: '#0369a1', fontWeight: 600 }}>{String((b.metadata as any)?.supplier_bill_no || '—')}</td>
                     <td>{b.party || 'Supplier'}</td>
                     <td>{b.date}</td>
+                    <td>{String((b.metadata as any)?.due_date || '—')}</td>
                     <td>{b.cost_centre}</td>
                     <td>{fmt.format(Number(b.base || 0))}</td>
                     <td>{fmt.format(Number(b.tax || 0))}</td>
@@ -706,6 +1265,49 @@ export function BuyingPanel(props: PanelProps) {
                     <td>
                       <div className="button-row">
                         <button type="button" className="button secondary small-button" onClick={() => setPrintBill(b)}><Printer size={12} /> Print</button>
+                        <button type="button" className="button secondary small-button" onClick={() => {
+                          const meta = (b.metadata || {}) as Record<string, any>;
+                          setEditingId(b.id);
+                          setForm({
+                            ...form,
+                            supplier_bill_no: String(meta.supplier_bill_no || ''),
+                            receipt_mode: String(meta.receipt_mode || 'ROAD'),
+                            vehicle_lr_no: String(meta.vehicle_lr_no || meta.transport_ref || ''),
+                            received_date: b.date,
+                            due_date: String(meta.due_date || addDays(b.date, 30)),
+                            cost_centre: b.cost_centre || defaultCC,
+                            supplier_id: String(b.party_id || ''),
+                            tax_rate: String(meta.tax_rate || '18'),
+                            tax_type: String(meta.tax_type || 'CGST_SGST'),
+                            narration: b.narration || '',
+                          });
+                          const mLines = Array.isArray(meta.line_items) ? meta.line_items : [];
+                          if (mLines.length > 0) {
+                            setLines(mLines.map((ml: any, i: number) => ({
+                              ...makeBlankLine(b.date, lots, []),
+                              item_id: String(ml.item_id || ''),
+                              itemObj: items.find((it) => String(it.id) === String(ml.item_id)),
+                              quantity: String(ml.quantity || '1'),
+                              unit_cost: String(ml.unit_cost || '0'),
+                              lot_number: String(ml.lot_number || `LOT-PUR-${i + 1}`),
+                              batch_specs: String(ml.batch_specs || ''),
+                            })));
+                          }
+                          setShowModal(true);
+                        }}>Edit</button>
+                        <button type="button" className="button danger small-button" disabled={busy} onClick={async () => {
+                          if (!window.confirm(`Delete purchase bill ${b.number}?`)) return;
+                          setBusy(true);
+                          try {
+                            await request(`/vouchers/${b.id}/`, { method: 'DELETE' });
+                            props.onMessage(`Deleted ${b.number}.`);
+                            await refresh(); await props.onRefresh();
+                          } catch (err) {
+                            setError(err instanceof Error ? err.message : 'Unable to delete bill.');
+                          } finally {
+                            setBusy(false);
+                          }
+                        }}>Delete</button>
                         {canApprove && b.status === 'DRAFT' && (
                           <>
                             <button type="button" className="button primary small-button" disabled={busy} onClick={() => void approveOrReject(b.id, 'approve')}>Approve</button>
@@ -723,8 +1325,16 @@ export function BuyingPanel(props: PanelProps) {
       </section>
 
       <section className="panel">
-        <div className="panel-heading"><div><h3>Inward FIFO Lot Register ({lots.length})</h3><p>Distinct lots remain separate (never pooled).</p></div></div>
-        {lots.length === 0 ? <div className="empty-state"><span>No inward lots recorded yet.</span></div> : (
+        <div className="panel-heading" style={{ cursor: 'pointer', marginBottom: showLotsRegister ? '12px' : 0 }} onClick={() => setShowLotsRegister(!showLotsRegister)}>
+          <div>
+            <h3>Inward FIFO Lot Register ({lots.length})</h3>
+            <p>Distinct lots remain separate (never pooled) · Click badge to {showLotsRegister ? 'collapse' : 'expand'}.</p>
+          </div>
+          <button type="button" className="button secondary small-button">
+            {showLotsRegister ? 'Hide Lots ▲' : `View ${lots.length} FIFO Lots ▼`}
+          </button>
+        </div>
+        {showLotsRegister && (lots.length === 0 ? <div className="empty-state"><span>No inward lots recorded yet.</span></div> : (
           <div className="table-scroll">
             <table>
               <thead><tr><th>SKU · Item</th><th>Lot Number</th><th>Received</th><th>Available Qty</th><th>Unit Cost</th><th>Specs</th></tr></thead>
@@ -733,76 +1343,290 @@ export function BuyingPanel(props: PanelProps) {
               </tbody>
             </table>
           </div>
-        )}
+        ))}
       </section>
 
       {showModal && (
-        <div className="modal-backdrop">
-          <section className="modal-card" style={{ width: '940px', maxWidth: '96vw', maxHeight: '92vh', overflowY: 'auto' }}>
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '10px' }}>
-              <h3>Record Purchase Bill &amp; Distinct Inward Lots</h3>
-              <button type="button" className="button secondary small-button" onClick={() => setShowModal(false)}><X size={15} /></button>
+        <div style={{ position: 'fixed', top: 64, left: 0, right: 0, bottom: 0, background: '#f8fafc', zIndex: 9999, overflowY: 'auto', padding: '8px 16px', borderTop: '1px solid #cbd5e1', boxSizing: 'border-box' }}>
+          <section style={{ background: '#fff', width: '100%', maxWidth: '1360px', margin: '0 auto', padding: '12px 20px', borderRadius: 10, boxShadow: '0 4px 16px rgba(15,23,42,0.06)', border: '1px solid #e2e8f0', boxSizing: 'border-box' }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '8px' }}>
+              <div>
+                <h3 style={{ margin: 0, fontSize: '19px' }}>Record Purchase Bill</h3>
+                <span className="muted" style={{ fontSize: '12px' }}>Saves as TMP-PUR draft · Auto GSTIN split, HSN, locked Item Unit &amp; default Lot #</span>
+              </div>
+              <button type="button" className="icon-button" onClick={() => setShowModal(false)}><X size={16} /></button>
             </div>
-            {error && <div className="error-box">{error}</div>}
-            <form onSubmit={(e) => void submitBill(e)} style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
-              <div className="form-grid">
-                <label>Supplier *
-                  <select required value={form.supplier_id} onChange={(e) => setForm({ ...form, supplier_id: e.target.value })}>
-                    <option value="">Select supplier</option>
-                    {suppliers.map((s) => <option key={s.id} value={s.id}>{s.name}</option>)}
-                  </select>
-                </label>
-                <label>Cost Centre *
-                  <select disabled={props.staffLocked} value={form.cost_centre} onChange={(e) => setForm({ ...form, cost_centre: e.target.value })}>
-                    {props.costCentres.map((c) => <option key={c.code} value={c.code}>{c.name} ({c.code})</option>)}
-                  </select>
-                </label>
-                <label>Received Date *<input type="date" required value={form.received_date} onChange={(e) => setForm({ ...form, received_date: e.target.value })} /></label>
-                <label>Due Date<input type="date" value={form.due_date} onChange={(e) => setForm({ ...form, due_date: e.target.value })} /></label>
-                <label>Input Tax %
-                  <select value={form.tax_rate} onChange={(e) => setForm({ ...form, tax_rate: e.target.value })}>
-                    {GST_SLABS.map((s) => <option key={s} value={s}>{s}%</option>)}
-                  </select>
-                </label>
-                {props.company.tax_regime === 'GST' && (
-                  <label>GST Split
-                    <select value={form.tax_type} onChange={(e) => setForm({ ...form, tax_type: e.target.value })}>
-                      <option value="CGST_SGST">CGST + SGST ITC</option>
-                      <option value="IGST">IGST ITC</option>
+            {error && <div className="error-box" style={{ marginBottom: '10px' }}>{error}</div>}
+            <form onSubmit={(e) => void submitBill(e)} style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
+              <div style={{ background: '#f8fafc', border: '1px solid #e2e8f0', borderRadius: '8px', padding: '12px 14px', display: 'flex', flexDirection: 'column', gap: '10px' }}>
+                <div style={{ display: 'grid', gridTemplateColumns: props.company.tax_regime === 'GST' ? '2fr 1.1fr 0.55fr 0.85fr' : '2fr 1.1fr 0.6fr', gap: '12px', alignItems: 'end' }}>
+                  <label style={{ display: 'flex', flexDirection: 'column', gap: '4px', fontSize: '13px', fontWeight: 700, color: '#1e293b', margin: 0 }}>Supplier *
+                    <select
+                      required
+                      style={{ width: '100%', boxSizing: 'border-box', height: '36px', padding: '0 10px', borderRadius: '6px', border: '1px solid #cbd5e1', background: '#fff', fontSize: '13.5px', fontWeight: 500, color: '#0f172a' }}
+                      value={form.supplier_id}
+                      onChange={(e) => {
+                        const nextId = e.target.value;
+                        const sup = suppliers.find((s) => String(s.id) === nextId);
+                        const detected = inferGstSplitFromParty(props.company, sup);
+                        setForm({ ...form, supplier_id: nextId, tax_type: detected.taxType });
+                      }}
+                    >
+                      <option value="">-- Choose Supplier --</option>
+                      {suppliers.map((s) => (
+                        <option key={s.id} value={s.id}>{s.name}{s.tax_id ? ` · ${s.tax_id}` : ''}</option>
+                      ))}
                     </select>
                   </label>
-                )}
-              </div>
-
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                <strong>Bill Line Items &amp; Distinct Lots ({lines.length})</strong>
-                <button type="button" className="button secondary small-button" onClick={() => setLines([...lines, { item_id: '', lot_number: '', quantity: '', unit_cost: '', batch_specs: '' }])}>
-                  + Add Lot Line
-                </button>
-              </div>
-
-              {lines.map((ln, idx) => (
-                <div key={idx} style={{ border: '1px solid #cbd5e1', borderRadius: '8px', padding: '10px', background: '#f8fafc', display: 'grid', gridTemplateColumns: lines.length > 1 ? '1.6fr 1fr 0.8fr 0.9fr 1fr auto' : '1.6fr 1fr 0.8fr 0.9fr 1fr', gap: '8px', alignItems: 'end' }}>
-                  <label>Stock Item *
-                    <select required value={ln.item_id} onChange={(e) => { const n = [...lines]; n[idx].item_id = e.target.value; setLines(n); }}>
-                      <option value="">Select item</option>
-                      {items.map((it) => <option key={it.id} value={it.id}>{it.sku} · {it.name}</option>)}
+                  <label style={{ display: 'flex', flexDirection: 'column', gap: '4px', fontSize: '13px', fontWeight: 700, color: '#1e293b', margin: 0 }}>Cost Centre *
+                    <select disabled={props.staffLocked} style={{ width: '100%', boxSizing: 'border-box', height: '36px', padding: '0 10px', borderRadius: '6px', border: '1px solid #cbd5e1', background: '#fff', fontSize: '13.5px', fontWeight: 500, color: '#0f172a' }} value={form.cost_centre} onChange={(e) => setForm({ ...form, cost_centre: e.target.value })}>
+                      {props.costCentres.map((c) => <option key={c.code} value={c.code}>{c.name} ({c.code})</option>)}
                     </select>
                   </label>
-                  <label>Lot Number *<input required value={ln.lot_number} onChange={(e) => { const n = [...lines]; n[idx].lot_number = e.target.value; setLines(n); }} placeholder="e.g. LOT-101" /></label>
-                  <label>Qty *<input type="number" min="0.001" step="0.001" required value={ln.quantity} onChange={(e) => { const n = [...lines]; n[idx].quantity = e.target.value; setLines(n); }} /></label>
-                  <label>Unit Cost *<input type="number" min="0.0001" step="0.0001" required value={ln.unit_cost} onChange={(e) => { const n = [...lines]; n[idx].unit_cost = e.target.value; setLines(n); }} /></label>
-                  <label>Batch Specs<input value={ln.batch_specs} onChange={(e) => { const n = [...lines]; n[idx].batch_specs = e.target.value; setLines(n); }} placeholder="GSM / Color" /></label>
-                  {lines.length > 1 && <button type="button" className="button danger small-button" onClick={() => setLines(lines.filter((_, i) => i !== idx))}><XCircle size={14} /></button>}
+                  <label style={{ display: 'flex', flexDirection: 'column', gap: '4px', fontSize: '13px', fontWeight: 700, color: '#1e293b', margin: 0 }}>Tax %
+                    <select style={{ width: '100%', boxSizing: 'border-box', height: '36px', padding: '0 10px', borderRadius: '6px', border: '1px solid #cbd5e1', background: '#fff', fontSize: '13.5px', fontWeight: 500, color: '#0f172a' }} value={form.tax_rate} onChange={(e) => setForm({ ...form, tax_rate: e.target.value })}>
+                      {GST_SLABS.map((s) => <option key={s} value={s}>{s}%</option>)}
+                    </select>
+                  </label>
+                  {props.company.tax_regime === 'GST' && (
+                    <label title={gstAutoInfo.note || ''} style={{ display: 'flex', flexDirection: 'column', gap: '4px', fontSize: '13px', fontWeight: 700, color: '#1e293b', margin: 0 }}>GST Split
+                      <select style={{ width: '100%', boxSizing: 'border-box', height: '36px', padding: '0 10px', borderRadius: '6px', border: '1px solid #cbd5e1', background: '#fff', fontSize: '13.5px', fontWeight: 500, color: '#0f172a' }} value={form.tax_type} onChange={(e) => setForm({ ...form, tax_type: e.target.value })}>
+                        <option value="CGST_SGST">CGST + SGST</option>
+                        <option value="IGST">IGST</option>
+                      </select>
+                    </label>
+                  )}
                 </div>
-              ))}
 
-              <label className="form-wide">Narration / Bill Reference<input value={form.narration} onChange={(e) => setForm({ ...form, narration: e.target.value })} /></label>
+                <div style={{ display: 'grid', gridTemplateColumns: '1.1fr 0.9fr 0.9fr 1.25fr 1.05fr', gap: '12px', alignItems: 'end' }}>
+                  <label style={{ display: 'flex', flexDirection: 'column', gap: '4px', fontSize: '13px', fontWeight: 700, color: '#1e293b', margin: 0 }}>Supplier Inv # *
+                    <input required style={{ width: '100%', boxSizing: 'border-box', height: '36px', padding: '0 10px', borderRadius: '6px', border: '1px solid #cbd5e1', background: '#fff', fontSize: '13.5px', fontWeight: 500, color: '#0f172a' }} placeholder="e.g. SUP-INV-089" value={form.supplier_bill_no} onChange={(e) => setForm({ ...form, supplier_bill_no: e.target.value })} />
+                  </label>
+                  <label style={{ display: 'flex', flexDirection: 'column', gap: '4px', fontSize: '13px', fontWeight: 700, color: '#1e293b', margin: 0 }}>Posting Date *
+                    <input type="date" required style={{ width: '100%', boxSizing: 'border-box', height: '36px', padding: '0 10px', borderRadius: '6px', border: '1px solid #cbd5e1', background: '#fff', fontSize: '13.5px', fontWeight: 500, color: '#0f172a' }} value={form.received_date} onChange={(e) => setForm({ ...form, received_date: e.target.value })} />
+                  </label>
+                  <label style={{ display: 'flex', flexDirection: 'column', gap: '4px', fontSize: '13px', fontWeight: 700, color: '#1e293b', margin: 0 }}>Due Date *
+                    <input type="date" required style={{ width: '100%', boxSizing: 'border-box', height: '36px', padding: '0 10px', borderRadius: '6px', border: '1px solid #cbd5e1', background: '#fff', fontSize: '13.5px', fontWeight: 500, color: '#0f172a' }} value={form.due_date} onChange={(e) => setForm({ ...form, due_date: e.target.value })} />
+                  </label>
+                  <label style={{ display: 'flex', flexDirection: 'column', gap: '4px', fontSize: '13px', fontWeight: 700, color: '#1e293b', margin: 0 }}>Transport Mode
+                    <select style={{ width: '100%', boxSizing: 'border-box', height: '36px', padding: '0 10px', borderRadius: '6px', border: '1px solid #cbd5e1', background: '#fff', fontSize: '13.5px', fontWeight: 500, color: '#0f172a' }} value={form.receipt_mode} onChange={(e) => setForm({ ...form, receipt_mode: e.target.value })}>
+                      <option value="Road Transport (LR / Truck)">Road Transport (LR / Truck)</option>
+                      <option value="Tempo / Local Delivery">Tempo / Local Delivery</option>
+                      <option value="Courier / Parcel">Courier / Parcel</option>
+                      <option value="Self Pickup (Company Vehicle)">Self Pickup (Company Vehicle)</option>
+                      <option value="Direct Hand Delivery">Direct Hand Delivery</option>
+                    </select>
+                  </label>
+                  <label style={{ display: 'flex', flexDirection: 'column', gap: '4px', fontSize: '13px', fontWeight: 700, color: '#1e293b', margin: 0 }}>LR / E-Way / Vehicle No.
+                    <input style={{ width: '100%', boxSizing: 'border-box', height: '36px', padding: '0 10px', borderRadius: '6px', border: '1px solid #cbd5e1', background: '#fff', fontSize: '13.5px', fontWeight: 500, color: '#0f172a' }} placeholder="e.g. GJ-01-XX-1234" value={form.vehicle_lr_no} onChange={(e) => setForm({ ...form, vehicle_lr_no: e.target.value })} />
+                  </label>
+                </div>
+              </div>
 
-              <div style={{ background: '#f1f5f9', padding: '12px 16px', borderRadius: '8px', display: 'flex', justifyContent: 'space-between', fontSize: '13px' }}>
-                <span>Taxable Base: <strong>{fmt.format(totalBase)}</strong></span>
-                <span>Input Tax ({form.tax_rate}%): <strong>{fmt.format(totalTax)}</strong></span>
-                <span style={{ fontSize: '15px' }}>Total Payable: <strong style={{ color: '#0284c7' }}>{fmt.format(totalGross)}</strong></span>
+              <div>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '6px' }}>
+                  <span style={{ fontSize: '13px', fontWeight: 700, color: '#0f172a' }}>Line Items</span>
+                  <span className="muted" style={{ fontSize: '12px' }}>Units (Ltr/Kg/Mtr) &amp; HSN lock to Item Master · use + New Item if unit differs</span>
+                </div>
+                <div style={{ border: '1px solid #cbd5e1', borderRadius: '8px', overflowX: 'auto', background: '#fff' }}>
+                  <table className="purchase-items-table" style={{ width: '100%', borderCollapse: 'collapse', fontSize: '13px' }}>
+                    <thead style={{ background: '#f8fafc', color: '#334155', borderBottom: '1px solid #e2e8f0' }}>
+                      <tr>
+                        <th style={{ padding: '8px 10px', textAlign: 'left', minWidth: '240px' }}>Item *</th>
+                        <th style={{ padding: '8px 8px', textAlign: 'center', width: '78px' }}>HSN</th>
+                        <th style={{ padding: '8px 8px', textAlign: 'center', width: '82px' }}>Bill Unit</th>
+                        <th style={{ padding: '8px 8px', textAlign: 'center', minWidth: '150px' }}>Qty (Base / Alt) *</th>
+                        <th style={{ padding: '8px 8px', textAlign: 'right', width: '115px' }}>Rate ({symbol}) *</th>
+                        <th style={{ padding: '8px 6px', textAlign: 'center', width: '48px' }}>FOC</th>
+                        <th style={{ padding: '8px 6px', textAlign: 'center', width: '80px' }}>Disc %</th>
+                        <th style={{ padding: '8px 10px', textAlign: 'right', width: '125px' }}>Amount ({symbol})</th>
+                        <th style={{ padding: '8px 8px', textAlign: 'center', width: '40px' }}></th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {computedBuyLines.map((ln, idx) => {
+                        const baseQtyDisplay = !ln.isAltSelected
+                          ? ln.quantity
+                          : dualDraft[`${idx}-base`] !== undefined
+                            ? dualDraft[`${idx}-base`]
+                            : ln.quantity === '' ? '' : Number((ln.billedQty / ln.conv).toFixed(4)).toString();
+                        const altQtyDisplay = ln.isAltSelected
+                          ? ln.quantity
+                          : dualDraft[`${idx}-alt`] !== undefined
+                            ? dualDraft[`${idx}-alt`]
+                            : ln.quantity === '' ? '' : Number((ln.billedQty * ln.conv).toFixed(2)).toString();
+
+                        return (
+                          <tr key={idx} style={{ borderBottom: '1px solid #e2e8f0' }}>
+                            <td style={{ padding: '8px 10px', verticalAlign: 'top' }}>
+                              <select
+                                required
+                                style={{ width: '100%' }}
+                                value={ln.item_id}
+                                onChange={(e) => selectItemForRow(idx, items.find((it) => String(it.id) === e.target.value))}
+                              >
+                                <option value="">-- Choose Item --</option>
+                                {items.map((it) => (
+                                  <option key={it.id} value={it.id}>
+                                    {it.name} ({it.sku}) • {it.unit}{it.hsn_code ? ` · HSN ${it.hsn_code}` : ''}{it.gst_rate ? ` · GST ${Number(it.gst_rate)}%` : ''}
+                                  </option>
+                                ))}
+                              </select>
+                              <div style={{ display: 'flex', gap: '6px', marginTop: '6px', alignItems: 'center' }}>
+                                <span style={{ fontSize: '11px', fontWeight: 700, color: '#475569', whiteSpace: 'nowrap' }}>Lot #:</span>
+                                <input
+                                  required
+                                  className="mono"
+                                  value={ln.lot_number}
+                                  onChange={(e) => setLines((prev) => prev.map((r, i) => (i === idx ? { ...r, lot_number: e.target.value, lot_manual: true } : r)))}
+                                  style={{ padding: '4px 7px', fontSize: '11.5px', flex: '1 1 130px' }}
+                                  title="Auto-generated unique FIFO Lot Number (editable)"
+                                />
+                                <input
+                                  value={ln.batch_specs}
+                                  onChange={(e) => setLines((prev) => prev.map((r, i) => (i === idx ? { ...r, batch_specs: e.target.value } : r)))}
+                                  placeholder="Batch Specs"
+                                  style={{ padding: '4px 7px', fontSize: '11.5px', flex: '1 1 100px' }}
+                                />
+                              </div>
+                            </td>
+                            <td style={{ padding: '8px 6px', textAlign: 'center', verticalAlign: 'top' }}>
+                              <span style={{ display: 'inline-block', padding: '5px 8px', borderRadius: '6px', border: '1px solid #cbd5e1', background: '#f8fafc', color: '#0369a1', fontWeight: 700, fontSize: '12px', minWidth: '58px' }}>
+                                {ln.itemObj?.hsn_code || '—'}
+                              </span>
+                            </td>
+                            <td style={{ padding: '8px 6px', textAlign: 'center', verticalAlign: 'top', fontWeight: 700, color: '#334155' }}>
+                              {ln.hasAlt ? (
+                                <select
+                                  value={ln.activeUnit}
+                                  onChange={(e) => changeBillUnit(idx, e.target.value)}
+                                  style={{ padding: '5px 4px', borderRadius: '6px', border: '1px solid #0284c7', background: '#f0f9ff', color: '#0369a1', fontWeight: 700, fontSize: '12px' }}
+                                >
+                                  <option value={ln.itemObj!.unit}>{ln.itemObj!.unit}</option>
+                                  <option value={ln.itemObj!.alt_unit}>{ln.itemObj!.alt_unit}</option>
+                                </select>
+                              ) : (
+                                <span style={{ display: 'inline-block', padding: '5px 8px', borderRadius: '6px', background: '#f1f5f9', fontSize: '12.5px' }}>
+                                  {ln.itemObj?.unit || '—'}
+                                </span>
+                              )}
+                            </td>
+                            <td style={{ padding: '8px 6px', verticalAlign: 'top' }}>
+                              {ln.hasAlt ? (
+                                <div style={{ display: 'flex', gap: '5px' }}>
+                                  <div style={{ flex: 1 }}>
+                                    <input
+                                      type="number" step="any" min="0.0001" required={!ln.isAltSelected}
+                                      value={baseQtyDisplay}
+                                      onChange={(e) => handleDualBuyQty(idx, 'base', e.target.value, ln.isAltSelected, ln.conv)}
+                                      style={{ width: '100%', padding: '5px', textAlign: 'center', fontWeight: !ln.isAltSelected ? 700 : 500 }}
+                                    />
+                                    <div style={{ fontSize: '10.5px', textAlign: 'center', color: '#334155', fontWeight: 700 }}>{ln.itemObj!.unit}</div>
+                                  </div>
+                                  <div style={{ flex: 1 }}>
+                                    <input
+                                      type="number" step="any" min="0.0001" required={ln.isAltSelected}
+                                      value={altQtyDisplay}
+                                      onChange={(e) => handleDualBuyQty(idx, 'alt', e.target.value, ln.isAltSelected, ln.conv)}
+                                      style={{ width: '100%', padding: '5px', textAlign: 'center', fontWeight: ln.isAltSelected ? 700 : 500 }}
+                                    />
+                                    <div style={{ fontSize: '10.5px', textAlign: 'center', color: '#0369a1', fontWeight: 700 }}>{ln.itemObj!.alt_unit}</div>
+                                  </div>
+                                </div>
+                              ) : (
+                                <input
+                                  type="number" step="0.001" min="0.001" required
+                                  value={ln.quantity}
+                                  onChange={(e) => setLines((prev) => prev.map((r, i) => (i === idx ? { ...r, quantity: e.target.value } : r)))}
+                                  style={{ width: '100%', textAlign: 'center' }}
+                                />
+                              )}
+                            </td>
+                            <td style={{ padding: '8px 6px', verticalAlign: 'top' }}>
+                              <input
+                                type="number" step="0.01" min="0"
+                                disabled={ln.is_foc}
+                                required={!ln.is_foc}
+                                value={ln.is_foc ? '0.00' : ln.unit_cost}
+                                onChange={(e) => setLines((prev) => prev.map((r, i) => (i === idx ? { ...r, unit_cost: e.target.value } : r)))}
+                                style={{ width: '100%', textAlign: 'right', background: ln.is_foc ? '#f1f5f9' : '#fff' }}
+                              />
+                            </td>
+                            <td style={{ padding: '12px 6px', textAlign: 'center', verticalAlign: 'top' }}>
+                              <input
+                                type="checkbox"
+                                title="Free of Cost (FOC)"
+                                checked={ln.is_foc}
+                                onChange={(e) => setLines((prev) => prev.map((r, i) => (i === idx ? { ...r, is_foc: e.target.checked, unit_cost: e.target.checked ? '0' : r.unit_cost } : r)))}
+                                style={{ width: '17px', height: '17px', cursor: 'pointer' }}
+                              />
+                            </td>
+                            <td style={{ padding: '8px 6px', verticalAlign: 'top' }}>
+                              <input
+                                type="number" step="0.01" min="0" max="100"
+                                disabled={ln.is_foc}
+                                value={ln.is_foc ? '0' : ln.discount_percentage}
+                                onChange={(e) => setLines((prev) => prev.map((r, i) => (i === idx ? { ...r, discount_percentage: e.target.value } : r)))}
+                                style={{ width: '100%', textAlign: 'center', background: ln.is_foc ? '#f1f5f9' : '#fff' }}
+                              />
+                            </td>
+                            <td style={{ padding: '12px 10px', textAlign: 'right', verticalAlign: 'top', fontWeight: 800, color: '#0f172a' }}>
+                              {fmt.format(ln.netLine)}
+                            </td>
+                            <td style={{ padding: '10px 6px', textAlign: 'center', verticalAlign: 'top' }}>
+                              {lines.length > 1 && (
+                                <button type="button" className="button danger small-button" onClick={() => setLines(lines.filter((_, i) => i !== idx))}><XCircle size={14} /></button>
+                              )}
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                  <div style={{ padding: '8px 10px', background: '#f8fafc', borderTop: '1px solid #e2e8f0', display: 'flex', gap: '8px', flexWrap: 'wrap', alignItems: 'center' }}>
+                    <button
+                      type="button"
+                      className="button secondary small-button"
+                      onClick={() => setLines([...lines, makeBlankLine(form.received_date, lots, lines)])}
+                    >
+                      + Add Item Row
+                    </button>
+                    <button
+                      type="button"
+                      className="button secondary small-button"
+                      style={{ background: '#eff6ff', color: '#0369a1', borderColor: '#bae6fd' }}
+                      onClick={() => setNewItemRowIdx(lines.length - 1)}
+                    >
+                      + New Item (Diff Unit / SKU)
+                    </button>
+                  </div>
+                </div>
+              </div>
+
+              <div style={{ display: 'grid', gridTemplateColumns: 'minmax(260px, 1.45fr) minmax(260px, 1fr)', gap: '16px', alignItems: 'stretch' }}>
+                <div style={{ background: '#f8fafc', border: '1px solid #e2e8f0', borderRadius: '8px', padding: '10px 14px', display: 'flex', flexDirection: 'column', gap: '6px' }}>
+                  <label style={{ fontSize: '13px', fontWeight: 700, color: '#1e293b', margin: 0 }}>Narration / Bill Reference</label>
+                  <textarea
+                    rows={2}
+                    style={{ width: '100%', boxSizing: 'border-box', flex: 1, minHeight: '54px', padding: '8px 10px', borderRadius: '8px', border: '1px solid #cbd5e1', background: '#fff', fontSize: '14px', fontWeight: 500, color: '#0f172a', resize: 'none' }}
+                    value={form.narration}
+                    onChange={(e) => setForm({ ...form, narration: e.target.value })}
+                    placeholder="Supplier Invoice No. / Transport / Notes"
+                  />
+                </div>
+
+                <div style={{ background: '#f8fafc', border: '1px solid #e2e8f0', borderRadius: '8px', padding: '12px 16px', display: 'flex', flexDirection: 'column', justifyContent: 'center', gap: '6px' }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '14px' }}>
+                    <span>Net Total</span><strong>{fmt.format(totalBase)}</strong>
+                  </div>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '14px' }}>
+                    <span>Input Tax ({form.tax_rate}% · {props.company.tax_regime === 'GST' ? (form.tax_type === 'IGST' ? 'IGST' : 'CGST + SGST') : 'HST / VAT'})</span>
+                    <strong>{fmt.format(totalTax)}</strong>
+                  </div>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', borderTop: '1px solid #e2e8f0', paddingTop: '6px', fontSize: '16px' }}>
+                    <strong>Total Payable</strong><strong style={{ color: '#0284c7' }}>{fmt.format(totalGross)}</strong>
+                  </div>
+                </div>
               </div>
 
               <div className="dialog-actions">
@@ -814,27 +1638,188 @@ export function BuyingPanel(props: PanelProps) {
         </div>
       )}
 
+      {newItemRowIdx !== null && (
+        <QuickNewItemModal
+          company={props.company}
+          existingItems={items}
+          onClose={() => setNewItemRowIdx(null)}
+          onCreated={(created) => {
+            setItems((prev) => [...prev, created]);
+            selectItemForRow(newItemRowIdx, created);
+            setNewItemRowIdx(null);
+            props.onMessage(`Created item ${created.sku} · ${created.name} (${created.unit}) and selected it on the bill.`);
+          }}
+        />
+      )}
+
+
+      {showDumpModal && (
+        <div className="modal-backdrop">
+          <section className="modal-card" style={{ width: '80vw', maxWidth: '1100px' }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '12px' }}>
+              <div>
+                <h3 style={{ margin: 0, fontSize: '18px' }}>Bulk Stock Dump (Opening / Direct Inventory Inward)</h3>
+                <span className="muted" style={{ fontSize: '12px' }}>Directly dumps opening or physical stock into FIFO Lot Register with zero GST impact.</span>
+              </div>
+              <button type="button" className="icon-button" onClick={() => setShowDumpModal(false)}><X size={16} /></button>
+            </div>
+            <form
+              onSubmit={async (e) => {
+                e.preventDefault();
+                setBusy(true);
+                setError('');
+                try {
+                  const valid = dumpRows.filter((r) => r.item_id && Number(r.quantity) > 0);
+                  if (!valid.length) throw new Error('Select at least one item with quantity > 0.');
+                  const lineItems = valid.map((r) => {
+                    const it = items.find((x) => String(x.id) === r.item_id);
+                    const qty = Number(r.quantity);
+                    const cost = Number(r.unit_cost || 0);
+                    return {
+                      item_id: Number(r.item_id),
+                      item_name: it?.name || 'Opening Stock Item',
+                      unit: it?.unit || 'Nos',
+                      quantity: qty,
+                      unit_cost: cost,
+                      line_total: Number((qty * cost).toFixed(2)),
+                      lot_number: r.lot_number,
+                    };
+                  });
+                  const totalBase = lineItems.reduce((s, x) => s + x.line_total, 0);
+                  const totalQty = lineItems.reduce((s, x) => s + x.quantity, 0);
+                  await request(`/companies/${props.company.id}/vouchers/`, {
+                    method: 'POST',
+                    headers: { 'Idempotency-Key': newIdemKey() },
+                    body: JSON.stringify({
+                      voucher_type: 'PUR',
+                      date: today(),
+                      cost_centre: props.staffLocked ? props.company.default_cost_centre : (form.cost_centre || defaultCC),
+                      narration: `Opening Stock Dump (${lineItems.length} items)`,
+                      lines: [
+                        { account_code: '1200', debit: totalBase.toFixed(2), credit: '0.00' },
+                        { account_code: '3100', debit: '0.00', credit: totalBase.toFixed(2) },
+                      ],
+                      gross_amount: totalBase.toFixed(2),
+                      base_amount: totalBase.toFixed(2),
+                      tax_amount: '0.00',
+                      payment_status: 'PAID',
+                      inward_lots: lineItems.map((x) => ({
+                        item_id: x.item_id,
+                        lot_number: x.lot_number,
+                        quantity: x.quantity.toFixed(3),
+                        unit_cost: x.unit_cost.toFixed(2),
+                      })),
+                      metadata: {
+                        supplier_bill_no: 'OPENING-DUMP',
+                        receipt_mode: 'OPENING_STOCK',
+                        total_quantity: totalQty.toFixed(3),
+                        tax_rate: '0',
+                        tax_type: 'EXEMPT',
+                        line_items: lineItems,
+                      },
+                    }),
+                  });
+                  setShowDumpModal(false);
+                  props.onMessage(`Stock Dump saved (${lineItems.length} lots queued for Checker approval).`);
+                  await refresh(); await props.onRefresh();
+                } catch (err) {
+                  setError(err instanceof Error ? err.message : 'Stock dump failed.');
+                } finally {
+                  setBusy(false);
+                }
+              }}
+              style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}
+            >
+              <div className="table-scroll">
+                <table>
+                  <thead>
+                    <tr>
+                      <th>Item *</th>
+                      <th style={{ width: '140px' }}>Dump Qty *</th>
+                      <th style={{ width: '150px' }}>Unit Cost ({symbol}) *</th>
+                      <th style={{ width: '200px' }}>FIFO Lot # *</th>
+                      <th style={{ width: '44px' }}></th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {dumpRows.map((dr, i) => (
+                      <tr key={i}>
+                        <td>
+                          <select required value={dr.item_id} onChange={(e) => setDumpRows((prev) => prev.map((x, idx) => idx === i ? { ...x, item_id: e.target.value } : x))}>
+                            <option value="">-- Choose Item --</option>
+                            {items.map((it) => <option key={it.id} value={it.id}>{it.name} ({it.sku}) · {it.unit}</option>)}
+                          </select>
+                        </td>
+                        <td><input type="number" step="any" min="0.001" required placeholder="0.00" value={dr.quantity} onChange={(e) => setDumpRows((prev) => prev.map((x, idx) => idx === i ? { ...x, quantity: e.target.value } : x))} /></td>
+                        <td><input type="number" step="any" min="0" required placeholder="0.00" value={dr.unit_cost} onChange={(e) => setDumpRows((prev) => prev.map((x, idx) => idx === i ? { ...x, unit_cost: e.target.value } : x))} /></td>
+                        <td><input className="mono" required value={dr.lot_number} onChange={(e) => setDumpRows((prev) => prev.map((x, idx) => idx === i ? { ...x, lot_number: e.target.value } : x))} /></td>
+                        <td>
+                          {dumpRows.length > 1 && (
+                            <button type="button" className="icon-button" onClick={() => setDumpRows((prev) => prev.filter((_, idx) => idx !== i))}><Trash2 size={14} /></button>
+                          )}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                <button type="button" className="button secondary small-button" onClick={() => setDumpRows((prev) => [...prev, { item_id: '', quantity: '', unit_cost: '', lot_number: `LOT-OP-${today().replace(/-/g, '').slice(2)}-0${prev.length + 1}` }])}>
+                  + Add Row
+                </button>
+                <div className="button-row">
+                  <button type="button" className="button secondary" onClick={() => setShowDumpModal(false)}>Cancel</button>
+                  <button type="submit" className="button primary" disabled={busy}>Dump Stock into Lots</button>
+                </div>
+              </div>
+            </form>
+          </section>
+        </div>
+      )}
+
       {printBill && (
         <div className="print-preview">
-          <button className="button secondary" onClick={() => setPrintBill(null)}>Close bill preview</button>
           <PurchaseBillPrint
-            company={{ name: props.company.name }}
-            supplier={{ name: printBill.party || 'Supplier', taxId: printBill.party_tax_id }}
+            onClose={() => setPrintBill(null)}
+            supplierInvoiceNo={String((printBill.metadata as any)?.supplier_bill_no || '')}
+            transportMode={String((printBill.metadata as any)?.receipt_mode || '')}
+            transportRef={String((printBill.metadata as any)?.transport_ref || '')}
+            company={{
+              name: props.company.name,
+              address: (props.company as any).address || 'Plot 42, GIDC Industrial Estate, Odhav, Ahmedabad, Gujarat - 382415',
+              taxId: (props.company as any).gstin || (props.company as any).tax_id || '24AABCU9603R1ZM',
+              registrationId: (props.company as any).pan || 'AABCU9603R',
+              state: (props.company as any).state || (props.company.country === 'IN' ? 'Gujarat (24)' : props.company.country),
+              phone: (props.company as any).phone || '+91 79 2287 4410',
+              email: (props.company as any).email || 'accounts@unitbiz.in',
+            }}
+            supplier={(() => {
+              const sObj = suppliers.find((s) => s.id === printBill.party_id || s.name === printBill.party);
+              return { name: printBill.party || 'Supplier', taxId: printBill.party_tax_id || sObj?.tax_id, address: (sObj as any)?.address, state: (sObj as any)?.state };
+            })()}
             billNumber={printBill.number}
             billDate={printBill.date}
             dueDate={printBill.metadata?.due_date}
             currency={props.company.currency}
+            taxRate={Number(printBill.metadata?.tax_rate || 18)}
+            taxType={String(printBill.metadata?.tax_type || 'CGST_SGST')}
+            approvalStatus={printBill.status}
             lines={(printBill.metadata?.line_items || [{
               item_name: printBill.narration, quantity: 1, unit: 'Lot', unit_cost: printBill.base, line_total: printBill.base,
-            }]).map((li) => ({
-              description: li.item_name || printBill.narration,
-              lotNumber: li.lot_number,
-              batchSpecs: li.batch_specs,
-              quantity: Number(li.quantity || 1),
-              unit: li.unit || '',
-              unitPrice: Number(li.unit_cost || printBill.base || 0),
-              lineTotal: Number(li.line_total || printBill.base || 0),
-            }))}
+            }]).map((li: any) => {
+              const itObj = items.find((it) => it.id === li.item_id || it.sku === li.sku);
+              return {
+                description: li.item_name || printBill.narration,
+                hsnCode: li.hsn_code || itObj?.hsn_code || '-',
+                lotNumber: li.lot_number,
+                batchSpecs: li.batch_specs,
+                quantity: Number(li.quantity || 1),
+                unit: li.unit || itObj?.unit || '',
+                unitPrice: Number(li.unit_cost || printBill.base || 0),
+                discountPct: Number(li.discount_percentage || 0),
+                lineTotal: Number(li.line_total || printBill.base || 0),
+              };
+            })}
             baseAmount={Number(printBill.base || 0)}
             taxAmount={Number(printBill.tax || 0)}
             grandTotal={Number(printBill.gross || 0)}

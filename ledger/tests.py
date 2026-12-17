@@ -1376,3 +1376,121 @@ class FullBusinessCycleE2ETest(TestCase):
         self.assertEqual(InventoryLot.objects.get(pk=pur.json()["lot_id"]).available_quantity, Decimal("6.000"))
         self.assertEqual(InventoryLot.objects.get(company=company, lot_number=trf.json()["dest_lot"]).available_quantity, Decimal("4.000"))
         self.assertEqual(ledger_totals(company)["variance"], Decimal("0.00"))
+
+        # BOM recipe with batch output_quantity, wastage %, labour/overhead, UTILITY component, and distinct batch lots
+        rm_yarn = admin_c.post(f"/api/companies/{company.id}/stock-items/", {
+            "sku": "RM-YRN", "name": "Cotton Yarn", "category": "RAW_MATERIAL",
+            "unit": "Kg", "purchase_rate": "100.00", "selling_rate": "0.00",
+        }, format="json").json()["id"]
+        utl_water = admin_c.post(f"/api/companies/{company.id}/stock-items/", {
+            "sku": "UTL-WTR", "name": "Water", "category": "UTILITY",
+            "unit": "Ltr", "purchase_rate": "0.00", "selling_rate": "0.00",
+        }, format="json").json()["id"]
+        fg_fabric = admin_c.post(f"/api/companies/{company.id}/stock-items/", {
+            "sku": "FG-FAB", "name": "Cotton Fabrics", "category": "FINISHED_GOODS",
+            "unit": "Mtr", "alt_unit": "Kg", "alt_unit_factor": "0.1960",
+            "purchase_rate": "55.40", "selling_rate": "110.00",
+        }, format="json").json()["id"]
+        yarn_lot = factory_c.post(f"/api/companies/{company.id}/lots/", {
+            "voucher_type": "PUR", "party_id": sup_id, "item_id": rm_yarn,
+            "lot_number": "YARN-LOT-01", "received_date": "2026-04-04",
+            "quantity": "10.000", "unit_cost": "100.00", "tax_amount": "0.00",
+            "tax_lines": [], "cost_centre": "FACTORY",
+        }, format="json", HTTP_IDEMPOTENCY_KEY="mst-yarn-1")
+        self.assertEqual(yarn_lot.status_code, 201, yarn_lot.content)
+        self.assertEqual(acc_c.post(f"/api/vouchers/{yarn_lot.json()['voucher_id']}/approve/", {}, format="json").status_code, 200)
+
+        bom_res = admin_c.post(f"/api/companies/{company.id}/boms/", {
+            "code": "BOM-001",
+            "name": "Cotton Fabrics(196gm) BOM",
+            "output_item_id": fg_fabric,
+            "output_quantity": "5.000",
+            "alt_output_quantity": "0.980",
+            "labor_cost": "20.00",
+            "overhead_cost": "15.00",
+            "cost_centre": "FACTORY",
+            "lines": [
+                {"item_id": rm_yarn, "quantity": "1.000", "wastage_percent": "2.00"},
+                {"item_id": utl_water, "quantity": "0.500", "wastage_percent": "0.00"},
+            ],
+        }, format="json")
+        self.assertEqual(bom_res.status_code, 201, bom_res.content)
+        bom_id = bom_res.json()["id"]
+        self.assertEqual(Decimal(bom_res.json()["raw_material_cost"]), Decimal("102.00"))
+        self.assertEqual(Decimal(bom_res.json()["unit_cost"]), Decimal("55.40"))
+
+        # Edit BOM via PUT
+        bom_put = admin_c.put(f"/api/companies/{company.id}/boms/{bom_id}/", {
+            "code": "BOM-001",
+            "name": "Cotton Fabrics(196gm) BOM v2",
+            "output_item_id": fg_fabric,
+            "output_quantity": "5.000",
+            "alt_output_quantity": "0.980",
+            "labor_cost": "20.00",
+            "overhead_cost": "15.00",
+            "lines": [
+                {"item_id": rm_yarn, "quantity": "1.000", "wastage_percent": "2.00"},
+                {"item_id": utl_water, "quantity": "0.500", "wastage_percent": "0.00"},
+            ],
+        }, format="json")
+        self.assertEqual(bom_put.status_code, 200, bom_put.content)
+        self.assertEqual(bom_put.json()["name"], "Cotton Fabrics(196gm) BOM v2")
+
+        # Run the SAME BOM twice -> auto-generates TWO DISTINCT output lots (never pooled)
+        yarn_lot_id = yarn_lot.json()["lot_id"]
+        run1 = factory_c.post(f"/api/companies/{company.id}/production-orders/", {
+            "bom_id": bom_id,
+            "output_quantity": "5.000",
+            "labor_cost": "100.00",
+            "overhead_cost": "75.00",
+            "posting_date": "2026-04-05",
+            "materials": [{"lot_id": yarn_lot_id, "quantity": "1.020"}],
+            "cost_centre": "FACTORY",
+        }, format="json", HTTP_IDEMPOTENCY_KEY="mst-prod-run1")
+        self.assertEqual(run1.status_code, 201, run1.content)
+        self.assertEqual(acc_c.post(f"/api/vouchers/{run1.json()['voucher_id']}/approve/", {}, format="json").status_code, 200)
+
+        run2 = factory_c.post(f"/api/companies/{company.id}/production-orders/", {
+            "bom_id": bom_id,
+            "output_quantity": "5.000",
+            "labor_cost": "100.00",
+            "overhead_cost": "75.00",
+            "posting_date": "2026-04-06",
+            "materials": [{"lot_id": yarn_lot_id, "quantity": "1.020"}],
+            "cost_centre": "FACTORY",
+        }, format="json", HTTP_IDEMPOTENCY_KEY="mst-prod-run2")
+        self.assertEqual(run2.status_code, 201, run2.content)
+        self.assertEqual(acc_c.post(f"/api/vouchers/{run2.json()['voucher_id']}/approve/", {}, format="json").status_code, 200)
+
+        self.assertNotEqual(run1.json()["output_lot"], run2.json()["output_lot"])
+        fg_lots = [lt for lt in admin_c.get(f"/api/companies/{company.id}/lots/").json() if lt["item_id"] == fg_fabric]
+        self.assertEqual(len(fg_lots), 2)
+        self.assertEqual(fg_lots[0]["lot_number"], run1.json()["output_lot"])  # Oldest first (FIFO)
+        self.assertEqual(fg_lots[1]["lot_number"], run2.json()["output_lot"])
+
+        # Stock movement ledger ?item= returns both distinct batch movements
+        movs = admin_c.get(f"/api/companies/{company.id}/stock-movements/?item={fg_fabric}").json()
+        self.assertEqual(len(movs), 2)
+        self.assertEqual({m["lot"] for m in movs}, {run1.json()["output_lot"], run2.json()["output_lot"]})
+        self.assertEqual(ledger_totals(company)["variance"], Decimal("0.00"))
+
+        # Admin resets accountant password -> accountant logs in immediately (case-insensitive username + padded password)
+        acc_user_id = get_user_model().objects.get(username="mst_accountant").id
+        rst = admin_c.patch(f"/api/companies/{company.id}/users/", {
+            "user_id": acc_user_id,
+            "reset_password": " UB@7K9Q ",
+        }, format="json")
+        self.assertEqual(rst.status_code, 200, rst.content)
+        self.assertTrue(company.audit_logs.filter(action="USER_PASSWORD_RESET").exists())
+        view_pw = admin_c.get(f"/api/companies/{company.id}/users/{acc_user_id}/view-password/")
+        self.assertEqual(view_pw.status_code, 200, view_pw.content)
+        self.assertTrue(view_pw.json()["has_password"])
+        self.assertEqual(view_pw.json()["password"], "UB@7K9Q")
+        self.assertTrue(company.audit_logs.filter(action="ADMIN_VIEWED_PASSWORD").exists())
+        self.assertEqual(acc_c.get(f"/api/companies/{company.id}/users/{acc_user_id}/view-password/").status_code, 403)
+        login_res = APIClient().post("/api/auth/login/", {
+            "username": "MST_ACCOUNTANT",
+            "password": "UB@7K9Q",
+        }, format="json")
+        self.assertEqual(login_res.status_code, 200, login_res.content)
+        self.assertIn("access", login_res.json())

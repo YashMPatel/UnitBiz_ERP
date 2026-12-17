@@ -168,7 +168,7 @@ kbd {
 
 .login-card {
   width: 100%;
-  max-width: 390px;
+  max-width: 380px;
   padding: 32px;
   background: #ffffff;
   border: 1px solid #e2e8f0;
@@ -354,21 +354,29 @@ kbd {
 .login-links {
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 12px;
   margin-top: 20px;
   padding-top: 16px;
   border-top: 1px solid #f1f5f9;
   text-align: center;
 }
 
-.login-links-row {
-  display: flex;
-  justify-content: center;
-  align-items: center;
-  gap: 10px;
-  flex-wrap: wrap;
-  font-size: 12.5px;
+.login-links-prompt {
+  font-size: 13px;
   color: #64748b;
+  display: block;
+  margin-bottom: 3px;
+}
+
+.login-signup-link {
+  font-size: 13px !important;
+  font-weight: 700 !important;
+}
+
+.login-share-wrap {
+  padding-top: 12px;
+  border-top: 1px solid #f1f5f9;
+  text-align: center;
 }
 
 .login-share-btn {
@@ -1070,7 +1078,7 @@ kbd {
   width: 100%;
   max-width: 100%;
   margin: 0 auto;
-  padding: 18px 20px 40px;
+  padding: 18px 20px 64px;
 }
 
 .hub-hero {
@@ -1235,14 +1243,14 @@ kbd {
 }
 
 .module-group > h2 {
-  font-size: 11.5px;
+  font-size: 12.5px;
   font-weight: 800;
-  color: #475569;
+  color: #1e293b;
   letter-spacing: 0.7px;
   text-transform: uppercase;
   margin-bottom: 10px;
   padding-bottom: 5px;
-  border-bottom: 1px solid #e2e8f0;
+  border-bottom: 1px solid #cbd5e1;
 }
 
 .module-grid {
@@ -1262,6 +1270,8 @@ kbd {
   background: #ffffff;
   box-shadow: 0 1px 3px rgba(15, 23, 42, 0.04);
   text-align: left;
+  scroll-margin-top: 84px;
+  scroll-margin-bottom: 36px;
   transition: all 0.12s ease;
 }
 
@@ -1303,7 +1313,7 @@ kbd {
   display: flex;
   align-items: center;
   gap: 7px;
-  font-size: 14px;
+  font-size: 15px;
   font-weight: 700;
   color: #0f172a;
 }
@@ -1317,7 +1327,7 @@ kbd {
 .module-card-badge {
   background: #ef4444;
   color: #ffffff;
-  font-size: 10.5px;
+  font-size: 11px;
   font-weight: 800;
   padding: 1px 7px;
   border-radius: 999px;
@@ -1326,9 +1336,9 @@ kbd {
 
 .module-card-copy small {
   display: block;
-  font-size: 12.5px;
+  font-size: 13px;
   font-weight: 500;
-  color: #334155;
+  color: #1e293b;
   margin-top: 3px;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -1847,27 +1857,32 @@ tbody tr:last-child td {
 }
 
 .user-card-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
-  gap: 12px;
-  align-items: start;
+  display: flex;
+  flex-direction: column;
+  width: 100% !important;
+  gap: 10px;
 }
 
 .user-card {
-  display: grid;
-  gap: 12px;
-  padding: 16px;
-  border: 1px solid #e2e8f0;
-  border-radius: 10px;
+  display: grid !important;
+  grid-template-columns: minmax(220px, 1fr) auto !important;
+  align-items: center;
+  gap: 14px;
+  width: 100% !important;
+  padding: 14px 18px;
+  border: 1px solid #cbd5e1;
+  border-radius: 12px;
   background: #ffffff;
-  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.04);
+  box-shadow: 0 1px 4px rgba(15, 23, 42, 0.05);
 }
 
 .user-card-head {
   display: flex;
   align-items: center;
-  gap: 11px;
+  gap: 13px;
   font: inherit;
+  min-width: 0;
+  width: 100%;
 }
 
 .user-card-head:hover strong {
@@ -1876,55 +1891,150 @@ tbody tr:last-child td {
 
 .user-card-head > div {
   display: grid;
-  gap: 3px;
+  gap: 2px;
   min-width: 0;
+  width: 100%;
 }
 
 .user-card-head strong {
   color: #0f172a;
-  font-size: 14.5px;
+  font-size: 16px;
+  font-weight: 800;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .user-card-head small {
-  overflow-wrap: anywhere;
-  color: #334155;
-  font-size: 12.5px;
+  color: #1e293b;
+  font-size: 13.5px;
   font-weight: 500;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .user-avatar {
   display: grid;
   place-items: center;
-  width: 40px;
-  height: 40px;
+  width: 44px;
+  height: 44px;
   flex: none;
   border-radius: 50%;
-  background: #e0f2fe;
-  color: #0369a1;
-  font-size: 13.5px;
+  background: #10b981;
+  color: #ffffff;
+  font-size: 15px;
   font-weight: 800;
 }
 
-.user-card-tags {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
+.user-card-controls {
+  display: grid !important;
+  grid-template-columns: 102px 118px 60px 142px 132px 132px 110px 92px !important;
+  align-items: center !important;
+  gap: 6px !important;
 }
 
-.user-card-tags span {
-  padding: 4px 8px;
-  border: 1px solid #e2e8f0;
-  border-radius: 5px;
+@media (max-width: 1320px) {
+  .user-card {
+    grid-template-columns: 1fr !important;
+  }
+  .user-card-controls {
+    grid-template-columns: repeat(4, minmax(110px, 1fr)) !important;
+    width: 100%;
+  }
+}
+
+.user-pill {
+  display: inline-flex !important;
+  align-items: center !important;
+  justify-content: center !important;
+  width: 100% !important;
+  height: 34px !important;
+  padding: 0 8px !important;
+  border-radius: 8px;
+  font-size: 12.5px;
+  font-weight: 700;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  box-sizing: border-box;
+}
+
+.user-pill.admin {
+  background: #dcfce7;
+  color: #166534;
+  border: 1px solid #86efac;
+}
+
+.user-pill.role {
+  background: #eff6ff;
+  color: #1e40af;
+  border: 1px solid #bfdbfe;
+}
+
+.user-pill.unit {
+  background: #e0f2fe;
+  color: #0369a1;
+  border: 1px solid #bae6fd;
+}
+
+.user-pill.company {
+  background: #f1f5f9;
+  color: #0f172a;
+  border: 1px solid #cbd5e1;
+}
+
+.user-btn {
+  display: inline-flex !important;
+  align-items: center !important;
+  justify-content: center !important;
+  gap: 5px;
+  width: 100% !important;
+  height: 34px !important;
+  padding: 0 8px !important;
+  border-radius: 8px;
+  font-size: 12.5px;
+  font-weight: 700;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  box-sizing: border-box;
+  cursor: pointer;
+  transition: transform 0.1s ease, filter 0.15s ease;
+}
+
+.user-btn:hover:not(:disabled) {
+  filter: brightness(0.96);
+}
+
+.user-btn.perm {
   background: #f8fafc;
-  color: #334155;
-  font-size: 11px;
-  font-weight: 600;
+  color: #0f172a;
+  border: 1px solid #cbd5e1;
 }
 
-.user-card-actions {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
+.user-btn.reset {
+  background: #fef3c7;
+  color: #92400e;
+  border: 1px solid #fde68a;
+}
+
+.user-btn.viewpw {
+  background: #f0f9ff;
+  color: #0369a1;
+  border: 1px solid #bae6fd;
+}
+
+.user-btn.edit {
+  background: #2563eb;
+  color: #ffffff;
+  border: 1px solid #1d4ed8;
+}
+
+.user-btn.danger {
+  background: #fef2f2;
+  color: #b91c1c;
+  border: 1px solid #fecaca;
 }
 
 .capital-entry-tabs {
@@ -2374,12 +2484,18 @@ tbody tr:last-child td {
 /* === UnitBiz Final Polish: User Cards Grid & Inline Phone Row === */
 .user-grid,
 .users-grid,
-.cards-grid {
-  align-items: start !important;
+.cards-grid,
+.user-card-grid {
+  display: flex !important;
+  flex-direction: column !important;
+  align-items: stretch !important;
+  width: 100% !important;
+  gap: 10px !important;
 }
 .user-card,
 .member-card {
-  align-self: start !important;
+  width: 100% !important;
+  align-self: stretch !important;
 }
 .user-card .badge,
 .user-card .btn,
@@ -2436,8 +2552,8 @@ body,
   box-shadow: 0 4px 14px rgba(15, 23, 42, 0.04) !important;
 }
 .modal-card {
-  width: min(980px, 95vw) !important;
-  max-width: 980px !important;
+  width: min(84vw, 1360px) !important;
+  max-width: 1360px !important;
   max-height: 90vh !important;
   overflow-y: auto !important;
   overflow-x: hidden !important;
@@ -2460,12 +2576,25 @@ html, body, #root,
 .workspace,
 .workspace-shell,
 .hub-shell,
-.login-page,
 .gateway-page,
 .main-content {
   background: linear-gradient(180deg, #e7eaef 0%, #eceff3 55%, #f0f2f6 100%) !important;
   color: #111827 !important;
   min-height: 100vh;
+}
+.login-page {
+  background: #f8fafc !important;
+  color: #0f172a !important;
+  min-height: 100vh;
+}
+.login-card input:not([type="checkbox"]) {
+  background: #f8fafc !important;
+  border: 1px solid #cbd5e1 !important;
+  font-size: 13px !important;
+  font-weight: 500 !important;
+}
+.login-card input:not([type="checkbox"]):focus {
+  background: #ffffff !important;
 }
 .topbar,
 .workspace-bar {
@@ -2501,9 +2630,26 @@ input, select, textarea {
   font-weight: 500;
 }
 body {
-  font-size: 14.5px;
+  font-size: 15px;
   font-weight: 500;
-  color: #111827;
+  color: #0f172a;
+}
+.panel p,
+.form-grid label,
+.panel-heading p {
+  color: #1e293b;
+  font-size: 14px;
+  font-weight: 600;
+}
+.muted {
+  color: #1e293b !important;
+  font-size: 13.5px !important;
+  font-weight: 500 !important;
+}
+table:not(.ps-table) td,
+table:not(.ps-table) th {
+  color: #0f172a;
+  font-size: 14.5px;
 }
 input:focus, select:focus, textarea:focus {
   border-color: #0284c7 !important;
@@ -2522,4 +2668,133 @@ table:not(.ps-table) tbody tr:nth-child(even) {
 }
 table:not(.ps-table) tbody tr:hover {
   background: #eaf0f6 !important;
+}
+
+/* Wide Billing & Invoice Modals (82vw) */
+.modal-backdrop .modal-card[style*="82vw"] {
+  width: 82vw !important;
+  max-width: 1340px !important;
+}
+
+/* === TallyBIZ Clean & Spacious Modal Inputs (No thin/cramped boxes) === */
+.modal-card input:not([type="checkbox"]):not([type="radio"]),
+.modal-card select,
+.modal-card textarea {
+  min-height: 40px !important;
+  padding: 8px 12px !important;
+  font-size: 13.5px !important;
+  line-height: 1.4 !important;
+  border: 1px solid #cbd5e1 !important;
+  border-radius: 8px !important;
+  background: #ffffff !important;
+  color: #0f172a !important;
+}
+.modal-card input:focus,
+.modal-card select:focus,
+.modal-card textarea:focus {
+  border-color: #0284c7 !important;
+  box-shadow: 0 0 0 3px rgba(2, 132, 199, 0.14) !important;
+  outline: none !important;
+}
+.modal-card label {
+  font-size: 12.5px !important;
+  font-weight: 700 !important;
+  color: #334155 !important;
+  gap: 5px !important;
+}
+.modal-card table input:not([type="checkbox"]),
+.modal-card table select {
+  min-height: 38px !important;
+  padding: 7px 10px !important;
+}
+
+/* === TallyBIZ A4 Print Aesthetics === */
+.ps-sheet { max-width: 840px !important; padding: 28px 32px !important; border-radius: 10px !important; }
+.ps-doc-title, .ps-title {
+  background: #fef3c7 !important;
+  color: #92400e !important;
+  border: 1px solid #f59e0b !important;
+  padding: 6px 14px !important;
+  border-radius: 999px !important;
+  font-size: 13px !important;
+  font-weight: 800 !important;
+  letter-spacing: 0.04em !important;
+  display: inline-block !important;
+}
+.ps-table thead th {
+  background: #0f172a !important;
+  color: #ffffff !important;
+  font-size: 11.5px !important;
+  font-weight: 700 !important;
+  padding: 10px 10px !important;
+  border: none !important;
+}
+.ps-table tbody td {
+  padding: 10px 10px !important;
+  border-bottom: 1px solid #e2e8f0 !important;
+  font-size: 12.5px !important;
+}
+.ps-summary {
+  background: #f8fafc !important;
+  border: 1px solid #cbd5e1 !important;
+  border-radius: 8px !important;
+  padding: 12px 14px !important;
+}
+.ps-summary-row.total {
+  border-top: 2px solid #0f172a !important;
+  padding-top: 8px !important;
+  margin-top: 6px !important;
+  color: #0369a1 !important;
+  font-size: 15px !important;
+}
+
+.modal-card {
+  max-height: 88vh !important;
+  padding-bottom: 22px !important;
+}
+.modal-card .button-row {
+  position: sticky;
+  bottom: -14px;
+  background: #f9fafc;
+  padding: 10px 0 6px 0;
+  border-top: 1px solid #e2e8f0;
+  z-index: 5;
+}
+
+/* === TallyBIZ Crisp Page & Action Button Alignment === */
+.panel-heading {
+  display: flex !important;
+  justify-content: space-between !important;
+  align-items: center !important;
+  gap: 14px !important;
+  flex-wrap: wrap !important;
+}
+.panel-heading .button-row {
+  display: flex !important;
+  align-items: center !important;
+  gap: 8px !important;
+  margin-left: auto !important;
+}
+td .button-row {
+  display: inline-flex !important;
+  align-items: center !important;
+  gap: 6px !important;
+  flex-wrap: nowrap !important;
+}
+
+/* UnitBiz: Rounded corners & clear max-readable fonts inside Purchase Bill Line Items */
+.purchase-items-table input,
+.purchase-items-table select {
+  border-radius: 8px !important;
+  border: 1.5px solid #cbd5e1 !important;
+  font-size: 14px !important;
+  font-weight: 500 !important;
+  color: #0f172a !important;
+  padding: 5px 8px !important;
+  background-color: #ffffff !important;
+}
+.purchase-items-table input[type="checkbox"] {
+  width: 16px !important;
+  height: 16px !important;
+  padding: 0 !important;
 }

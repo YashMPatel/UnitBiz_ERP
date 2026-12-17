@@ -1,5 +1,10 @@
+import base64
+import hashlib
+import hmac
+import secrets
 from decimal import Decimal, ROUND_HALF_UP
 
+from django.conf import settings
 from django.core.exceptions import ObjectDoesNotExist, PermissionDenied, ValidationError
 from django.db import transaction
 from django.db.models import Q, Sum
@@ -12,6 +17,54 @@ from .models import (
 
 CENT = Decimal("0.01")
 RESTRICTED_BANK_ROLES = {Membership.Role.ADMIN, Membership.Role.OWNER, Membership.Role.CA}
+
+
+def _vault_keys():
+    secret = str(settings.SECRET_KEY).encode("utf-8")
+    enc_key = hashlib.sha256(b"unitbiz-vault-enc:" + secret).digest()
+    mac_key = hashlib.sha256(b"unitbiz-vault-mac:" + secret).digest()
+    return enc_key, mac_key
+
+
+def _keystream(enc_key: bytes, nonce: bytes, length: int) -> bytes:
+    out = bytearray()
+    counter = 0
+    while len(out) < length:
+        out.extend(hashlib.sha256(enc_key + nonce + counter.to_bytes(4, "big")).digest())
+        counter += 1
+    return bytes(out[:length])
+
+
+def encrypt_login_secret(plain_password: str) -> str:
+    """Encrypt a user's login password at rest for Admin-only recovery/audit viewing."""
+    if not plain_password:
+        return ""
+    enc_key, mac_key = _vault_keys()
+    raw = plain_password.encode("utf-8")
+    nonce = secrets.token_bytes(16)
+    stream = _keystream(enc_key, nonce, len(raw))
+    cipher = bytes(a ^ b for a, b in zip(raw, stream))
+    tag = hmac.new(mac_key, nonce + cipher, hashlib.sha256).digest()
+    return "v1:" + ":".join(base64.urlsafe_b64encode(part).decode("ascii") for part in (nonce, cipher, tag))
+
+
+def decrypt_login_secret(token: str) -> str:
+    """Decrypt a vaulted login password; returns empty string if missing or invalid."""
+    if not token or not token.startswith("v1:"):
+        return ""
+    try:
+        _, nonce_b64, cipher_b64, tag_b64 = token.split(":", 3)
+        nonce = base64.urlsafe_b64decode(nonce_b64.encode("ascii"))
+        cipher = base64.urlsafe_b64decode(cipher_b64.encode("ascii"))
+        tag = base64.urlsafe_b64decode(tag_b64.encode("ascii"))
+        enc_key, mac_key = _vault_keys()
+        expected = hmac.new(mac_key, nonce + cipher, hashlib.sha256).digest()
+        if not hmac.compare_digest(tag, expected):
+            return ""
+        stream = _keystream(enc_key, nonce, len(cipher))
+        return bytes(a ^ b for a, b in zip(cipher, stream)).decode("utf-8")
+    except Exception:
+        return ""
 
 
 def can_view_restricted_banks(membership):
@@ -189,6 +242,131 @@ def create_draft(
     return voucher
 
 
+
+@transaction.atomic
+def update_draft(
+    *, voucher_id, actor, voucher_date, cost_centre, narration, lines,
+    metadata=None, party=None, gross_amount=0, base_amount=0,
+    tax_amount=0, other_cuts=0, payment_status="UNPAID", utr_or_cheque="",
+    cleared_date=None, lot_allocations=None,
+):
+    voucher = Voucher.objects.select_for_update().select_related("company").get(pk=voucher_id)
+    company = Company.objects.select_for_update().get(pk=voucher.company_id)
+    membership = Membership.objects.select_for_update().filter(
+        company=company, user=actor, active=True
+    ).first()
+    if not membership:
+        raise PermissionDenied("You do not have access to this company.")
+    if membership.role == Membership.Role.STAFF:
+        if voucher.created_by_id != actor.id:
+            raise PermissionDenied("Staff can only edit their own vouchers.")
+        if not membership.default_cost_centre_id or membership.default_cost_centre_id != cost_centre.id:
+            raise PermissionDenied("Your assigned cost centre is locked.")
+    if cost_centre.company_id != company.id:
+        raise ValidationError("Cost centre must belong to this company.")
+    if party is not None and party.company_id != company.id:
+        raise ValidationError("Party must belong to this company.")
+    _check_fiscal_year(company, voucher_date)
+    if not lines or len(lines) < 2:
+        raise ValidationError("A voucher requires at least two ledger lines.")
+    if payment_status not in {"PAID", "UNPAID", "PARTIAL"}:
+        raise ValidationError("Payment status must be PAID, UNPAID, or PARTIAL.")
+    lot_allocations = lot_allocations or []
+
+    old_meta = voucher.metadata or {}
+    new_meta = metadata or {}
+    old_snapshot = {
+        "Date": str(voucher.voucher_date),
+        "Cost Centre": voucher.cost_centre.code,
+        "Gross Amount": str(voucher.gross_amount),
+        "Base Amount": str(voucher.base_amount),
+        "Tax Amount": str(voucher.tax_amount),
+        "Narration": voucher.narration,
+        "Due Date": str(old_meta.get("due_date") or ""),
+        "Supplier Inv #": str(old_meta.get("supplier_bill_no") or old_meta.get("supplier_invoice_no") or old_meta.get("invoice_no") or ""),
+        "Vehicle / LR No.": str(old_meta.get("vehicle_lr_no") or old_meta.get("vehicle_no") or old_meta.get("lr_number") or ""),
+        "Transport Mode": str(old_meta.get("receipt_mode") or old_meta.get("transport_mode") or ""),
+    }
+    new_snapshot = {
+        "Date": str(voucher_date),
+        "Cost Centre": cost_centre.code,
+        "Gross Amount": str(_money(gross_amount)),
+        "Base Amount": str(_money(base_amount)),
+        "Tax Amount": str(_money(tax_amount)),
+        "Narration": narration,
+        "Due Date": str(new_meta.get("due_date") or ""),
+        "Supplier Inv #": str(new_meta.get("supplier_bill_no") or new_meta.get("supplier_invoice_no") or new_meta.get("invoice_no") or ""),
+        "Vehicle / LR No.": str(new_meta.get("vehicle_lr_no") or new_meta.get("vehicle_no") or new_meta.get("lr_number") or ""),
+        "Transport Mode": str(new_meta.get("receipt_mode") or new_meta.get("transport_mode") or ""),
+    }
+    edit_diff = {
+        k: {"old": old_snapshot[k], "new": new_snapshot[k]}
+        for k in old_snapshot
+        if old_snapshot[k] != new_snapshot[k]
+    }
+    voucher.voucher_date = voucher_date
+    voucher.cost_centre = cost_centre
+    voucher.narration = narration
+    merged_meta = dict(metadata or {})
+    if edit_diff:
+        merged_meta['edit_diff'] = edit_diff
+    voucher.metadata = merged_meta
+    voucher.party = party
+    voucher.gross_amount = _money(gross_amount)
+    voucher.base_amount = _money(base_amount)
+    voucher.tax_amount = _money(tax_amount)
+    voucher.other_cuts = _money(other_cuts)
+    voucher.payment_status = payment_status
+    voucher.utr_or_cheque = utr_or_cheque
+    voucher.cleared_date = cleared_date
+    voucher.status = Voucher.Status.DRAFT
+    voucher.approved_by = None
+    voucher.posted_at = None
+    voucher.save()
+
+    GLEntry.objects.filter(voucher=voucher).delete()
+    voucher.lines.all().delete()
+    debit_total = Decimal("0.00")
+    credit_total = Decimal("0.00")
+    for row in lines:
+        try:
+            account = Account.objects.get(company=company, code=row["account_code"], active=True)
+        except Account.DoesNotExist as exc:
+            raise ValidationError("Select an active account from this company.") from exc
+        if account.is_restricted and not can_view_restricted_banks(membership):
+            raise PermissionDenied(f"Account {account.code} - {account.name} is restricted to Admin and CA roles.")
+        debit, credit = _money(row.get("debit", 0)), _money(row.get("credit", 0))
+        if (debit > 0) == (credit > 0):
+            raise ValidationError("Each voucher line must have either a debit or a credit.")
+        debit_total += debit
+        credit_total += credit
+        VoucherLine.objects.create(
+            voucher=voucher, account=account, debit=debit, credit=credit,
+            description=row.get("description", ""),
+        )
+    voucher.lot_allocations.all().delete()
+    for allocation in lot_allocations:
+        try:
+            lot = InventoryLot.objects.get(company=company, pk=allocation["lot_id"])
+            quantity = Decimal(str(allocation["quantity"]))
+            direction = allocation["direction"]
+        except (InventoryLot.DoesNotExist, KeyError, ValueError, TypeError, ArithmeticError) as exc:
+            raise ValidationError("Select valid stock lots and positive quantities.") from exc
+        if not quantity.is_finite() or quantity <= 0 or direction not in VoucherLotAllocation.Direction.values:
+            raise ValidationError("Stock allocation quantity and direction are invalid.")
+        VoucherLotAllocation.objects.create(
+            voucher=voucher, lot=lot, quantity=quantity, direction=direction
+        )
+    if debit_total != credit_total:
+        raise ValidationError(f"Unbalanced voucher: debits {debit_total} do not equal credits {credit_total}.")
+    AuditLog.objects.create(
+        company=company, actor=actor, action="DRAFT_UPDATED",
+        entity_type="Voucher", entity_id=str(voucher.pk),
+        details={"number": voucher.number, "type": voucher.voucher_type},
+    )
+    return voucher
+
+
 @transaction.atomic
 def post_voucher(*, voucher_id, actor):
     voucher = Voucher.objects.select_for_update().select_related("company", "cost_centre").get(pk=voucher_id)
@@ -232,7 +410,19 @@ def post_voucher(*, voucher_id, actor):
         "SUPPLIER_OPENING": "OPN",
         "STOCK_OPENING": "OPN",
     }.get(entry_kind)
-    if register_prefix:
+    # Reverse any prior GL entries & stock movements if this voucher was previously posted & edited
+    GLEntry.objects.filter(voucher=voucher).delete()
+    for prev_mv in StockMovement.objects.select_for_update().filter(voucher=voucher):
+        prev_lot = InventoryLot.objects.select_for_update().get(pk=prev_mv.lot_id)
+        prev_lot.available_quantity = prev_lot.available_quantity - prev_mv.quantity_in + prev_mv.quantity_out
+        if prev_lot.available_quantity < 0:
+            raise ValidationError(f"Cannot re-approve: lot {prev_lot.lot_number} stock would become negative.")
+        prev_lot.save(update_fields=["available_quantity"])
+    StockMovement.objects.filter(voucher=voucher).delete()
+
+    if not voucher.number.startswith("TMP-"):
+        pass
+    elif register_prefix:
         serial = Voucher.objects.filter(
             company=voucher.company, status=Voucher.Status.POSTED,
             number__startswith=f"#{register_prefix}-",

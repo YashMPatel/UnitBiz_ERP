@@ -76,6 +76,7 @@ class Membership(models.Model):
     address = models.CharField(max_length=300, blank=True)
     permissions = models.JSONField(default=list, blank=True)
     approval_limit = models.DecimalField(max_digits=16, decimal_places=2, default=Decimal("0.00"))
+    encrypted_login_secret = models.TextField(blank=True, default="")
     active = models.BooleanField(default=True)
 
     class Meta:
@@ -386,6 +387,19 @@ class BillOfMaterials(models.Model):
     code = models.CharField(max_length=40)
     name = models.CharField(max_length=120)
     output_item = models.ForeignKey(InventoryItem, on_delete=models.PROTECT, related_name="boms")
+    output_quantity = models.DecimalField(
+        max_digits=16, decimal_places=3, default=Decimal("1.000"), validators=[MinValueValidator(Decimal("0.001"))]
+    )
+    alt_output_quantity = models.DecimalField(
+        max_digits=16, decimal_places=3, default=Decimal("0.000"), validators=[MinValueValidator(Decimal("0.000"))]
+    )
+    labor_cost = models.DecimalField(
+        max_digits=16, decimal_places=2, default=Decimal("0.00"), validators=[MinValueValidator(Decimal("0.00"))]
+    )
+    overhead_cost = models.DecimalField(
+        max_digits=16, decimal_places=2, default=Decimal("0.00"), validators=[MinValueValidator(Decimal("0.00"))]
+    )
+    notes = models.TextField(blank=True, default="")
     cost_centre = models.ForeignKey(CostCentre, on_delete=models.PROTECT)
     created_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT)
     created_at = models.DateTimeField(auto_now_add=True)
@@ -398,6 +412,10 @@ class BOMLine(models.Model):
     bom = models.ForeignKey(BillOfMaterials, on_delete=models.CASCADE, related_name="lines")
     item = models.ForeignKey(InventoryItem, on_delete=models.PROTECT)
     quantity = models.DecimalField(max_digits=16, decimal_places=3, validators=[MinValueValidator(Decimal("0.001"))])
+    wastage_percent = models.DecimalField(
+        max_digits=5, decimal_places=2, default=Decimal("0.00"),
+        validators=[MinValueValidator(Decimal("0.00")), MaxValueValidator(Decimal("99.99"))],
+    )
 
 
 class ProductionOrder(models.Model):
@@ -405,11 +423,35 @@ class ProductionOrder(models.Model):
         DRAFT = "DRAFT", "Draft"
         COMPLETED = "COMPLETED", "Completed"
 
+    class OrderType(models.TextChoices):
+        OWN = "OWN", "Own Production"
+        JOB_WORK = "JOB_WORK", "Job Work (Party Material)"
+
     company = models.ForeignKey(Company, on_delete=models.CASCADE, related_name="production_orders")
     order_number = models.CharField(max_length=40)
     bom = models.ForeignKey(BillOfMaterials, on_delete=models.PROTECT, related_name="orders")
+    order_type = models.CharField(max_length=16, choices=OrderType.choices, default=OrderType.OWN)
+    party_name = models.CharField(max_length=160, blank=True, default="")
+    party_challan_no = models.CharField(max_length=80, blank=True, default="")
+    posting_date = models.DateField(null=True, blank=True)
     output_lot = models.CharField(max_length=40)
     output_quantity = models.DecimalField(max_digits=16, decimal_places=3, validators=[MinValueValidator(Decimal("0.001"))])
+    labor_cost = models.DecimalField(
+        max_digits=16, decimal_places=2, default=Decimal("0.00"), validators=[MinValueValidator(Decimal("0.00"))]
+    )
+    overhead_cost = models.DecimalField(
+        max_digits=16, decimal_places=2, default=Decimal("0.00"), validators=[MinValueValidator(Decimal("0.00"))]
+    )
+    total_raw_cost = models.DecimalField(
+        max_digits=16, decimal_places=2, default=Decimal("0.00"), validators=[MinValueValidator(Decimal("0.00"))]
+    )
+    unit_cost = models.DecimalField(
+        max_digits=16, decimal_places=4, default=Decimal("0.0000"), validators=[MinValueValidator(Decimal("0.0000"))]
+    )
+    remarks = models.TextField(blank=True, default="")
+    voucher = models.ForeignKey(
+        Voucher, on_delete=models.SET_NULL, null=True, blank=True, related_name="production_orders"
+    )
     cost_centre = models.ForeignKey(CostCentre, on_delete=models.PROTECT)
     status = models.CharField(max_length=10, choices=Status.choices, default=Status.DRAFT)
     created_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT)

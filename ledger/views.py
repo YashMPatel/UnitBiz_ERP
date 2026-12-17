@@ -29,7 +29,10 @@ from .models import (
     Party, PayrollLine, PayrollRun, PendingSignup, ProductionMaterial,
     ProductionOrder, StockMovement, Voucher, VoucherLine, VoucherLotAllocation,
 )
-from .services import _check_fiscal_year, can_view_restricted_banks, create_draft, ledger_totals, post_voucher, reject_voucher
+from .services import (
+    _check_fiscal_year, can_view_restricted_banks, create_draft, update_draft,
+    decrypt_login_secret, encrypt_login_secret, ledger_totals, post_voucher, reject_voucher,
+)
 
 MODULE_PERMISSIONS = {
     "approvals", "petty_cash", "selling", "buying", "customers", "suppliers",
@@ -129,9 +132,19 @@ def _has_module_access(membership, module):
 def login(request):
     payload = _json(request)
     identifier = str(payload.get("username", "")).strip()
+    raw_password = str(payload.get("password", ""))
     user_model = get_user_model()
-    user = user_model.objects.filter(email__iexact=identifier).first() if "@" in identifier else None
-    user = authenticate(request, username=(user.username if user else identifier), password=payload.get("password", ""))
+    user_match = (
+        user_model.objects.filter(email__iexact=identifier).first()
+        if "@" in identifier
+        else user_model.objects.filter(username__iexact=identifier).first()
+    )
+    if user_match and not user_match.is_active:
+        return JsonResponse({"error": "Your user account is deactivated. Contact your company administrator."}, status=400)
+    lookup_username = user_match.username if user_match else identifier
+    user = authenticate(request, username=lookup_username, password=raw_password)
+    if not user and raw_password != raw_password.strip():
+        user = authenticate(request, username=lookup_username, password=raw_password.strip())
     if not user:
         return JsonResponse({"error": "Invalid username/email or password."}, status=400)
     refresh = RefreshToken.for_user(user)
@@ -291,6 +304,9 @@ def change_password(request):
         validate_password(new_password, request.user)
         request.user.set_password(new_password)
         request.user.save(update_fields=["password"])
+        Membership.objects.filter(user=request.user).update(
+            encrypted_login_secret=encrypt_login_secret(new_password)
+        )
         return JsonResponse({"message": "Password changed successfully."})
     except ValidationError as exc:
         return _error(exc)
@@ -338,7 +354,10 @@ def signup(request):
                 numbering_format=payload["numbering_format"], tax_regime=regime,
                 fy_start_month=fy_start_month,
             )
-            Membership.objects.create(user=user, company=company, role=Membership.Role.ADMIN)
+            Membership.objects.create(
+                user=user, company=company, role=Membership.Role.ADMIN,
+                encrypted_login_secret=encrypt_login_secret(password),
+            )
             for code, centre_name in [("HO", "Head Office"), ("TRADING", "Trading"), ("FACTORY", "Factory")]:
                 CostCentre.objects.create(company=company, code=code, name=centre_name)
             for code, account_name, account_type, is_cash_bank in DEFAULT_CHART:
@@ -587,6 +606,52 @@ def reject_voucher_view(request, voucher_id):
             return _error(PermissionDenied("Your role does not have Maker-Checker approval access."))
         rejected = reject_voucher(voucher_id=voucher_id, actor=request.user)
         return JsonResponse({"id": rejected.id, "number": rejected.number, "status": rejected.status})
+    except Voucher.DoesNotExist:
+        return JsonResponse({"error": "Voucher not found."}, status=404)
+    except (Membership.DoesNotExist, ValidationError, PermissionDenied) as exc:
+        return _error(exc if isinstance(exc, (ValidationError, PermissionDenied)) else PermissionDenied("You do not have access to this company."))
+
+
+@api_view(["PATCH", "DELETE"])
+@permission_classes([IsAuthenticated])
+def delete_voucher_view(request, voucher_id):
+    if request.method == "PATCH":
+        try:
+            voucher = Voucher.objects.get(pk=voucher_id)
+            membership = _membership(request.user, voucher.company_id)
+            payload = _json(request)
+            cost_centre = _cost_centre_for(membership, payload.get("cost_centre", voucher.cost_centre.code))
+            party = None
+            if payload.get("party_id"):
+                party = Party.objects.get(company=membership.company, pk=payload["party_id"], active=True)
+            updated = update_draft(
+                voucher_id=voucher_id, actor=request.user,
+                voucher_date=date.fromisoformat(payload["date"]),
+                cost_centre=cost_centre, narration=payload.get("narration", ""),
+                lines=payload["lines"], metadata=payload.get("metadata", {}),
+                party=party, gross_amount=payload.get("gross_amount", 0),
+                base_amount=payload.get("base_amount", 0), tax_amount=payload.get("tax_amount", 0),
+                other_cuts=payload.get("other_cuts", 0),
+                payment_status=payload.get("payment_status", "UNPAID"),
+                utr_or_cheque=payload.get("utr_or_cheque", ""),
+                cleared_date=date.fromisoformat(payload["cleared_date"]) if payload.get("cleared_date") else None,
+                lot_allocations=payload.get("lot_allocations", []),
+            )
+            return JsonResponse({"id": updated.id, "number": updated.number, "status": updated.status})
+        except Voucher.DoesNotExist:
+            return JsonResponse({"error": "Voucher not found."}, status=404)
+        except (Membership.DoesNotExist, CostCentre.DoesNotExist, Party.DoesNotExist, KeyError, ValueError, ValidationError, PermissionDenied) as exc:
+            return _error(exc if isinstance(exc, (ValidationError, PermissionDenied)) else ValidationError(str(exc)))
+    try:
+        voucher = Voucher.objects.get(pk=voucher_id)
+        membership = _membership(request.user, voucher.company_id)
+        if voucher.status == "POSTED" and not _has_module_access(membership, "approvals"):
+            return _error(PermissionDenied("Only Maker-Checker approvers can delete posted vouchers."))
+        if voucher.status != "POSTED" and voucher.created_by_id != request.user.id and not _has_module_access(membership, "approvals"):
+            return _error(PermissionDenied("You do not have permission to delete this voucher."))
+        num = voucher.number
+        voucher.delete()
+        return JsonResponse({"deleted": True, "number": num})
     except Voucher.DoesNotExist:
         return JsonResponse({"error": "Voucher not found."}, status=404)
     except (Membership.DoesNotExist, ValidationError, PermissionDenied) as exc:
@@ -1005,6 +1070,7 @@ def company_users(request, company_id, user_id=None):
                 "cost_centre": member.default_cost_centre.code if member.default_cost_centre else None,
                 "approval_limit": str(member.approval_limit), "permissions": member.permissions,
                 "company_ids": sorted(user_company_map.get(member.user_id, {int(company_id)})),
+                "has_saved_password": bool(member.encrypted_login_secret),
                 "active": member.active,
             } for member in members], safe=False)
 
@@ -1018,12 +1084,24 @@ def company_users(request, company_id, user_id=None):
             except (KeyError, ValueError, TypeError, Membership.DoesNotExist) as exc:
                 raise ValidationError("Select an existing company user.") from exc
             if "reset_password" in payload:
-                temporary_password = str(payload["reset_password"])
-                if len(temporary_password) < 7 or not temporary_password.startswith("UB@"):
-                    raise ValidationError("Temporary password must use the UB@ prefix and be at least 7 characters.")
+                temporary_password = str(payload["reset_password"]).strip()
+                if len(temporary_password) < 6:
+                    raise ValidationError("Temporary password must be at least 6 characters.")
                 member.user.set_password(temporary_password)
-                member.user.save(update_fields=["password"])
-                return JsonResponse({"message": f"Temporary password reset for {member.user.username}."})
+                update_user_fields = ["password"]
+                if member.active and not member.user.is_active:
+                    member.user.is_active = True
+                    update_user_fields.append("is_active")
+                member.user.save(update_fields=update_user_fields)
+                Membership.objects.filter(user=member.user).update(
+                    encrypted_login_secret=encrypt_login_secret(temporary_password)
+                )
+                AuditLog.objects.create(
+                    company_id=company_id, actor=request.user, action="USER_PASSWORD_RESET",
+                    entity_type="User", entity_id=str(member.user_id),
+                    details={"username": member.user.username},
+                )
+                return JsonResponse({"message": f"Password reset for {member.user.username}.", "username": member.user.username})
             role = str(payload.get("role", member.role))
             permissions = payload.get("permissions", member.permissions)
             if (
@@ -1203,11 +1281,11 @@ def company_users(request, company_id, user_id=None):
         user = user_model.objects.filter(username__iexact=username).first()
         temp_password = ""
         if not user:
-            temp_password = str(payload.get("temporary_password") or "")
+            temp_password = str(payload.get("temporary_password") or "").strip()
             if not temp_password:
-                temp_password = f"UB@{get_random_string(4, allowed_chars='ABCDEFGHJKLMNPQRSTUVWXYZ23456789')}"
-            if len(temp_password) < 7 or not temp_password.startswith("UB@"):
-                raise ValidationError("Temporary password must use the UB@ prefix and be at least 7 characters.")
+                temp_password = f"UB@{get_random_string(4, allowed_chars='ACDEFGHJKMNPQRTUVWXY34679')}"
+            if len(temp_password) < 6:
+                raise ValidationError("Temporary password must be at least 6 characters.")
             user = user_model(username=username, email=email, is_active=True)
             name_parts = full_name.split(maxsplit=1)
             user.first_name = name_parts[0] if name_parts else ""
@@ -1228,10 +1306,22 @@ def company_users(request, company_id, user_id=None):
             raise ValidationError("Approval limit must be a valid non-negative amount.") from exc
         if not approval_limit.is_finite() or approval_limit < 0:
             raise ValidationError("Approval limit must be a valid non-negative amount.")
+        existing_secret = (
+            ""
+            if created
+            else (
+                Membership.objects.filter(user=user)
+                .exclude(encrypted_login_secret="")
+                .values_list("encrypted_login_secret", flat=True)
+                .first()
+                or ""
+            )
+        )
         membership = Membership.objects.create(
             user=user, company_id=company_id, role=role,
             default_cost_centre=centre, phone_number=phone_number, address=address,
             permissions=permissions, approval_limit=approval_limit,
+            encrypted_login_secret=encrypt_login_secret(temp_password) if created else existing_secret,
         )
         return JsonResponse({
             "id": membership.user_id, "username": user.username, "role": membership.role,
@@ -1245,6 +1335,37 @@ def company_users(request, company_id, user_id=None):
         return _error(PermissionDenied("Only company administrators can manage users."))
     except (KeyError, ValueError, ValidationError, PermissionDenied) as exc:
         return _error(exc if isinstance(exc, (ValidationError, PermissionDenied)) else ValidationError("User details are invalid or incomplete."))
+
+
+@api_view(["GET"])
+@permission_classes([IsAuthenticated])
+def company_user_view_password(request, company_id, user_id):
+    try:
+        company_membership = _membership(request.user, company_id)
+        if company_membership.role not in {Membership.Role.ADMIN, Membership.Role.OWNER} and not request.user.is_superuser:
+            return _error(PermissionDenied("Only company administrators can view user login credentials."))
+        member = Membership.objects.select_related("user").get(company_id=company_id, user_id=user_id)
+        secret_token = member.encrypted_login_secret or (
+            Membership.objects.filter(user=member.user)
+            .exclude(encrypted_login_secret="")
+            .values_list("encrypted_login_secret", flat=True)
+            .first()
+            or ""
+        )
+        plain = decrypt_login_secret(secret_token)
+        if plain:
+            AuditLog.objects.create(
+                company_id=company_id, actor=request.user, action="ADMIN_VIEWED_PASSWORD",
+                entity_type="User", entity_id=str(member.user_id),
+                details={"username": member.user.username},
+            )
+        return JsonResponse({
+            "username": member.user.username,
+            "password": plain,
+            "has_password": bool(plain),
+        })
+    except Membership.DoesNotExist:
+        return _error(PermissionDenied("User or company access was not found."))
 
 
 @api_view(["GET", "POST"])
@@ -1744,29 +1865,41 @@ def inventory_lots(request, company_id):
                     item = InventoryItem.objects.get(company=membership.company, pk=row["item_id"])
                     lot_number = str(row["lot_number"]).strip()
                     quantity = Decimal(str(row["quantity"]))
-                    unit_cost = Decimal(str(row["unit_cost"]))
+                    is_foc = bool(row.get("is_foc", False))
+                    discount_pct = Decimal(str(row.get("discount_percentage", "0") or "0"))
+                    unit_cost = Decimal("0.0000") if is_foc else Decimal(str(row.get("unit_cost", "0") or "0"))
                     if (
                         not lot_number or lot_number in seen_lot_nums
                         or not quantity.is_finite() or quantity <= 0
-                        or not unit_cost.is_finite() or unit_cost <= 0
+                        or not discount_pct.is_finite() or discount_pct < 0 or discount_pct > 100
+                        or not unit_cost.is_finite() or unit_cost < 0 or (not is_foc and unit_cost <= 0)
                     ):
                         raise ValidationError("Each row needs a unique lot number and positive quantity and unit cost.")
                     if InventoryLot.objects.filter(company=membership.company, lot_number=lot_number).exists():
                         raise ValidationError(f"Lot number {lot_number} already exists; receive a distinct lot.")
                     seen_lot_nums.add(lot_number)
+                    if is_foc:
+                        line_total = Decimal("0.00")
+                        effective_lot_cost = Decimal("0.0000")
+                    else:
+                        line_total = (quantity * unit_cost * (Decimal("100") - discount_pct) / Decimal("100")).quantize(Decimal("0.01"))
+                        effective_lot_cost = (line_total / quantity).quantize(Decimal("0.0001")) if quantity > 0 else unit_cost
                     lot = InventoryLot.objects.create(
                         company=membership.company, item=item, lot_number=lot_number,
                         received_date=rec_date, available_quantity=Decimal("0.000"),
-                        unit_cost=unit_cost, batch_specs=str(row.get("batch_specs", "")),
+                        unit_cost=effective_lot_cost, batch_specs=str(row.get("batch_specs", "")),
                         created_by=request.user,
                     )
-                    line_total = (quantity * unit_cost).quantize(Decimal("0.01"))
                     total_base += line_total
                     total_qty += quantity
                     created_lots.append(lot)
                     lot_allocations.append({"lot_id": lot.id, "quantity": str(quantity), "direction": "IN"})
                     line_meta.append({
-                        "item_id": item.id, "item_name": item.name, "sku": item.sku, "unit": item.unit,
+                        "item_id": item.id, "item_name": item.name, "sku": item.sku,
+                        "unit": item.unit, "hsn_code": item.hsn_code,
+                        "billed_unit": str(row.get("billed_unit") or item.unit),
+                        "billed_qty": str(row.get("billed_qty") or quantity),
+                        "is_foc": is_foc, "discount_percentage": str(discount_pct),
                         "lot_id": lot.id, "lot_number": lot_number, "quantity": str(quantity),
                         "unit_cost": str(unit_cost), "line_total": str(line_total),
                         "batch_specs": str(row.get("batch_specs", "")),
@@ -1788,6 +1921,8 @@ def inventory_lots(request, company_id):
                 if tax_total != tax_amount:
                     raise ValidationError("Input tax lines must exactly equal the purchase tax amount.")
                 gross = total_base + tax_amount
+                if gross <= 0:
+                    raise ValidationError("Purchase bill total must be greater than 0.00; include at least one priced item row.")
                 voucher_lines = [{"account_code": "1200", "debit": str(total_base), "credit": "0"}]
                 voucher_lines.extend({
                     "account_code": row["account_code"], "debit": str(row["amount"]), "credit": "0",
@@ -1808,6 +1943,10 @@ def inventory_lots(request, company_id):
                         "due_date": payload.get("due_date") or rec_date.isoformat(),
                         "tax_rate": str(payload.get("tax_rate", "0")),
                         "tax_type": str(payload.get("tax_type", "CGST_SGST")),
+                        "supplier_bill_no": str(payload.get("supplier_bill_no") or "").strip(),
+                        "receipt_mode": str(payload.get("receipt_mode") or "").strip(),
+                        "vehicle_lr_no": str(payload.get("vehicle_lr_no") or payload.get("transport_ref") or "").strip(),
+                        "transport_ref": str(payload.get("vehicle_lr_no") or payload.get("transport_ref") or "").strip(),
                         "line_items": line_meta,
                     },
                     lot_allocations=lot_allocations,
@@ -1878,7 +2017,7 @@ def inventory_lots(request, company_id):
                 lot_allocations=[{"lot_id": lot.id, "quantity": str(quantity), "direction": "IN"}],
             )
             return JsonResponse({"lot_id": lot.id, "voucher_id": voucher.id, "number": voucher.number}, status=201)
-        if not any(_has_module_access(membership, module) for module in ("stock", "selling", "returns", "buying", "production")):
+        if not any(_has_module_access(membership, module) for module in ("stock", "stock_ledger", "selling", "returns", "buying", "production")):
             return _error(PermissionDenied("Your role does not have inventory access."))
         lots = InventoryLot.objects.filter(company=membership.company).select_related("item")
         return JsonResponse([{
@@ -2556,7 +2695,7 @@ def inventory_items(request, company_id):
     try:
         membership = _membership(request.user, company_id)
         if request.method == "GET":
-            if not any(_has_module_access(membership, module) for module in ("stock", "selling", "returns", "buying", "production")):
+            if not any(_has_module_access(membership, module) for module in ("stock", "stock_ledger", "selling", "returns", "buying", "production")):
                 return _error(PermissionDenied("Your role does not have inventory access."))
             lot_val_expr = ExpressionWrapper(
                 F("lots__available_quantity") * F("lots__unit_cost"),
@@ -2871,13 +3010,22 @@ def stock_movements(request, company_id):
         lot_id = request.query_params.get("lot")
         if lot_id:
             movements = movements.filter(lot_id=lot_id)
+        item_id = request.query_params.get("item")
+        if item_id:
+            movements = movements.filter(lot__item_id=item_id)
         rows, lot_balances = [], {}
         for movement in movements.order_by("lot_id", "voucher__voucher_date", "created_at", "id"):
             balance = lot_balances.get(movement.lot_id, Decimal("0.000"))
             balance += movement.quantity_in - movement.quantity_out
             lot_balances[movement.lot_id] = balance
             rows.append({
-                "id": movement.id, "lot": movement.lot.lot_number,
+                "id": movement.id,
+                "lot_id": movement.lot_id,
+                "lot": movement.lot.lot_number,
+                "received_date": movement.lot.received_date.isoformat(),
+                "item_id": movement.lot.item_id,
+                "sku": movement.lot.item.sku,
+                "unit": movement.lot.item.unit,
                 "item": movement.lot.item.name, "date": movement.voucher.voucher_date.isoformat(),
                 "voucher": movement.voucher.number, "cost_centre": movement.voucher.cost_centre.code,
                 "quantity_in": str(movement.quantity_in), "quantity_out": str(movement.quantity_out),
@@ -2888,6 +3036,96 @@ def stock_movements(request, company_id):
         return _error(PermissionDenied("You do not have access to this company."))
 
 
+def _serialize_bom(bom):
+    lines = list(bom.lines.select_related("item").order_by("id"))
+    raw_batch_cost = Decimal("0.00")
+    serialized_lines = []
+    for line in lines:
+        eff_qty = (line.quantity * (Decimal("1") + (line.wastage_percent / Decimal("100")))).quantize(Decimal("0.001"))
+        rate = Decimal("0.00") if line.item.category == InventoryItem.Category.UTILITY else (line.item.purchase_rate or Decimal("0.00"))
+        raw_batch_cost += eff_qty * rate
+        serialized_lines.append({
+            "item_id": line.item_id,
+            "item": line.item.name,
+            "sku": line.item.sku,
+            "unit": line.item.unit,
+            "category": line.item.category,
+            "purchase_rate": str(line.item.purchase_rate),
+            "quantity": str(line.quantity),
+            "wastage_percent": str(line.wastage_percent),
+            "effective_quantity": str(eff_qty),
+        })
+    raw_batch_cost = raw_batch_cost.quantize(Decimal("0.01"))
+    out_qty = bom.output_quantity if bom.output_quantity > 0 else Decimal("1.000")
+    std_unit_cost = ((raw_batch_cost / out_qty) + (bom.labor_cost or Decimal("0.00")) + (bom.overhead_cost or Decimal("0.00"))).quantize(Decimal("0.01"))
+    return {
+        "id": bom.id,
+        "code": bom.code,
+        "name": bom.name,
+        "output_item_id": bom.output_item_id,
+        "output_item": bom.output_item.name,
+        "output_sku": bom.output_item.sku,
+        "output_unit": bom.output_item.unit,
+        "output_alt_unit": bom.output_item.alt_unit,
+        "alt_unit_factor": str(bom.output_item.alt_unit_factor),
+        "output_quantity": str(bom.output_quantity),
+        "alt_output_quantity": str(bom.alt_output_quantity),
+        "labor_cost": str(bom.labor_cost),
+        "overhead_cost": str(bom.overhead_cost),
+        "notes": bom.notes,
+        "raw_material_cost": str(raw_batch_cost),
+        "unit_cost": str(std_unit_cost),
+        "cost_centre": bom.cost_centre.code,
+        "lines": serialized_lines,
+    }
+
+
+def _parse_bom_payload(company, payload, *, default_code=""):
+    code = str(payload.get("code", "")).strip() or default_code
+    name = str(payload.get("name", "")).strip()
+    if not code or not name:
+        raise ValidationError("BOM code and recipe name are required.")
+    output = InventoryItem.objects.get(company=company, pk=payload["output_item_id"])
+    output_qty = Decimal(str(payload.get("output_quantity", "1") or "1")).quantize(Decimal("0.001"))
+    alt_raw = payload.get("alt_output_quantity", "0")
+    alt_output_qty = Decimal(str(alt_raw if alt_raw not in (None, "") else "0")).quantize(Decimal("0.001"))
+    labor_cost = Decimal(str(payload.get("labor_cost", "0") or "0")).quantize(Decimal("0.01"))
+    overhead_cost = Decimal(str(payload.get("overhead_cost", "0") or "0")).quantize(Decimal("0.01"))
+    notes = str(payload.get("notes", "")).strip()
+    if not output_qty.is_finite() or output_qty <= 0:
+        raise ValidationError("Output quantity must be greater than 0.")
+    if not alt_output_qty.is_finite() or alt_output_qty < 0:
+        raise ValidationError("Alternate output quantity cannot be negative.")
+    if not labor_cost.is_finite() or labor_cost < 0 or not overhead_cost.is_finite() or overhead_cost < 0:
+        raise ValidationError("Labour and overhead costs cannot be negative.")
+    raw_lines = payload.get("lines", [])
+    if not raw_lines:
+        raise ValidationError("A BOM requires at least one component item.")
+    parsed_lines = []
+    for entry in raw_lines:
+        item = InventoryItem.objects.get(company=company, pk=entry["item_id"])
+        if item.pk == output.pk:
+            raise ValidationError("Finished item and raw material component cannot be the same item.")
+        qty = Decimal(str(entry["quantity"])).quantize(Decimal("0.001"))
+        waste = Decimal(str(entry.get("wastage_percent", "0") or "0")).quantize(Decimal("0.01"))
+        if not qty.is_finite() or qty <= 0:
+            raise ValidationError("BOM component quantities must be positive.")
+        if not waste.is_finite() or waste < 0 or waste >= 100:
+            raise ValidationError("Wastage percentage must be between 0 and 99.99.")
+        parsed_lines.append((item, qty, waste))
+    return {
+        "code": code,
+        "name": name,
+        "output_item": output,
+        "output_quantity": output_qty,
+        "alt_output_quantity": alt_output_qty,
+        "labor_cost": labor_cost,
+        "overhead_cost": overhead_cost,
+        "notes": notes,
+        "lines": parsed_lines,
+    }
+
+
 @api_view(["GET", "POST"])
 @permission_classes([IsAuthenticated])
 def boms(request, company_id):
@@ -2896,45 +3134,108 @@ def boms(request, company_id):
         if not _has_module_access(membership, "production"):
             return _error(PermissionDenied("Your role does not have Factory Production access."))
         if request.method == "GET":
-            rows = BillOfMaterials.objects.filter(company=membership.company).select_related("output_item", "cost_centre")
-            return JsonResponse([{
-                "id": bom.id, "code": bom.code, "name": bom.name,
-                "output_item": bom.output_item.name, "output_sku": bom.output_item.sku,
-                "cost_centre": bom.cost_centre.code,
-                "lines": [{
-                    "item_id": line.item_id, "item": line.item.name,
-                    "sku": line.item.sku, "quantity": str(line.quantity),
-                } for line in bom.lines.select_related("item")],
-            } for bom in rows], safe=False)
+            rows = BillOfMaterials.objects.filter(company=membership.company).select_related("output_item", "cost_centre").order_by("-id")
+            return JsonResponse([_serialize_bom(bom) for bom in rows], safe=False)
         payload = _json(request)
-        output = InventoryItem.objects.get(company=membership.company, pk=payload["output_item_id"])
         centre = _cost_centre_for(membership, payload.get("cost_centre", "FACTORY"))
         if centre.code != "FACTORY":
             raise ValidationError("Factory BOMs must be tagged to the Factory cost centre.")
-        lines = payload.get("lines", [])
-        if not lines:
-            raise ValidationError("A BOM requires at least one component item.")
+        next_num = BillOfMaterials.objects.filter(company=membership.company).count() + 1
+        data = _parse_bom_payload(membership.company, payload, default_code=f"BOM-{next_num:03d}")
+        if BillOfMaterials.objects.filter(company=membership.company, code=data["code"]).exists():
+            raise ValidationError(f"BOM code {data['code']} already exists in this company.")
         with transaction.atomic():
             bom = BillOfMaterials.objects.create(
-                company=membership.company, code=str(payload["code"]).strip(),
-                name=str(payload["name"]).strip(), output_item=output,
-                cost_centre=centre, created_by=request.user,
+                company=membership.company,
+                code=data["code"],
+                name=data["name"],
+                output_item=data["output_item"],
+                output_quantity=data["output_quantity"],
+                alt_output_quantity=data["alt_output_quantity"],
+                labor_cost=data["labor_cost"],
+                overhead_cost=data["overhead_cost"],
+                notes=data["notes"],
+                cost_centre=centre,
+                created_by=request.user,
             )
-            for entry in lines:
-                item = InventoryItem.objects.get(company=membership.company, pk=entry["item_id"])
-                qty = Decimal(str(entry["quantity"]))
-                if not qty.is_finite() or qty <= 0:
-                    raise ValidationError("BOM component quantities must be positive.")
-                BOMLine.objects.create(bom=bom, item=item, quantity=qty)
+            for item, qty, waste in data["lines"]:
+                BOMLine.objects.create(bom=bom, item=item, quantity=qty, wastage_percent=waste)
             AuditLog.objects.create(
                 company=membership.company, actor=request.user, action="BOM_CREATED",
-                entity_type="BillOfMaterials", entity_id=str(bom.pk), details={"code": bom.code},
+                entity_type="BillOfMaterials", entity_id=str(bom.pk), details={"code": bom.code, "name": bom.name},
             )
-        return JsonResponse({"id": bom.id, "code": bom.code}, status=201)
-    except Membership.DoesNotExist as exc:
+        return JsonResponse(_serialize_bom(bom), status=201)
+    except Membership.DoesNotExist:
         return _error(PermissionDenied("You do not have access to this company."))
-    except (InventoryItem.DoesNotExist, KeyError, ValueError, InvalidOperation, ValidationError, PermissionDenied) as exc:
+    except (InventoryItem.DoesNotExist, IntegrityError, KeyError, ValueError, InvalidOperation, ValidationError, PermissionDenied) as exc:
         return _error(exc if isinstance(exc, (ValidationError, PermissionDenied)) else ValidationError(str(exc)))
+
+
+@api_view(["PUT", "PATCH", "DELETE"])
+@permission_classes([IsAuthenticated])
+def bom_detail(request, company_id, bom_id):
+    try:
+        membership = _membership(request.user, company_id)
+        if not _has_module_access(membership, "production"):
+            return _error(PermissionDenied("Your role does not have Factory Production access."))
+        bom = BillOfMaterials.objects.get(company=membership.company, pk=bom_id)
+        if request.method == "DELETE":
+            if ProductionOrder.objects.filter(company=membership.company, bom=bom).exists():
+                raise ValidationError("This BOM is used by existing production orders and cannot be deleted.")
+            code = bom.code
+            with transaction.atomic():
+                AuditLog.objects.create(
+                    company=membership.company, actor=request.user, action="BOM_DELETED",
+                    entity_type="BillOfMaterials", entity_id=str(bom.pk), details={"code": code},
+                )
+                bom.delete()
+            return JsonResponse({"deleted": True, "code": code})
+        payload = _json(request)
+        data = _parse_bom_payload(membership.company, payload, default_code=bom.code)
+        if BillOfMaterials.objects.filter(company=membership.company, code=data["code"]).exclude(pk=bom.pk).exists():
+            raise ValidationError(f"Another BOM already uses code {data['code']}.")
+        with transaction.atomic():
+            bom.code = data["code"]
+            bom.name = data["name"]
+            bom.output_item = data["output_item"]
+            bom.output_quantity = data["output_quantity"]
+            bom.alt_output_quantity = data["alt_output_quantity"]
+            bom.labor_cost = data["labor_cost"]
+            bom.overhead_cost = data["overhead_cost"]
+            bom.notes = data["notes"]
+            bom.save(update_fields=[
+                "code", "name", "output_item", "output_quantity",
+                "alt_output_quantity", "labor_cost", "overhead_cost", "notes",
+            ])
+            bom.lines.all().delete()
+            for item, qty, waste in data["lines"]:
+                BOMLine.objects.create(bom=bom, item=item, quantity=qty, wastage_percent=waste)
+            AuditLog.objects.create(
+                company=membership.company, actor=request.user, action="BOM_UPDATED",
+                entity_type="BillOfMaterials", entity_id=str(bom.pk), details={"code": bom.code, "name": bom.name},
+            )
+        return JsonResponse(_serialize_bom(bom))
+    except Membership.DoesNotExist:
+        return _error(PermissionDenied("You do not have access to this company."))
+    except BillOfMaterials.DoesNotExist:
+        return _error(ValidationError("BOM recipe was not found in this company."))
+    except (InventoryItem.DoesNotExist, IntegrityError, KeyError, ValueError, InvalidOperation, ValidationError, PermissionDenied) as exc:
+        return _error(exc if isinstance(exc, (ValidationError, PermissionDenied)) else ValidationError(str(exc)))
+
+
+def _next_unique_production_refs(company, bom_code):
+    existing_count = ProductionOrder.objects.filter(company=company).count() + 1
+    order_no = f"MFG-{existing_count:04d}"
+    while ProductionOrder.objects.filter(company=company, order_number=order_no).exists():
+        existing_count += 1
+        order_no = f"MFG-{existing_count:04d}"
+    clean_bom = re.sub(r"[^A-Z0-9]", "", bom_code.upper())[:8] or "BOM"
+    lot_seq = ProductionOrder.objects.filter(company=company, bom__code=bom_code).count() + 1
+    lot_no = f"LOT-{clean_bom}-{lot_seq:04d}"[:40]
+    while InventoryLot.objects.filter(company=company, lot_number=lot_no).exists():
+        lot_seq += 1
+        lot_no = f"LOT-{clean_bom}-{lot_seq:04d}"[:40]
+    return order_no, lot_no
 
 
 @api_view(["GET", "POST"])
@@ -2945,57 +3246,159 @@ def production_orders(request, company_id):
         if not _has_module_access(membership, "production"):
             return _error(PermissionDenied("Your role does not have Factory Production access."))
         if request.method == "GET":
-            orders = ProductionOrder.objects.filter(company=membership.company).select_related("bom", "bom__output_item", "cost_centre")
+            orders = ProductionOrder.objects.filter(company=membership.company).select_related(
+                "bom", "bom__output_item", "cost_centre", "voucher"
+            ).order_by("-posting_date", "-id")
             if membership.role == Membership.Role.STAFF:
                 orders = orders.filter(created_by=request.user)
-            return JsonResponse([{
-                "id": order.id, "order_number": order.order_number, "bom": order.bom.code,
-                "output_item": order.bom.output_item.name, "output_lot": order.output_lot,
-                "output_quantity": str(order.output_quantity), "status": order.status,
-                "cost_centre": order.cost_centre.code,
-            } for order in orders], safe=False)
+            order_ids = [o.id for o in orders]
+            mat_rows = ProductionMaterial.objects.filter(order_id__in=order_ids).select_related("lot", "lot__item")
+            mats_by_order = {}
+            for mat in mat_rows:
+                mats_by_order.setdefault(mat.order_id, []).append({
+                    "lot_id": mat.lot_id,
+                    "lot_number": mat.lot.lot_number,
+                    "item_id": mat.lot.item_id,
+                    "item_name": mat.lot.item.name,
+                    "sku": mat.lot.item.sku,
+                    "unit": mat.lot.item.unit,
+                    "quantity": str(mat.quantity),
+                    "rate": str(mat.lot.unit_cost),
+                    "amount": str((mat.quantity * mat.lot.unit_cost).quantize(Decimal("0.01"))),
+                })
+            # Map legacy orders without voucher FK via metadata fallback
+            legacy_voucher_map = {}
+            if any(o.voucher_id is None for o in orders):
+                for v in Voucher.objects.filter(company=membership.company, voucher_type="INV"):
+                    pid = (v.metadata or {}).get("production_order_id")
+                    if pid:
+                        legacy_voucher_map[int(pid)] = v
+            result = []
+            for order in orders:
+                v = order.voucher or legacy_voucher_map.get(order.id)
+                net_cost = (order.total_raw_cost + order.labor_cost + order.overhead_cost).quantize(Decimal("0.01"))
+                u_cost = order.unit_cost if order.unit_cost > 0 else (
+                    (net_cost / order.output_quantity).quantize(Decimal("0.01")) if order.output_quantity > 0 else Decimal("0.00")
+                )
+                result.append({
+                    "id": order.id,
+                    "order_number": order.order_number,
+                    "bom_id": order.bom_id,
+                    "bom": order.bom.code,
+                    "bom_name": order.bom.name,
+                    "output_item_id": order.bom.output_item_id,
+                    "output_item": order.bom.output_item.name,
+                    "output_sku": order.bom.output_item.sku,
+                    "output_unit": order.bom.output_item.unit,
+                    "output_alt_unit": order.bom.output_item.alt_unit,
+                    "alt_unit_factor": str(order.bom.output_item.alt_unit_factor),
+                    "bom_output_quantity": str(order.bom.output_quantity),
+                    "bom_alt_output_quantity": str(order.bom.alt_output_quantity),
+                    "output_lot": order.output_lot,
+                    "output_quantity": str(order.output_quantity),
+                    "order_type": order.order_type,
+                    "party_name": order.party_name,
+                    "party_challan_no": order.party_challan_no,
+                    "posting_date": (order.posting_date or order.created_at.date()).isoformat(),
+                    "labor_cost": str(order.labor_cost),
+                    "overhead_cost": str(order.overhead_cost),
+                    "total_raw_cost": str(order.total_raw_cost),
+                    "net_production_cost": str(net_cost),
+                    "unit_cost": str(Decimal(u_cost).quantize(Decimal("0.01"))),
+                    "remarks": order.remarks,
+                    "status": order.status,
+                    "cost_centre": order.cost_centre.code,
+                    "voucher_id": v.id if v else None,
+                    "voucher_number": v.number if v else "",
+                    "voucher_status": v.status if v else order.status,
+                    "consumptions": mats_by_order.get(order.id, []),
+                })
+            return JsonResponse(result, safe=False)
 
         payload = _json(request)
         bom = BillOfMaterials.objects.get(company=membership.company, pk=payload["bom_id"])
         centre = _cost_centre_for(membership, payload.get("cost_centre", "FACTORY"))
         if centre.code != "FACTORY" or bom.cost_centre_id != centre.id:
             raise ValidationError("Production order and BOM must use the Factory cost centre.")
-        output_qty = Decimal(str(payload["output_quantity"]))
+        output_qty = Decimal(str(payload["output_quantity"])).quantize(Decimal("0.001"))
         if not output_qty.is_finite() or output_qty <= 0:
             raise ValidationError("Production output quantity must be positive.")
+        order_type = str(payload.get("order_type", ProductionOrder.OrderType.OWN)).strip().upper()
+        if order_type not in ProductionOrder.OrderType.values:
+            raise ValidationError("Invalid production order type.")
+        party_name = str(payload.get("party_name", "")).strip()[:160]
+        party_challan_no = str(payload.get("party_challan_no", "")).strip()[:80]
+        if order_type == ProductionOrder.OrderType.JOB_WORK and not party_name:
+            raise ValidationError("Party / Customer name is required for Job Work orders.")
+        post_date = date.fromisoformat(str(payload.get("posting_date") or date.today().isoformat()))
+        labor_total = Decimal(str(payload.get("labor_cost", "0") or "0")).quantize(Decimal("0.01"))
+        overhead_total = Decimal(str(payload.get("overhead_cost", "0") or "0")).quantize(Decimal("0.01"))
+        if not labor_total.is_finite() or labor_total < 0 or not overhead_total.is_finite() or overhead_total < 0:
+            raise ValidationError("Labour and overhead costs cannot be negative.")
+        remarks = str(payload.get("remarks", "")).strip()
+
         materials = payload.get("materials", [])
-        if not materials:
-            raise ValidationError("Select exact component quantities from distinct FIFO lots.")
+        bom_base_out = bom.output_quantity if bom.output_quantity > 0 else Decimal("1.000")
         required = {}
-        for line in bom.lines.all():
-            required[line.item_id] = required.get(line.item_id, Decimal("0")) + line.quantity * output_qty
+        for line in bom.lines.select_related("item"):
+            if line.item.category == InventoryItem.Category.UTILITY:
+                continue
+            mult_waste = Decimal("1") + ((line.wastage_percent or Decimal("0.00")) / Decimal("100"))
+            req_qty = ((line.quantity * mult_waste * output_qty) / bom_base_out).quantize(Decimal("0.001"))
+            if req_qty > 0:
+                required[line.item_id] = required.get(line.item_id, Decimal("0.000")) + req_qty
+
         selected = {}
         selected_lots = []
-        total_cost = Decimal("0.00")
-        for material in materials:
-            lot = InventoryLot.objects.get(
-                company=membership.company, pk=material["lot_id"]
-            )
-            quantity = Decimal(str(material["quantity"]))
-            if not quantity.is_finite() or quantity <= 0 or lot.item_id not in required:
-                raise ValidationError("Selected lot does not match a BOM component.")
-            if lot.available_quantity < quantity:
-                raise ValidationError(f"Lot {lot.lot_number} has only {lot.available_quantity} available.")
-            selected[lot.item_id] = selected.get(lot.item_id, Decimal("0")) + quantity
-            selected_lots.append((lot, quantity))
-            total_cost += (lot.unit_cost * quantity)
-        if any(selected.get(item_id, Decimal("0")) != quantity for item_id, quantity in required.items()):
-            raise ValidationError("Manually selected quantities must exactly match the BOM requirement.")
-        total_cost = total_cost.quantize(Decimal("0.01"))
-        if total_cost <= 0:
-            raise ValidationError("Component lots must have a positive unit cost before production can be posted.")
+        total_raw_cost = Decimal("0.00")
+        if order_type == ProductionOrder.OrderType.OWN:
+            if not materials and required:
+                raise ValidationError("Select exact component quantities from distinct FIFO lots.")
+            for material in materials:
+                lot = InventoryLot.objects.get(company=membership.company, pk=material["lot_id"])
+                quantity = Decimal(str(material["quantity"])).quantize(Decimal("0.001"))
+                if not quantity.is_finite() or quantity <= 0 or lot.item_id not in required:
+                    raise ValidationError("Selected lot does not match a BOM component.")
+                if lot.available_quantity < quantity:
+                    raise ValidationError(f"Lot {lot.lot_number} has only {lot.available_quantity} available.")
+                selected[lot.item_id] = selected.get(lot.item_id, Decimal("0.000")) + quantity
+                selected_lots.append((lot, quantity))
+                total_raw_cost += (lot.unit_cost * quantity)
+            if any(selected.get(item_id, Decimal("0.000")) != quantity for item_id, quantity in required.items()):
+                raise ValidationError("Manually selected quantities must exactly match the BOM requirement.")
+            total_raw_cost = total_raw_cost.quantize(Decimal("0.01"))
+            if total_raw_cost <= 0 and (labor_total + overhead_total) <= 0:
+                raise ValidationError("Component lots must have a positive unit cost before production can be posted.")
+        else:
+            total_raw_cost = Decimal("0.00")
+
+        net_total = (total_raw_cost + labor_total + overhead_total).quantize(Decimal("0.01"))
+        if net_total <= 0:
+            raise ValidationError("Total production cost (raw material, labour, or overhead) must be greater than 0.00.")
+        unit_cost_val = (net_total / output_qty).quantize(Decimal("0.0001"))
+
+        auto_order_no, auto_lot_no = _next_unique_production_refs(membership.company, bom.code)
+        order_number = str(payload.get("order_number", "")).strip() or auto_order_no
+        output_lot_number = str(payload.get("output_lot", "")).strip() or auto_lot_no
 
         with transaction.atomic():
             order = ProductionOrder.objects.create(
                 company=membership.company,
-                order_number=str(payload["order_number"]).strip(),
-                bom=bom, output_lot=str(payload["output_lot"]).strip(),
-                output_quantity=output_qty, cost_centre=centre, created_by=request.user,
+                order_number=order_number,
+                bom=bom,
+                order_type=order_type,
+                party_name=party_name,
+                party_challan_no=party_challan_no,
+                posting_date=post_date,
+                output_lot=output_lot_number,
+                output_quantity=output_qty,
+                labor_cost=labor_total,
+                overhead_cost=overhead_total,
+                total_raw_cost=total_raw_cost,
+                unit_cost=unit_cost_val,
+                remarks=remarks,
+                cost_centre=centre,
+                created_by=request.user,
             )
             for lot, quantity in selected_lots:
                 ProductionMaterial.objects.create(order=order, lot=lot, quantity=quantity)
@@ -3003,33 +3406,47 @@ def production_orders(request, company_id):
                 company=membership.company, lot_number=order.output_lot,
                 defaults={
                     "item": bom.output_item, "created_by": request.user,
-                    "received_date": date.today(), "available_quantity": Decimal("0.000"),
-                    "unit_cost": total_cost / output_qty,
-                    "batch_specs": f"Production order {order.order_number}",
+                    "received_date": post_date, "available_quantity": Decimal("0.000"),
+                    "unit_cost": unit_cost_val,
+                    "batch_specs": (
+                        f"Job Work {order.order_number} · {party_name}" if order_type == ProductionOrder.OrderType.JOB_WORK
+                        else f"Production {order.order_number} ({bom.code})"
+                    )[:120],
                 },
             )
             if not created:
                 raise ValidationError("Production output lot already exists; output lots are never pooled.")
+            gl_lines = [{"account_code": "1200", "debit": str(net_total), "credit": "0"}]
+            if total_raw_cost > 0:
+                gl_lines.append({"account_code": "1200", "debit": "0", "credit": str(total_raw_cost)})
+            if labor_total > 0:
+                gl_lines.append({"account_code": "5200", "debit": "0", "credit": str(labor_total)})
+            if overhead_total > 0:
+                gl_lines.append({"account_code": "5100", "debit": "0", "credit": str(overhead_total)})
+            lot_allocations = [
+                *[{"lot_id": lot.id, "quantity": str(quantity), "direction": "OUT"} for lot, quantity in selected_lots],
+                {"lot_id": output_lot.id, "quantity": str(output_qty), "direction": "IN"},
+            ]
             idempotency_ref = payload.get("reference") or request.headers.get("Idempotency-Key") or None
             voucher = create_draft(
                 company=membership.company, actor=request.user, voucher_type="INV",
-                voucher_date=date.today(), cost_centre=centre,
-                narration=f"Factory production {order.order_number}",
+                voucher_date=post_date, cost_centre=centre,
+                narration=f"Factory production {order.order_number} ({bom.code} · {output_lot.lot_number})",
                 reference=idempotency_ref,
-                metadata={"production_order_id": order.id},
-                lines=[
-                    {"account_code": "1200", "debit": str(total_cost), "credit": "0"},
-                    {"account_code": "1200", "debit": "0", "credit": str(total_cost)},
-                ],
-                lot_allocations=[
-                    *[{"lot_id": lot.id, "quantity": str(quantity), "direction": "OUT"} for lot, quantity in selected_lots],
-                    {"lot_id": output_lot.id, "quantity": str(output_qty), "direction": "IN"},
-                ],
+                gross_amount=net_total, base_amount=net_total,
+                metadata={"production_order_id": order.id, "bom_code": bom.code, "output_lot": output_lot.lot_number},
+                lines=gl_lines,
+                lot_allocations=lot_allocations,
             )
-        return JsonResponse({"id": order.id, "voucher_id": voucher.id, "number": voucher.number}, status=201)
-    except Membership.DoesNotExist as exc:
+            order.voucher = voucher
+            order.save(update_fields=["voucher"])
+        return JsonResponse({
+            "id": order.id, "voucher_id": voucher.id, "number": voucher.number,
+            "order_number": order.order_number, "output_lot": output_lot.lot_number,
+        }, status=201)
+    except Membership.DoesNotExist:
         return _error(PermissionDenied("You do not have access to this company."))
-    except (BillOfMaterials.DoesNotExist, InventoryLot.DoesNotExist, KeyError, ValueError, InvalidOperation, ValidationError, PermissionDenied) as exc:
+    except (BillOfMaterials.DoesNotExist, InventoryLot.DoesNotExist, IntegrityError, KeyError, ValueError, InvalidOperation, ValidationError, PermissionDenied) as exc:
         return _error(exc if isinstance(exc, (ValidationError, PermissionDenied)) else ValidationError(str(exc)))
 
 

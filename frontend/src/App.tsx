@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { ChangeEvent, CSSProperties, FormEvent, ReactNode } from 'react';
 import {
   ArrowLeft, ArrowRight, Bell, BookOpen, Building2, CheckCircle2, ChevronDown,
@@ -61,9 +61,9 @@ const formatter = (currency: string) => new Intl.NumberFormat(currency === 'INR'
 const getToken = () => localStorage.getItem('unitbiz_access') || '';
 function canAccessModule(user: SessionUser, company: CompanyDetails, module: ModuleKey): boolean {
   const membership = user.companies.find((item) => item.id === company.id);
-  const role = membership?.role || company.role;
+  const role = company.role || membership?.role;
   if (role === 'ADMIN' || role === 'OWNER') return true;
-  const permissions = membership?.permissions?.length ? membership.permissions : company.permissions;
+  const permissions = company.permissions?.length ? company.permissions : membership?.permissions;
   if (permissions?.length) return permissions.includes(module);
   if (role === 'ACCOUNTANT' || role === 'CA') return !['users', 'settings'].includes(module);
   if (role === 'STAFF') return [
@@ -87,6 +87,7 @@ export default function App() {
   const [showProfileModal, setShowProfileModal] = useState(false);
   const [companySelection, setCompanySelection] = useState(0);
   const [menuSelection, setMenuSelection] = useState(0);
+  const lastKeyNavAt = useRef(0);
   const [drafts, setDrafts] = useState<VoucherSummary[]>([]);
   const [vouchers, setVouchers] = useState<VoucherSummary[]>([]);
 
@@ -98,6 +99,7 @@ export default function App() {
     setCompany(null);
     setCompanies([]);
     setModule(null);
+    setCompanySelection(0);
     setMessage('');
   }, []);
 
@@ -133,12 +135,32 @@ export default function App() {
     setCompanies(list);
   }, []);
 
+  const syncCompanySession = useCallback((details: CompanyDetails) => {
+    setUser((current) => {
+      if (!current) return current;
+      const nextCompanies = current.companies.map((item) => (
+        item.id === details.id
+          ? {
+            ...item,
+            role: details.role || item.role,
+            permissions: details.permissions ?? item.permissions,
+            default_cost_centre: details.default_cost_centre ?? item.default_cost_centre,
+          }
+          : item
+      ));
+      const updated = { ...current, companies: nextCompanies };
+      localStorage.setItem('unitbiz_user', JSON.stringify(updated));
+      return updated;
+    });
+  }, []);
+
   const loadCompany = useCallback(async (selected: Company) => {
     setBusy(true);
     setMessage('');
     try {
       const details = await request<CompanyDetails>(`/companies/${selected.id}/`);
       setCompany(details);
+      syncCompanySession(details);
       setModule(null);
       setCostCentre(details.role === 'STAFF' ? (details.default_cost_centre || 'ALL') : 'ALL');
       const list = await request<VoucherSummary[]>(`/companies/${selected.id}/vouchers/`);
@@ -149,7 +171,7 @@ export default function App() {
     } finally {
       setBusy(false);
     }
-  }, []);
+  }, [syncCompanySession]);
 
   useEffect(() => {
     const savedUser = localStorage.getItem('unitbiz_user');
@@ -168,7 +190,7 @@ export default function App() {
   }, [logout]);
 
   const activeMembership = user?.companies.find((membership) => membership.id === company?.id);
-  const isStaff = activeMembership?.role === 'STAFF';
+  const isStaff = (company?.role || activeMembership?.role) === 'STAFF';
   const [hubKpis, setHubKpis] = useState<{ bankCash: number; receivables: number; payables: number; restricted: boolean }>({
     bankCash: 0, receivables: 0, payables: 0, restricted: false,
   });
@@ -182,6 +204,7 @@ export default function App() {
     setVouchers(list);
     setDrafts(list.filter((voucher) => voucher.status === 'DRAFT'));
     setCompany(details);
+    syncCompanySession(details);
   };
 
   useEffect(() => {
@@ -237,13 +260,58 @@ export default function App() {
         return;
       }
       if (!user || !company || module) return;
-      if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+      const visibleModules = allModules.filter(([key]) => canAccessModule(user, company, key));
+      if (visibleModules.length === 0) return;
+      const selectByKey = (idx: number) => {
+        lastKeyNavAt.current = Date.now();
+        setMenuSelection(idx);
+        const key = visibleModules[idx]?.[0];
+        if (key) {
+          requestAnimationFrame(() => {
+            const cardEl = document.querySelector<HTMLElement>(`[data-gateway-module="${key}"]`);
+            if (cardEl) cardEl.scrollIntoView({ behavior: 'auto', block: 'nearest' });
+          });
+        }
+      };
+      if (event.key === 'ArrowRight' || event.key === 'ArrowLeft') {
         event.preventDefault();
-        setMenuSelection((index) => (index + (event.key === 'ArrowDown' ? 1 : allModules.length - 1)) % allModules.length);
+        const nextIdx = (menuSelection + (event.key === 'ArrowRight' ? 1 : visibleModules.length - 1)) % visibleModules.length;
+        selectByKey(nextIdx);
+      } else if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+        event.preventDefault();
+        const cards = Array.from(document.querySelectorAll<HTMLElement>('[data-gateway-module]'));
+        const curKey = visibleModules[menuSelection]?.[0];
+        const curEl = cards.find((el) => el.dataset.gatewayModule === curKey);
+        if (curEl && cards.length > 1) {
+          const curRect = curEl.getBoundingClientRect();
+          const curCenterX = curRect.left + curRect.width / 2;
+          const isDown = event.key === 'ArrowDown';
+          const candidates = cards.filter((el) => {
+            const r = el.getBoundingClientRect();
+            return isDown ? r.top > curRect.bottom - 6 : r.bottom < curRect.top + 6;
+          });
+          if (candidates.length > 0) {
+            const rowTop = isDown
+              ? Math.min(...candidates.map((el) => el.getBoundingClientRect().top))
+              : Math.max(...candidates.map((el) => el.getBoundingClientRect().top));
+            const sameRow = candidates.filter((el) => Math.abs(el.getBoundingClientRect().top - rowTop) < 18);
+            const best = sameRow.reduce((prev, el) => {
+              const distEl = Math.abs(el.getBoundingClientRect().left + el.getBoundingClientRect().width / 2 - curCenterX);
+              const distPrev = Math.abs(prev.getBoundingClientRect().left + prev.getBoundingClientRect().width / 2 - curCenterX);
+              return distEl < distPrev ? el : prev;
+            }, sameRow[0]);
+            const nextIdx = visibleModules.findIndex(([k]) => k === best.dataset.gatewayModule);
+            if (nextIdx >= 0) {
+              selectByKey(nextIdx);
+              return;
+            }
+          }
+        }
+        const fallbackIdx = (menuSelection + (event.key === 'ArrowDown' ? 1 : visibleModules.length - 1)) % visibleModules.length;
+        selectByKey(fallbackIdx);
       } else if (event.key === 'Enter') {
-        const selected = allModules[menuSelection][0];
-        if (canAccessModule(user, company, selected)) setModule(selected);
-        else setMessage('Your role does not have permission to open this module.');
+        const picked = visibleModules[Math.min(menuSelection, visibleModules.length - 1)]?.[0];
+        if (picked && canAccessModule(user, company, picked)) setModule(picked);
       }
     };
     window.addEventListener('keydown', handleKey);
@@ -357,7 +425,9 @@ export default function App() {
           <option value="ALL">All Cost Centres (Consolidated)</option>
           {company.cost_centres.map((centre) => <option key={centre.id} value={centre.code}>{centre.name} ({centre.code})</option>)}
         </select>{isStaff && <span className="lock-tag">LOCKED</span>}</label>
-        <button className="top-icon" onClick={() => setModule('approvals')} title="Pending approvals"><Bell size={17} />{drafts.length > 0 && <span className="notification">{drafts.length}</span>}</button>
+        {canAccessModule(user, company, 'approvals') && (
+          <button className="top-icon" onClick={() => setModule('approvals')} title="Pending approvals"><Bell size={17} />{drafts.length > 0 && <span className="notification">{drafts.length}</span>}</button>
+        )}
         <span className="company-pill"><Building2 size={15} />{company.name}<kbd>Esc</kbd></span>
         <div className="profile-wrap">
           <button className="avatar" onClick={() => setShowProfile((open) => !open)} aria-label="User menu">
@@ -472,32 +542,49 @@ export default function App() {
         </div>
         {message && <div className="notice" role="status">{message}<button onClick={() => setMessage('')} aria-label="Dismiss">×</button></div>}
         <div className="module-groups">
-          {groups.map((group) => <section className="module-group" key={group.title}>
-            <h2>{group.title}</h2>
-            <div className="module-grid">
-              {group.modules.map(([key, title, description, Icon, accent]) => {
-                const index = allModules.findIndex(([candidate]) => candidate === key);
-                const allowed = canAccessModule(user, company, key);
-                const badgeCount = key === 'approvals' && drafts.length > 0 ? drafts.length : undefined;
-                return <button key={key} aria-disabled={!allowed} title={allowed ? description : 'Your role does not have access to this module'} className={`module-card ${index === menuSelection ? 'selected' : ''} ${allowed ? '' : 'restricted'}`} style={{ '--card-accent': accent } as CSSProperties} onMouseEnter={() => setMenuSelection(index)} onClick={() => {
-                  if (allowed) setModule(key);
-                  else setMessage('Your role does not have permission to open this module.');
-                }}>
-                  <div className="module-card-main">
-                    <span className="module-icon" style={{ background: `${accent}18`, color: accent }}><Icon size={20} /></span>
-                    <span className="module-card-copy">
-                      <span className="module-card-title-row">
-                        <span>{title}</span>
-                        {badgeCount !== undefined && <span className="module-card-badge">{badgeCount}</span>}
-                      </span>
-                      <small>{description}</small>
-                    </span>
-                  </div>
-                  <ArrowRight size={16} className="module-card-arrow" />
-                </button>;
-              })}
-            </div>
-          </section>)}
+          {(() => {
+            const visibleModules = allModules.filter(([key]) => canAccessModule(user, company, key));
+            const visibleGroups = groups
+              .map((group) => ({
+                ...group,
+                modules: group.modules.filter(([key]) => canAccessModule(user, company, key)),
+              }))
+              .filter((group) => group.modules.length > 0);
+            return visibleGroups.map((group) => (
+              <section className="module-group" key={group.title}>
+                <h2>{group.title}</h2>
+                <div className="module-grid">
+                  {group.modules.map(([key, title, description, Icon, accent]) => {
+                    const index = visibleModules.findIndex(([candidate]) => candidate === key);
+                    const badgeCount = key === 'approvals' && drafts.length > 0 ? drafts.length : undefined;
+                    return (
+                      <button
+                        key={key}
+                        data-gateway-module={key}
+                        title={description}
+                        className={`module-card ${index === menuSelection ? 'selected' : ''}`}
+                        style={{ '--card-accent': accent } as CSSProperties}
+                        onMouseEnter={() => { if (Date.now() - lastKeyNavAt.current > 350) setMenuSelection(index); }}
+                        onClick={() => setModule(key)}
+                      >
+                        <div className="module-card-main">
+                          <span className="module-icon" style={{ background: `${accent}18`, color: accent }}><Icon size={20} /></span>
+                          <span className="module-card-copy">
+                            <span className="module-card-title-row">
+                              <span>{title}</span>
+                              {badgeCount !== undefined && <span className="module-card-badge">{badgeCount}</span>}
+                            </span>
+                            <small>{description}</small>
+                          </span>
+                        </div>
+                        <ArrowRight size={16} className="module-card-arrow" />
+                      </button>
+                    );
+                  })}
+                </div>
+              </section>
+            ));
+          })()}
         </div>
       </section>
     </main>
@@ -555,7 +642,7 @@ function Login(props: {
     try {
       const data = await request<{ access: string; refresh: string; user: SessionUser }>('/auth/login/', {
         method: 'POST',
-        body: JSON.stringify({ username, password }),
+        body: JSON.stringify({ username: username.trim(), password }),
       });
       if (remember && window.unitbizDesktop) {
         await window.unitbizDesktop.saveCredentials(username, password);
@@ -599,18 +686,20 @@ function Login(props: {
       <label className="check-label"><input type="checkbox" checked={remember} onChange={(event) => setRemember(event.target.checked)} />Remember username &amp; password on this PC</label>
       <button className="button primary full" disabled={loading}>{loading ? 'Signing in...' : 'Continue'}</button>
       <div className="login-links">
-        <div className="login-links-row">
-          <span>New business or team member?</span>
-          <button type="button" className="text-button" onClick={() => setShowSignup(true)}>Create Company / Sign Up</button>
+        <div>
+          <span className="login-links-prompt">New business or team member?</span>
+          <div>
+            <button type="button" className="text-button login-signup-link" onClick={() => setShowSignup(true)}>Create Company / Sign Up</button>
+          </div>
         </div>
-        <button type="button" className="text-button" onClick={() => setShowAccessRequest(true)}>Request company access</button>
-        <button type="button" className="login-share-btn" onClick={props.onShowShare}><QrCode size={14} /> Install App / Share Link (QR)</button>
+        <div className="login-share-wrap">
+          <button type="button" className="login-share-btn" onClick={props.onShowShare}><QrCode size={14} /> Install App / Share Link (QR)</button>
+        </div>
       </div>
-      <p className="secure-note">Desktop saved credentials are encrypted with Windows secure storage.</p>
     </form>
     {props.showShare && <InstallShareModal onClose={props.onCloseShare} />}
     {showForgot && <SimpleDialog title="Forgot Password?" onClose={() => setShowForgot(false)}><p>For a secure password reset, contact your company administrator. Password reset requests are not sent to unverified email addresses.</p></SimpleDialog>}
-    {showSignup && <SignupDialog onClose={() => setShowSignup(false)} onCreated={(note) => { setShowSignup(false); props.onMessage(note); }} />}
+    {showSignup && <SignupDialog onClose={() => setShowSignup(false)} onRequestAccess={() => { setShowSignup(false); setShowAccessRequest(true); }} onCreated={(note) => { setShowSignup(false); props.onMessage(note); }} />}
     {showAccessRequest && <AccessRequestDialog onClose={() => setShowAccessRequest(false)} onSubmitted={(note) => { setShowAccessRequest(false); props.onMessage(note); }} />}
   </main>;
 }
@@ -619,7 +708,7 @@ function SimpleDialog(props: { title: string; children: ReactNode; onClose: () =
   return <div className="overlay"><section className="dialog compact" role="dialog" aria-modal="true"><div className="dialog-heading"><h2>{props.title}</h2><button className="icon-button" onClick={props.onClose}><X size={18} /></button></div>{props.children}<button className="button secondary full" onClick={props.onClose}>Close</button></section></div>;
 }
 
-function SignupDialog(props: { onClose: () => void; onCreated: (message: string) => void }) {
+function SignupDialog(props: { onClose: () => void; onRequestAccess: () => void; onCreated: (message: string) => void }) {
   const [values, setValues] = useState({ username: '', email: '', password: '', name: '', code: '', country: 'India', currency: 'INR', numbering_format: 'INDIAN', tax_regime: 'GST', fy_start_month: '4' });
   const [error, setError] = useState('');
   const [saving, setSaving] = useState(false);
@@ -650,7 +739,12 @@ function SignupDialog(props: { onClose: () => void; onCreated: (message: string)
       <label>Financial year start month<select value={values.fy_start_month} onChange={(event) => update('fy_start_month', event.target.value)}>{Array.from({ length: 12 }, (_, index) => <option key={index + 1} value={index + 1}>{new Date(2026, index).toLocaleString('en', { month: 'long' })}</option>)}</select></label>
     </div>
     <p className="muted">New companies start with a zero balance; no opening equity is fabricated.</p>
-    <div className="dialog-actions"><button type="button" className="button secondary" onClick={props.onClose}>Cancel</button><button className="button primary" disabled={saving}>{saving ? 'Creating…' : 'Create Company'}</button></div>
+    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '8px', marginTop: '8px' }}>
+      <button type="button" className="text-button" onClick={props.onRequestAccess}>
+        Joining an existing company? Request Team Access
+      </button>
+      <div className="dialog-actions" style={{ marginTop: 0 }}><button type="button" className="button secondary" onClick={props.onClose}>Cancel</button><button className="button primary" disabled={saving}>{saving ? 'Creating…' : 'Create Company'}</button></div>
+    </div>
   </form></div>;
 }
 
@@ -776,6 +870,7 @@ function CompanyGateway(props: {
   };
 
   const selectedCompany = props.companies[props.selectedIndex];
+  const canAdminCompanies = props.companies.some((item) => ['ADMIN', 'OWNER'].includes(String(item.role || '').toUpperCase()));
 
   return <main className="gateway-page">
     <div className="gateway-modal">
@@ -793,9 +888,11 @@ function CompanyGateway(props: {
       <div className="gateway-body">
         <div className="gateway-toolbar">
           <span>Select Company (Press <strong>Enter</strong> to open default):</span>
-          <button type="button" className="gateway-create-pill" onClick={props.onCreate}>
-            <PlusCircle size={14} /> Create Company (Admin)
-          </button>
+          {canAdminCompanies && (
+            <button type="button" className="gateway-create-pill" onClick={props.onCreate}>
+              <PlusCircle size={14} /> Create Company (Admin)
+            </button>
+          )}
         </div>
 
         {props.companies.length === 0 ? (
@@ -838,13 +935,17 @@ function CompanyGateway(props: {
         )}
 
         <div className="gateway-actions">
-          <button type="button" className="gateway-action" disabled={props.busy} onClick={backup}>
-            <Download size={14} color="#0284c7" /> Backup Data
-          </button>
-          <label className="gateway-action file-action">
-            <Upload size={14} color="#16a34a" /> Restore Data
-            <input type="file" accept="application/json,.json" onChange={(event) => void restore(event)} />
-          </label>
+          {canAdminCompanies && (
+            <>
+              <button type="button" className="gateway-action" disabled={props.busy} onClick={backup}>
+                <Download size={14} color="#0284c7" /> Backup Data
+              </button>
+              <label className="gateway-action file-action">
+                <Upload size={14} color="#16a34a" /> Restore Data
+                <input type="file" accept="application/json,.json" onChange={(event) => void restore(event)} />
+              </label>
+            </>
+          )}
           <button type="button" className="gateway-action danger" onClick={props.onQuit}>
             <LogOut size={14} /> Quit / Logout
           </button>
@@ -874,6 +975,7 @@ function Workspace(props: {
   onOpenProfileModal: () => void; onSwitchCompany: () => void; onOpenShare: () => void; onLogout: () => void;
 }) {
   const [busy, setBusy] = useState(false);
+  const [viewDraft, setViewDraft] = useState<any | null>(null);
   const displayVouchers = useMemo(() => {
     if (props.costCentre === 'ALL' || props.staffLocked) return props.vouchers;
     return props.vouchers.filter((voucher) => voucher.cost_centre === props.costCentre);
@@ -939,8 +1041,48 @@ function Workspace(props: {
     <section className="workspace-body">
       <div className="workspace-intro"><div><p className="eyebrow">{props.module.replace('_', ' ').toUpperCase()} WORKSPACE</p><h2>{heading}</h2></div><label className="workspace-centre">COST CENTRE<select disabled={props.staffLocked} value={props.costCentre} onChange={(event) => props.onCostCentre(event.target.value)}><option value="ALL">All Cost Centres (Consolidated)</option>{props.costCentres.map((centre) => <option key={centre.id} value={centre.code}>{centre.name} ({centre.code})</option>)}</select>{props.staffLocked && <small>Assigned centre is locked</small>}</label></div>
       {props.message && <div className="notice">{props.message}<button onClick={() => props.onMessage('')}>×</button></div>}
+      {viewDraft && (
+        <div style={{ position: 'fixed', inset: 0, background: 'rgba(15,23,42,0.55)', zIndex: 9999, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: 16 }}>
+          <div style={{ background: '#fff', borderRadius: 12, maxWidth: 620, width: '100%', padding: 20, boxShadow: '0 20px 40px rgba(0,0,0,0.2)' }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12 }}>
+              <h3 style={{ margin: 0 }}>Review Voucher: <span className="mono">{viewDraft.number}</span></h3>
+              <button className="button small-button" onClick={() => setViewDraft(null)}>✕</button>
+            </div>
+            <p style={{ margin: '0 0 12px', fontSize: 13, color: '#475569' }}>
+              Type: <b>{viewDraft.type}</b> · Cost Centre: <b>{viewDraft.cost_centre}</b> · Date: <b>{viewDraft.date}</b> · Amount: <b>{formatter(props.company.currency).format(Number(viewDraft.gross || 0))}</b>
+            </p>
+            {viewDraft.metadata?.edit_diff && Object.keys(viewDraft.metadata.edit_diff).length > 0 ? (
+              <div style={{ border: '1px solid #fecaca', background: '#fef2f2', borderRadius: 8, padding: 12, marginBottom: 14 }}>
+                <div style={{ fontWeight: 700, color: '#b91c1c', marginBottom: 8, fontSize: 13 }}>Changed Fields (Old → New)</div>
+                <table style={{ width: '100%', fontSize: 13, borderCollapse: 'collapse' }}>
+                  <thead><tr style={{ textAlign: 'left', color: '#7f1d1d' }}><th>Field</th><th>Old Value</th><th>New Value</th></tr></thead>
+                  <tbody>
+                    {Object.entries(viewDraft.metadata.edit_diff).map(([field, diff]: [string, any]) => (
+                      <tr key={field} style={{ borderTop: '1px solid #fecaca' }}>
+                        <td style={{ padding: '6px 4px', fontWeight: 600 }}>{field}</td>
+                        <td style={{ padding: '6px 4px', color: '#991b1b', textDecoration: 'line-through' }}>{String(diff.old || '—')}</td>
+                        <td style={{ padding: '6px 4px', color: '#166534', fontWeight: 700 }}>{String(diff.new || '—')}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            ) : (
+              <div style={{ border: '1px solid #e2e8f0', background: '#f8fafc', borderRadius: 8, padding: 12, marginBottom: 14, fontSize: 13 }}>
+                <div><b>Narration:</b> {viewDraft.narration || '—'}</div>
+                <div style={{ color: '#64748b', marginTop: 6 }}>No field-level edit diff recorded (new draft or saved before diff tracking).</div>
+              </div>
+            )}
+            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
+              <button className="button small-button" onClick={() => setViewDraft(null)}>Close</button>
+              <button className="button danger small-button" disabled={busy || activeRole === 'STAFF'} onClick={() => { const id = viewDraft.id; setViewDraft(null); void reject(id); }}>Reject</button>
+              <button className="button primary small-button" disabled={busy || activeRole === 'STAFF'} onClick={() => { const id = viewDraft.id; setViewDraft(null); void approve(id); }}>Approve &amp; Post</button>
+            </div>
+          </div>
+        </div>
+      )}
       {props.module === 'approvals' && <section className="panel"><div className="panel-heading"><div><h3>Pending Maker-Checker Drafts</h3><p>Draft vouchers do not affect account balances until approved.</p></div><span className="count-chip">{props.drafts.length} pending</span></div>
-        {props.drafts.length === 0 ? <EmptyState text="No pending drafts are available." /> : <div className="table-scroll"><table><thead><tr><th>Temporary No.</th><th>Date</th><th>Type</th><th>Cost Centre</th><th>Amount</th><th>Narration</th><th>Action</th></tr></thead><tbody>{props.drafts.map((voucher) => <tr key={voucher.id}><td className="mono">{voucher.number}</td><td>{voucher.date}</td><td>{voucher.type}</td><td>{voucher.cost_centre}</td><td>{formatter(props.company.currency).format(Number(voucher.gross || 0))}</td><td>{voucher.narration}</td><td><div className="button-row"><button className="button primary small-button" disabled={busy || activeRole === 'STAFF'} onClick={() => void approve(voucher.id)}>Approve &amp; Post</button><button className="button danger small-button" disabled={busy || activeRole === 'STAFF'} onClick={() => void reject(voucher.id)}>Reject</button></div></td></tr>)}</tbody></table></div>}
+        {props.drafts.length === 0 ? <EmptyState text="No pending drafts are available." /> : <div className="table-scroll"><table><thead><tr><th>Temporary No.</th><th>Date</th><th>Type</th><th>Cost Centre</th><th>Amount</th><th>Narration</th><th>Action</th></tr></thead><tbody>{props.drafts.map((voucher) => <tr key={voucher.id}><td className="mono">{voucher.number}</td><td>{voucher.date}</td><td>{voucher.type}</td><td>{voucher.cost_centre}</td><td>{formatter(props.company.currency).format(Number(voucher.gross || 0))}</td><td>{voucher.narration}</td><td><div className="button-row"><button className="button small-button" style={{ borderColor: '#dc2626', color: '#dc2626', background: '#fef2f2' }} onClick={() => setViewDraft(voucher)}>View Changes</button><button className="button primary small-button" disabled={busy || activeRole === 'STAFF'} onClick={() => void approve(voucher.id)}>Approve &amp; Post</button><button className="button danger small-button" disabled={busy || activeRole === 'STAFF'} onClick={() => void reject(voucher.id)}>Reject</button></div></td></tr>)}</tbody></table></div>}
       </section>}
       {props.module === 'capital' && <OpeningForm company={props.company} costCentres={props.costCentres} costCentre={props.costCentre} staffLocked={props.staffLocked} onCostCentre={props.onCostCentre} onMessage={props.onMessage} onRefresh={props.onRefresh} />}
       {props.module === 'ledger' && <LedgerPanel company={props.company} costCentre={props.costCentre} onMessage={props.onMessage} />}

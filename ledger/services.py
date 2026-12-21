@@ -128,7 +128,7 @@ def create_draft(
     lot_allocations = lot_allocations or []
     if voucher_type in {"INV", "RET"} and not lot_allocations:
         raise ValidationError("Inventory and return vouchers must include exact lot allocations.")
-    if voucher_type == "SAL" and not (metadata or {}).get("payroll_line_id") and not lot_allocations:
+    if voucher_type == "SAL" and not (metadata or {}).get("payroll_line_id") and (metadata or {}).get("doc_type") not in {"PROFORMA", "JOB_WORK"} and not lot_allocations:
         raise ValidationError("Sales vouchers must include exact lot allocations.")
     if lot_allocations and (metadata or {}).get("item_id"):
         try:

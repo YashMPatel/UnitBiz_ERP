@@ -1,3 +1,4 @@
+from rest_framework.response import Response
 import json
 import re
 from datetime import date
@@ -27,7 +28,8 @@ from .models import (
     Account, AuditLog, BankReconciliation, BillOfMaterials, BOMLine, CapitalContribution,
     Company, CompanyPartner, CostCentre, FinancialYear, FixedAsset, GLEntry, InventoryItem, InventoryLot, Membership,
     Party, PayrollLine, PayrollRun, PendingSignup, ProductionMaterial,
-    ProductionOrder, StockMovement, Voucher, VoucherLine, VoucherLotAllocation,
+    ProductionOrder, StockMovement, Voucher,
+    ProformaInvoice, VoucherLine, VoucherLotAllocation,
 )
 from .services import (
     _check_fiscal_year, can_view_restricted_banks, create_draft, update_draft,
@@ -461,11 +463,39 @@ def companies(request):
         return _error(ValidationError("Company details are invalid or incomplete."))
 
 
-@api_view(["GET"])
+@api_view(["GET", "PATCH"])
 @permission_classes([IsAuthenticated])
 def company_detail(request, company_id):
     try:
         membership = _membership(request.user, company_id)
+        if request.method == "PATCH":
+            if membership.role not in {Membership.Role.ADMIN, Membership.Role.OWNER}:
+                return _error(PermissionDenied("Only company administrators can update company bank details."))
+            payload = _json(request)
+            comp = membership.company
+            comp.bank_name = str(payload.get("bank_name", comp.bank_name)).strip()[:120]
+            comp.bank_branch = str(payload.get("bank_branch", comp.bank_branch)).strip()[:120]
+            comp.bank_account_name = str(payload.get("bank_account_name", comp.bank_account_name)).strip()[:180]
+            comp.bank_account_no = str(payload.get("bank_account_no", comp.bank_account_no)).strip()[:60]
+            comp.bank_ifsc = str(payload.get("bank_ifsc", comp.bank_ifsc)).strip().upper()[:24]
+            comp.upi_id = str(payload.get("upi_id", comp.upi_id)).strip()[:120]
+            comp.save(update_fields=[
+                "bank_name", "bank_branch", "bank_account_name",
+                "bank_account_no", "bank_ifsc", "upi_id",
+            ])
+            AuditLog.objects.create(
+                company=comp, actor=request.user, action="COMPANY_BANK_DETAILS_UPDATED",
+                entity_type="Company", entity_id=str(comp.id),
+                details={"bank_name": comp.bank_name, "upi_id": comp.upi_id},
+            )
+            return JsonResponse({
+                "bank_name": comp.bank_name,
+                "bank_branch": comp.bank_branch,
+                "bank_account_name": comp.bank_account_name,
+                "bank_account_no": comp.bank_account_no,
+                "bank_ifsc": comp.bank_ifsc,
+                "upi_id": comp.upi_id,
+            })
         if membership.role == Membership.Role.STAFF:
             totals = GLEntry.objects.filter(
                 company=membership.company, voucher__created_by=request.user,
@@ -484,10 +514,32 @@ def company_detail(request, company_id):
         accounts_qs = membership.company.accounts.filter(active=True)
         if not can_view_restricted_banks(membership):
             accounts_qs = accounts_qs.filter(is_restricted=False)
+        invoice_bank = (
+            membership.company.accounts.filter(
+                active=True, is_cash_or_bank=True, is_restricted=False, is_invoice_default=True
+            ).exclude(code="1010").first()
+            or membership.company.accounts.filter(
+                active=True, is_cash_or_bank=True, is_restricted=False
+            ).exclude(code="1010").first()
+        )
+        use_acc_bank = bool(
+            invoice_bank and (
+                invoice_bank.is_invoice_default
+                or invoice_bank.bank_account_no
+                or invoice_bank.upi_id
+                or invoice_bank.bank_branch
+            )
+        )
         return JsonResponse({
             "id": membership.company_id, "code": membership.company.code, "name": membership.company.name,
             "currency": membership.company.currency, "tax_regime": membership.company.tax_regime,
             "fy_start_month": membership.company.fy_start_month,
+            "bank_name": invoice_bank.name if use_acc_bank else membership.company.bank_name,
+            "bank_branch": invoice_bank.bank_branch if use_acc_bank else membership.company.bank_branch,
+            "bank_account_name": (invoice_bank.bank_account_name or membership.company.name) if use_acc_bank else membership.company.bank_account_name,
+            "bank_account_no": invoice_bank.bank_account_no if use_acc_bank else membership.company.bank_account_no,
+            "bank_ifsc": invoice_bank.bank_ifsc if use_acc_bank else membership.company.bank_ifsc,
+            "upi_id": invoice_bank.upi_id if use_acc_bank else membership.company.upi_id,
             "role": membership.role,
             "permissions": membership.permissions,
             "default_cost_centre": membership.default_cost_centre.code if membership.default_cost_centre else None,
@@ -2020,13 +2072,30 @@ def inventory_lots(request, company_id):
         if not any(_has_module_access(membership, module) for module in ("stock", "stock_ledger", "selling", "returns", "buying", "production")):
             return _error(PermissionDenied("Your role does not have inventory access."))
         lots = InventoryLot.objects.filter(company=membership.company).select_related("item")
-        return JsonResponse([{
-            "id": lot.id, "sku": lot.item.sku, "item": lot.item.name,
-            "item_id": lot.item_id, "unit": lot.item.unit, "unit_cost": str(lot.unit_cost),
-            "lot_number": lot.lot_number, "received_date": lot.received_date.isoformat(),
-            "available_quantity": str(lot.available_quantity),
-            "batch_specs": lot.batch_specs or lot.item.batch_specs,
-        } for lot in lots.order_by("received_date", "lot_number")], safe=False)
+        reserved_rows = (
+            ProductionMaterial.objects.filter(
+                order__company=membership.company,
+                order__status=ProductionOrder.Status.DRAFT,
+            )
+            .exclude(order__voucher__status="REJECTED")
+            .values("lot_id")
+            .annotate(total=Sum("quantity"))
+        )
+        reserved_map = {row["lot_id"]: row["total"] or Decimal("0.000") for row in reserved_rows}
+        data = []
+        for lot in lots.order_by("received_date", "lot_number"):
+            reserved = reserved_map.get(lot.id, Decimal("0.000"))
+            effective_avail = max(Decimal("0.000"), (lot.available_quantity - reserved).quantize(Decimal("0.001")))
+            data.append({
+                "id": lot.id, "sku": lot.item.sku, "item": lot.item.name,
+                "item_id": lot.item_id, "unit": lot.item.unit, "unit_cost": str(lot.unit_cost),
+                "lot_number": lot.lot_number, "received_date": lot.received_date.isoformat(),
+                "available_quantity": str(effective_avail),
+                "raw_available_quantity": str(lot.available_quantity),
+                "reserved_quantity": str(reserved),
+                "batch_specs": lot.batch_specs or lot.item.batch_specs,
+            })
+        return JsonResponse(data, safe=False)
     except Membership.DoesNotExist as exc:
         return _error(PermissionDenied("You do not have access to this company."))
     except (InventoryItem.DoesNotExist, Party.DoesNotExist, KeyError, ValueError, InvalidOperation, ValidationError, PermissionDenied) as exc:
@@ -3073,6 +3142,7 @@ def _serialize_bom(bom):
         "labor_cost": str(bom.labor_cost),
         "overhead_cost": str(bom.overhead_cost),
         "notes": bom.notes,
+        "created_by_name": (bom.created_by.get_full_name() or bom.created_by.username) if bom.created_by_id else "",
         "raw_material_cost": str(raw_batch_cost),
         "unit_cost": str(std_unit_cost),
         "cost_centre": bom.cost_centre.code,
@@ -3303,6 +3373,8 @@ def production_orders(request, company_id):
                     "labor_cost": str(order.labor_cost),
                     "overhead_cost": str(order.overhead_cost),
                     "total_raw_cost": str(order.total_raw_cost),
+                    "created_by_name": (order.created_by.get_full_name() or order.created_by.username) if order.created_by_id else "",
+                    "completed_by_name": (order.completed_by.get_full_name() or order.completed_by.username) if order.completed_by_id else "",
                     "net_production_cost": str(net_cost),
                     "unit_cost": str(Decimal(u_cost).quantize(Decimal("0.01"))),
                     "remarks": order.remarks,
@@ -3359,8 +3431,23 @@ def production_orders(request, company_id):
                 quantity = Decimal(str(material["quantity"])).quantize(Decimal("0.001"))
                 if not quantity.is_finite() or quantity <= 0 or lot.item_id not in required:
                     raise ValidationError("Selected lot does not match a BOM component.")
-                if lot.available_quantity < quantity:
-                    raise ValidationError(f"Lot {lot.lot_number} has only {lot.available_quantity} available.")
+                # Exclude stock already reserved in pending DRAFT production orders (ignore REJECTED vouchers)
+                reserved_qty = (
+                    ProductionMaterial.objects.filter(
+                        lot=lot,
+                        order__company=membership.company,
+                        order__status=ProductionOrder.Status.DRAFT,
+                    )
+                    .exclude(order__voucher__status="REJECTED")
+                    .aggregate(total=Sum("quantity"))["total"]
+                    or Decimal("0.000")
+                )
+                effective_available = (lot.available_quantity - reserved_qty).quantize(Decimal("0.001"))
+                if effective_available < quantity:
+                    raise ValidationError(
+                        f"Lot {lot.lot_number} has only {effective_available} available "
+                        f"(Total: {lot.available_quantity}, Reserved in Drafts: {reserved_qty})."
+                    )
                 selected[lot.item_id] = selected.get(lot.item_id, Decimal("0.000")) + quantity
                 selected_lots.append((lot, quantity))
                 total_raw_cost += (lot.unit_cost * quantity)
@@ -3718,6 +3805,12 @@ def bank_accounts(request, company_id):
                     "code": acc.code,
                     "name": acc.name,
                     "is_restricted": acc.is_restricted,
+                    "is_invoice_default": acc.is_invoice_default,
+                    "bank_branch": acc.bank_branch,
+                    "bank_account_name": acc.bank_account_name,
+                    "bank_account_no": acc.bank_account_no,
+                    "bank_ifsc": acc.bank_ifsc,
+                    "upi_id": acc.upi_id,
                     "active": acc.active,
                     "balance": str(bal),
                 })
@@ -3773,18 +3866,150 @@ def bank_accounts(request, company_id):
         if "active" in payload:
             acc.active = bool(payload["active"])
             update_fields.append("active")
+        for bf, maxlen, upper in (
+            ("bank_branch", 120, False),
+            ("bank_account_name", 180, False),
+            ("bank_account_no", 60, False),
+            ("bank_ifsc", 24, True),
+            ("upi_id", 120, False),
+        ):
+            if bf in payload:
+                val = str(payload.get(bf) or "").strip()[:maxlen]
+                if upper:
+                    val = val.upper()
+                setattr(acc, bf, val)
+                update_fields.append(bf)
+        if "is_invoice_default" in payload:
+            is_def = bool(payload["is_invoice_default"])
+            if is_def:
+                Account.objects.filter(company=company, is_cash_or_bank=True).exclude(pk=acc.pk).update(is_invoice_default=False)
+            acc.is_invoice_default = is_def
+            update_fields.append("is_invoice_default")
         if update_fields:
             acc.save(update_fields=update_fields)
             AuditLog.objects.create(
                 company=company, actor=request.user, action="BANK_ACCOUNT_UPDATED",
                 entity_type="Account", entity_id=str(acc.id),
-                details={"code": acc.code, "name": acc.name, "is_restricted": acc.is_restricted, "active": acc.active},
+                details={"code": acc.code, "name": acc.name, "is_restricted": acc.is_restricted, "is_invoice_default": acc.is_invoice_default, "active": acc.active},
             )
         return JsonResponse({
             "id": acc.id, "code": acc.code, "name": acc.name,
-            "is_restricted": acc.is_restricted, "active": acc.active,
+            "is_restricted": acc.is_restricted, "is_invoice_default": acc.is_invoice_default,
+            "bank_branch": acc.bank_branch, "bank_account_name": acc.bank_account_name,
+            "bank_account_no": acc.bank_account_no, "bank_ifsc": acc.bank_ifsc, "upi_id": acc.upi_id,
+            "active": acc.active,
         })
     except (Membership.DoesNotExist, Account.DoesNotExist) as exc:
         return _error(ValidationError("Bank account is not available for this company.") if isinstance(exc, Account.DoesNotExist) else PermissionDenied("You do not have access to this company."))
     except (KeyError, ValueError, ValidationError, PermissionDenied) as exc:
         return _error(exc if isinstance(exc, (ValidationError, PermissionDenied)) else ValidationError(str(exc)))
+
+
+def _serialize_proforma(p):
+    return {
+        "id": p.id,
+        "company_id": p.company_id,
+        "number": p.number,
+        "date": str(p.date),
+        "due_date": str(p.due_date) if p.due_date else "",
+        "party_id": p.party_id,
+        "party_name": p.party.name if p.party_id else "",
+        "cost_centre_id": p.cost_centre_id,
+        "payment_mode": p.payment_mode,
+        "tax_rate": str(p.tax_rate),
+        "tax_type": p.tax_type,
+        "narration": p.narration,
+        "line_items": p.line_items or [],
+        "base_amount": str(p.base_amount),
+        "tax_amount": str(p.tax_amount),
+        "gross_amount": str(p.gross_amount),
+        "status": p.status,
+        "converted_voucher_id": p.converted_voucher_id,
+        "created_at": p.created_at.isoformat() if p.created_at else "",
+    }
+
+
+@api_view(["GET", "POST"])
+@permission_classes([IsAuthenticated])
+def proformas(request, company_id):
+    if request.method == "GET":
+        qs = ProformaInvoice.objects.filter(company_id=company_id).select_related("party").order_by("-date", "-id")
+        return Response([_serialize_proforma(p) for p in qs])
+
+    data = request.data or {}
+    from datetime import date as _dt_date
+    from decimal import Decimal as _Dec
+
+    last_pi = ProformaInvoice.objects.filter(company_id=company_id).order_by("-id").first()
+    next_num = (last_pi.id + 1) if last_pi else 1
+    number = data.get("number") or f"PI-{next_num:04d}"
+    while ProformaInvoice.objects.filter(company_id=company_id, number=number).exists():
+        next_num += 1
+        number = f"PI-{next_num:04d}"
+
+    pi_date = data.get("date") or str(_dt_date.today())
+    due_date = data.get("due_date") or None
+    if due_date == "":
+        due_date = None
+
+    cc_id = data.get("cost_centre_id")
+    if not cc_id:
+        from .models import CostCentre
+        cc = CostCentre.objects.filter(company_id=company_id).first()
+        cc_id = cc.id if cc else None
+
+    pi = ProformaInvoice.objects.create(
+        company_id=company_id,
+        number=number,
+        date=pi_date,
+        due_date=due_date,
+        party_id=data["party_id"],
+        cost_centre_id=cc_id,
+        payment_mode=data.get("payment_mode") or "CREDIT",
+        tax_rate=_Dec(str(data.get("tax_rate") or "18")),
+        tax_type=data.get("tax_type") or "CGST_SGST",
+        narration=data.get("narration") or "",
+        line_items=data.get("line_items") or [],
+        base_amount=_Dec(str(data.get("base_amount") or "0.00")),
+        tax_amount=_Dec(str(data.get("tax_amount") or "0.00")),
+        gross_amount=_Dec(str(data.get("gross_amount") or "0.00")),
+        status=data.get("status") or ProformaInvoice.Status.OPEN,
+        created_by=request.user,
+    )
+    return Response(_serialize_proforma(pi), status=201)
+
+
+@api_view(["PATCH", "PUT", "DELETE"])
+@permission_classes([IsAuthenticated])
+def proforma_detail(request, company_id, proforma_id):
+    try:
+        pi = ProformaInvoice.objects.select_related("party").get(id=proforma_id, company_id=company_id)
+    except ProformaInvoice.DoesNotExist:
+        return Response({"detail": "Proforma invoice not found."}, status=404)
+
+    if request.method == "DELETE":
+        pi.delete()
+        return Response(status=204)
+
+    data = request.data or {}
+    from decimal import Decimal as _Dec
+    for field in ("payment_mode", "tax_type", "narration", "status"):
+        if field in data:
+            setattr(pi, field, data[field])
+    if "date" in data and data["date"]:
+        pi.date = data["date"]
+    if "due_date" in data:
+        pi.due_date = data["due_date"] or None
+    if "party_id" in data and data["party_id"]:
+        pi.party_id = data["party_id"]
+    if "cost_centre_id" in data and data["cost_centre_id"]:
+        pi.cost_centre_id = data["cost_centre_id"]
+    if "line_items" in data:
+        pi.line_items = data["line_items"]
+    for dec_field in ("tax_rate", "base_amount", "tax_amount", "gross_amount"):
+        if dec_field in data:
+            setattr(pi, dec_field, _Dec(str(data[dec_field] or "0")))
+    if "converted_voucher_id" in data:
+        pi.converted_voucher_id = data["converted_voucher_id"] or None
+    pi.save()
+    return Response(_serialize_proforma(pi))

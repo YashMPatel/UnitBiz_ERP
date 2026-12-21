@@ -38,6 +38,12 @@ class Company(models.Model):
         default=4, validators=[MinValueValidator(1), MaxValueValidator(12)]
     )
     approval_limits = models.JSONField(default=default_approval_limits, blank=True)
+    bank_name = models.CharField(max_length=120, blank=True, default="")
+    bank_branch = models.CharField(max_length=120, blank=True, default="")
+    bank_account_name = models.CharField(max_length=180, blank=True, default="")
+    bank_account_no = models.CharField(max_length=60, blank=True, default="")
+    bank_ifsc = models.CharField(max_length=24, blank=True, default="")
+    upi_id = models.CharField(max_length=120, blank=True, default="")
     created_at = models.DateTimeField(auto_now_add=True)
 
     def __str__(self):
@@ -104,6 +110,12 @@ class Account(models.Model):
     account_type = models.CharField(max_length=12, choices=AccountType.choices)
     is_cash_or_bank = models.BooleanField(default=False)
     is_restricted = models.BooleanField(default=False)
+    is_invoice_default = models.BooleanField(default=False)
+    bank_branch = models.CharField(max_length=120, blank=True, default="")
+    bank_account_name = models.CharField(max_length=180, blank=True, default="")
+    bank_account_no = models.CharField(max_length=60, blank=True, default="")
+    bank_ifsc = models.CharField(max_length=24, blank=True, default="")
+    upi_id = models.CharField(max_length=120, blank=True, default="")
     active = models.BooleanField(default=True)
 
     class Meta:
@@ -540,3 +552,42 @@ class AuditLog(models.Model):
 
     class Meta:
         ordering = ["-created_at", "-id"]
+
+
+class ProformaInvoice(models.Model):
+    class Status(models.TextChoices):
+        OPEN = "OPEN", "Open"
+        SENT_TO_FACTORY = "SENT_TO_FACTORY", "Sent to Factory"
+        CONVERTED = "CONVERTED", "Converted to Tax Invoice"
+        CANCELLED = "CANCELLED", "Cancelled"
+
+    company = models.ForeignKey(Company, on_delete=models.PROTECT, related_name="proforma_invoices")
+    number = models.CharField(max_length=32)
+    date = models.DateField()
+    due_date = models.DateField(null=True, blank=True)
+    party = models.ForeignKey(Party, on_delete=models.PROTECT, related_name="proforma_invoices")
+    cost_centre = models.ForeignKey(CostCentre, on_delete=models.PROTECT, related_name="proforma_invoices")
+    payment_mode = models.CharField(max_length=20, default="CREDIT")
+    tax_rate = models.DecimalField(max_digits=5, decimal_places=2, default=Decimal("18.00"))
+    tax_type = models.CharField(max_length=20, default="CGST_SGST")
+    narration = models.CharField(max_length=500, blank=True)
+    line_items = models.JSONField(default=list, blank=True)
+    base_amount = models.DecimalField(max_digits=16, decimal_places=2, default=Decimal("0.00"))
+    tax_amount = models.DecimalField(max_digits=16, decimal_places=2, default=Decimal("0.00"))
+    gross_amount = models.DecimalField(max_digits=16, decimal_places=2, default=Decimal("0.00"))
+    status = models.CharField(max_length=20, choices=Status.choices, default=Status.OPEN)
+    converted_voucher = models.ForeignKey(
+        Voucher, on_delete=models.SET_NULL, null=True, blank=True, related_name="source_proformas"
+    )
+    created_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name="created_proformas")
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=["company", "number"], name="unique_proforma_number"),
+        ]
+        ordering = ["-date", "-id"]
+
+    def __str__(self):
+        return f"{self.number} ({self.party.name})"

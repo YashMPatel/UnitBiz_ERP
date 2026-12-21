@@ -12,6 +12,12 @@ export interface PrintCompany {
   phone?: string;
   email?: string;
   taxId?: string;
+  bankName?: string;
+  bankBranch?: string;
+  bankAccountName?: string;
+  bankAccountNo?: string;
+  bankIfsc?: string;
+  upiId?: string;
 }
 
 export interface PrintParty {
@@ -530,12 +536,16 @@ function PrintStyles(): ReactNode {
 </style>;
 }
 
-function usePrintRoot() {
+function usePrintRoot(fileName?: string) {
   const rootRef = useRef<HTMLElement>(null);
 
   const print = () => {
     const root = rootRef.current;
     if (!root) return;
+    const prevTitle = document.title;
+    if (fileName) {
+      document.title = fileName;
+    }
     document.querySelectorAll<HTMLElement>('.print-suite-root').forEach((item) => {
       item.removeAttribute('data-print-active');
     });
@@ -543,6 +553,7 @@ function usePrintRoot() {
     document.body.classList.add('print-suite-printing');
 
     const finish = () => {
+      document.title = prevTitle;
       root.removeAttribute('data-print-active');
       document.body.classList.remove('print-suite-printing');
       window.removeEventListener('afterprint', finish);
@@ -560,7 +571,14 @@ function PrintToolbar({ title, onPrint, onClose, controls }: { title: string; on
       <span className="ps-toolbar-title">{title}</span>
       <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
         {controls}
-        <button className="ps-print-button" type="button" onClick={onPrint}>Print / Save PDF</button>
+        <button className="ps-print-button" type="button" onClick={onPrint}>Print</button>
+        <button
+          type="button"
+          onClick={onPrint}
+          style={{ background: '#0284c7', color: '#ffffff', border: 'none', borderRadius: '5px', padding: '8px 14px', fontWeight: 700, fontSize: '12px', cursor: 'pointer' }}
+        >
+          Download PDF
+        </button>
         {onClose && (
           <button
             type="button"
@@ -677,158 +695,297 @@ export function SalesInvoicePrint({
   grandTotal,
   amountPaid = 0,
   balanceDue,
-  status = 'UNPAID',
+  status: _status = 'UNPAID',
   notes,
   locale = 'en-IN',
   authorizedSignatory = 'Authorized Signatory',
   taxRate = 18,
   taxType = 'CGST_SGST',
-  approvalStatus = 'POSTED',
+  approvalStatus: _approvalStatus = 'POSTED',
   onClose,
   transportRef,
 }: SalesInvoicePrintProps): ReactNode {
-  const { rootRef, print } = usePrintRoot();
+  const noteStr = String(notes || '');
+  const isProforma = noteStr.includes('[PROFORMA INVOICE]') || String(invoiceNumber || '').trim().toUpperCase().startsWith('PI-');
+  const cleanDocNo = String(invoiceNumber || '0001').replace(/^#/, '').replace(/[^a-zA-Z0-9_-]+/g, '_');
+  const cleanCust = String(customer.name || 'Customer').trim().replace(/[^a-zA-Z0-9]+/g, '_').replace(/^_+|_+$/g, '');
+  const pdfFileName = `${isProforma ? 'Proforma_Invoice' : 'Invoice'}_${cleanDocNo}_${cleanCust}`;
+  const { rootRef, print } = usePrintRoot(pdfFileName);
   const base = amount(baseAmount ?? lines.reduce((sum, l) => sum + amount(l.grossAmount ?? l.quantity * l.unitPrice) - amount(l.discount), 0));
   const tax = amount(taxAmount ?? lines.reduce((sum, l) => sum + amount(l.taxAmount), 0));
   const gross = amount(grossAmount ?? base + tax);
   const cuts = amount(otherCuts);
   const total = amount(grandTotal ?? gross - cuts);
   const paid = amount(amountPaid);
-  const due = amount(balanceDue ?? Math.max(0, total - paid));
+  void _status;
+  void _approvalStatus;
+  void paid;
   const isInterState = String(taxType || '').toUpperCase() === 'IGST';
   const halfRate = Number((Number(taxRate || 0) / 2).toFixed(2));
   const halfTax = Number((tax / 2).toFixed(2));
-  const noteStr = String(notes || '');
-  const badgeTitle = noteStr.includes('[PROFORMA INVOICE]')
+  const badgeTitle = isProforma
     ? 'PROFORMA INVOICE'
     : noteStr.includes('[DELIVERY CHALLAN]')
       ? 'DELIVERY CHALLAN'
       : noteStr.includes('[JOB WORK INVOICE')
         ? 'JOB WORK INVOICE (SAC 9988)'
         : 'TAX INVOICE';
+  const totalWeightKg = lines.reduce((sum, l) => {
+    const u = String(l.unit || '').trim().toLowerCase();
+    const q = Number(l.quantity || 0);
+    if (['kg', 'kgs', 'kilogram', 'kilograms'].includes(u)) return sum + q;
+    if (['g', 'gm', 'gms', 'gram', 'grams'].includes(u)) return sum + q * 0.001;
+    if (['ton', 'tons', 'mt'].includes(u)) return sum + q * 1000;
+    return sum;
+  }, 0);
 
   return (
     <section ref={rootRef} className="print-suite-root print-suite-invoice">
       <PrintStyles />
       <PrintToolbar title={`${badgeTitle} · ${invoiceNumber}`} onPrint={print} onClose={onClose} />
-      <article className="ps-sheet">
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: '16px', paddingBottom: '14px', borderBottom: '2px solid #0f172a' }}>
-          <div style={{ display: 'flex', alignItems: 'flex-start', gap: '12px' }}>
-            <div style={{ width: '46px', height: '46px', borderRadius: '10px', background: 'linear-gradient(135deg, #0284c7, #0f172a)', color: '#ffffff', display: 'flex', alignItems: 'center', justifyContent: 'center', fontWeight: 900, fontSize: '18px', letterSpacing: '0.04em', flexShrink: 0, boxShadow: '0 2px 6px rgba(2,132,199,0.25)' }}>
-              {(company.name || 'UB').split(' ').map((w) => w[0]).join('').slice(0, 2).toUpperCase()}
-            </div>
-            <div>
-            <h1 style={{ margin: '0 0 4px 0', fontSize: '21px', fontWeight: 800, color: '#0f172a' }}>{company.name}</h1>
-            <p style={{ margin: 0, fontSize: '11.5px', color: '#475569', lineHeight: 1.5 }}>
-              {company.address && <>{company.address}<br /></>}
-              {company.taxId && <><strong>GSTIN:</strong> {company.taxId} </>}
-              {company.registrationId && <>| <strong>PAN/Reg:</strong> {company.registrationId} </>}
-              {company.state && <>| <strong>State:</strong> {company.state}</>}
-              {(company.phone || company.email) && <><br />{[company.phone, company.email].filter(Boolean).join(' | ')}</>}
-            </p>
+      <article className="ps-sheet" style={{ display: 'flex', flexDirection: 'column', justifyContent: 'space-between' }}>
+        <div>
+          {/* 1. TOP COMPANY HEADER */}
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: '16px', paddingBottom: '12px', borderBottom: '2px solid #0284c7', marginBottom: '14px' }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
+              <div style={{ width: '50px', height: '50px', borderRadius: '10px', background: 'linear-gradient(135deg, #0284c7, #0f172a)', color: '#ffffff', display: 'flex', alignItems: 'center', justifyContent: 'center', fontWeight: 900, fontSize: '19px', letterSpacing: '0.04em', flexShrink: 0, boxShadow: '0 2px 6px rgba(2,132,199,0.25)' }}>
+                {(company.name || 'UB').split(' ').map((w) => w[0]).join('').slice(0, 2).toUpperCase()}
+              </div>
+              <div>
+                <h1 style={{ margin: '0 0 3px 0', fontSize: '21px', fontWeight: 800, color: '#0284c7' }}>{company.name}</h1>
+                <p style={{ margin: 0, fontSize: '10.5px', color: '#475569', lineHeight: 1.45 }}>
+                  {company.address && <>{company.address}<br /></>}
+                  {(company.phone || company.email) && <>
+                    {company.phone && <><strong>Ph:</strong> {company.phone} </>}
+                    {company.email && <>| <strong>Email:</strong> {company.email}</>}
+                    <br />
+                  </>}
+                  {company.taxId && <><strong>GSTIN:</strong> {company.taxId} </>}
+                  {company.registrationId && <>| <strong>PAN:</strong> {company.registrationId} </>}
+                  {company.state && <>| <strong>State:</strong> {company.state}</>}
+                </p>
+              </div>
             </div>
           </div>
-          <div style={{ textAlign: 'right' }}>
-            <span className="ps-doc-title" style={{ marginBottom: '6px' }}>{badgeTitle}</span>
-            <p style={{ margin: '4px 0 0 0', fontSize: '12px', color: '#1e293b', lineHeight: 1.55 }}>
-              <strong>Invoice Ref #:</strong> {invoiceNumber}<br />
-              <strong>Invoice Date:</strong> {printDate(invoiceDate, locale)}<br />
-              {dueDate && <><strong>Due Date:</strong> {printDate(dueDate, locale)}<br /></>}
-              {transportRef && <><strong>Dispatch / LR:</strong> {transportRef}<br /></>}
-              <strong>Status:</strong> <span style={{ color: '#15803d', fontWeight: 700 }}>{approvalStatus}</span> · <strong>{status}</strong>
-            </p>
-          </div>
-        </div>
 
-        <div style={{ margin: '14px 0', padding: '12px 16px', background: '#f8fafc', borderRadius: '6px', border: '1px solid #cbd5e1', display: 'flex', justifyContent: 'space-between', gap: '16px' }}>
-          <div>
-            <span style={{ fontSize: '10.5px', textTransform: 'uppercase', letterSpacing: '0.05em', color: '#64748b', fontWeight: 700 }}>Billed To (Customer)</span>
-            <h3 style={{ margin: '3px 0', fontSize: '15px', fontWeight: 700, color: '#0f172a' }}>{customer.name}</h3>
-            <p style={{ margin: 0, fontSize: '11.5px', color: '#475569', lineHeight: 1.45 }}>
-              {customer.address ? <>{customer.address}<br /></> : <>Registered Customer Address<br /></>}
-              <strong>Customer GSTIN:</strong> <span style={{ fontFamily: 'monospace', fontWeight: 700 }}>{customer.taxId || 'Unregistered / B2C'}</span>
-              {customer.state && <> | <strong>State:</strong> {customer.state}</>}
-            </p>
-          </div>
-          <div style={{ textAlign: 'right', fontSize: '11.5px', color: '#334155' }}>
-            <span style={{ fontSize: '10.5px', textTransform: 'uppercase', letterSpacing: '0.05em', color: '#64748b', fontWeight: 700 }}>Place of Supply &amp; Tax</span>
-            <div style={{ marginTop: '4px', fontWeight: 700 }}>
-              {isInterState ? 'Inter-State Supply (IGST)' : `Intra-State (${company.state || 'Local GST'})`}
+          {/* 2. BILLED TO & INVOICE META (SIDE-BY-SIDE CARDS) */}
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'stretch', gap: '12px', marginBottom: '14px' }}>
+            <div style={{ flex: 1, padding: '9px 14px', background: '#f8fafc', borderRadius: '6px', border: '1px solid #e2e8f0' }}>
+              <span style={{ fontSize: '10px', textTransform: 'uppercase', letterSpacing: '0.05em', color: '#64748b', fontWeight: 700 }}>
+                BILLED TO (CUSTOMER DETAILS)
+              </span>
+              <h3 style={{ margin: '3px 0 2px 0', fontSize: '15px', color: '#0f172a' }}>{customer.name}</h3>
+              <p style={{ margin: 0, fontSize: '11px', color: '#475569', lineHeight: 1.4 }}>
+                {customer.address ? <>{customer.address}<br /></> : <>Registered Customer Address<br /></>}
+                <strong>GSTIN / Tax ID:</strong> <span style={{ fontFamily: 'monospace', fontWeight: 700 }}>{customer.taxId || 'Unregistered'}</span><br />
+                <strong>Place of Supply:</strong> {isInterState ? 'Inter-State Supply (IGST)' : (company.state || 'Local GST')} | <strong>Reverse Charge:</strong> No
+              </p>
             </div>
-            <div style={{ color: '#0369a1', fontWeight: 600, marginTop: '2px' }}>
-              Paid: {formatPrintCurrency(paid, currency, locale)} · Due: {formatPrintCurrency(due, currency, locale)}
+            <div style={{ minWidth: '220px', padding: '9px 14px', background: '#f8fafc', borderRadius: '6px', border: '1px solid #e2e8f0', textAlign: 'right', display: 'flex', flexDirection: 'column', justifyContent: 'center', alignItems: 'flex-end' }}>
+              <span style={{ display: 'inline-block', background: isProforma ? '#fef3c7' : '#e0f2fe', color: isProforma ? '#b45309' : '#0369a1', padding: '4px 10px', borderRadius: '4px', fontWeight: 800, fontSize: '12px', marginBottom: '4px' }}>
+                {badgeTitle}
+              </span>
+              {!isProforma && (
+                <div style={{ fontSize: '10.5px', color: '#334155', fontWeight: 600, fontStyle: 'italic', marginBottom: '4px' }}>
+                  (Original for Recipient)
+                </div>
+              )}
+              <p style={{ margin: 0, fontSize: '11px', color: '#334155', lineHeight: 1.45 }}>
+                <strong>{isProforma ? 'Proforma No:' : 'Invoice No:'}</strong> {invoiceNumber}<br />
+                <strong>Date:</strong> {printDate(invoiceDate, locale)}
+                {dueDate && <><br /><strong>Due Date:</strong> {printDate(dueDate, locale)}</>}
+                {transportRef && <><br /><strong>Dispatch / LR:</strong> <span style={{ fontFamily: 'monospace' }}>{transportRef}</span></>}
+              </p>
             </div>
           </div>
-        </div>
 
-        <table className="ps-table">
-          <thead>
-            <tr>
-              <th style={{ width: '32px' }}>#</th>
-              <th>Item / Service Description</th>
-              <th style={{ textAlign: 'center', width: '82px' }}>HSN/SAC</th>
-              <th className="ps-right" style={{ width: '85px' }}>Qty</th>
-              <th className="ps-right" style={{ width: '95px' }}>Rate</th>
-              <th style={{ textAlign: 'center', width: '58px' }}>Disc %</th>
-              <th className="ps-right" style={{ width: '115px' }}>Taxable</th>
-            </tr>
-          </thead>
-          <tbody>
-            {lines.length ? lines.map((line, index) => {
-              const lineBase = amount(line.lineTotal ?? line.grossAmount ?? line.quantity * line.unitPrice);
-              return (
-                <tr key={`${line.description}-${index}`}>
-                  <td>{index + 1}</td>
-                  <td>
-                    <strong>{line.description}</strong>
-                    {line.unitPrice === 0 && <span style={{ marginLeft: '6px', background: '#fef3c7', color: '#b45309', padding: '1px 6px', borderRadius: '4px', fontSize: '10px', fontWeight: 700 }}>FOC</span>}
-                  </td>
-                  <td style={{ textAlign: 'center', fontFamily: 'monospace' }}>{line.hsnCode || '-'}</td>
-                  <td className="ps-right">{line.quantity} {line.unit}</td>
-                  <td className="ps-right">{formatPrintCurrency(line.unitPrice, currency, locale)}</td>
-                  <td style={{ textAlign: 'center' }}>{line.discountPct && line.discountPct > 0 ? `${line.discountPct}%` : '-'}</td>
-                  <td className="ps-right"><strong>{formatPrintCurrency(lineBase, currency, locale)}</strong></td>
+          {/* 3. CLEAN ITEMS TABLE */}
+          <div style={{ minHeight: '210px', marginBottom: '14px' }}>
+            <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '11.5px' }}>
+              <thead>
+                <tr style={{ background: '#f1f5f9', borderTop: '1px solid #cbd5e1', borderBottom: '2px solid #cbd5e1' }}>
+                  <th style={{ padding: '8px', textAlign: 'left', width: '32px', color: '#334155' }}>#</th>
+                  <th style={{ padding: '8px', textAlign: 'left', color: '#334155' }}>Item Description</th>
+                  <th style={{ padding: '8px', textAlign: 'right', width: '110px', color: '#334155' }}>Qty</th>
+                  <th style={{ padding: '8px', textAlign: 'right', width: '95px', color: '#334155' }}>Rate</th>
+                  <th style={{ padding: '8px', textAlign: 'center', width: '58px', color: '#334155' }}>Disc %</th>
+                  <th style={{ padding: '8px', textAlign: 'right', width: '115px', color: '#334155' }}>Amount</th>
                 </tr>
-              );
-            }) : <tr><td className="ps-empty" colSpan={7}>No invoice lines supplied.</td></tr>}
-          </tbody>
-        </table>
-
-        <div className="ps-summary-wrap" style={{ marginTop: '14px' }}>
-          <div className="ps-words">
-            <strong>Bill Total Amount (In Words)</strong>
-            <div style={{ marginTop: '3px', fontWeight: 700, color: '#0f172a' }}>{amountToWords(total, currency)}</div>
-            <div style={{ marginTop: '8px', fontSize: '11px', color: '#475569' }}>
-              {notes || '1. Goods/services supplied as per agreed terms. 2. Subject to local jurisdiction.'}
-            </div>
-          </div>
-          <div className="ps-summary" style={{ minWidth: '280px' }}>
-            <div className="ps-summary-row"><span>Taxable Subtotal</span><strong>{formatPrintCurrency(base, currency, locale)}</strong></div>
-            {tax > 0 && (isInterState ? (
-              <div className="ps-summary-row"><span>Output IGST ({taxRate}%)</span><strong>{formatPrintCurrency(tax, currency, locale)}</strong></div>
-            ) : (
-              <>
-                <div className="ps-summary-row"><span>Output CGST ({halfRate}%)</span><strong>{formatPrintCurrency(halfTax, currency, locale)}</strong></div>
-                <div className="ps-summary-row"><span>Output SGST ({halfRate}%)</span><strong>{formatPrintCurrency(amount(tax - halfTax), currency, locale)}</strong></div>
-              </>
-            ))}
-            <div className="ps-summary-row"><span>Total GST</span><strong style={{ color: '#15803d' }}>{formatPrintCurrency(tax, currency, locale)}</strong></div>
-            {cuts > 0 && <div className="ps-summary-row"><span>{otherCutsLabel}</span><strong>−{formatPrintCurrency(cuts, currency, locale)}</strong></div>}
-            <div className="ps-summary-row total"><span>Grand Total</span><strong>{formatPrintCurrency(total, currency, locale)}</strong></div>
+              </thead>
+              <tbody>
+                {lines.length ? lines.map((line, index) => {
+                  const lineBase = amount(line.lineTotal ?? line.grossAmount ?? line.quantity * line.unitPrice);
+                  return (
+                    <tr key={`${line.description}-${index}`} style={{ borderBottom: '1px solid #e2e8f0' }}>
+                      <td style={{ padding: '10px 8px', verticalAlign: 'top' }}>{index + 1}</td>
+                      <td style={{ padding: '10px 8px', verticalAlign: 'top' }}>
+                        <strong style={{ fontSize: '12px', color: '#0f172a' }}>{line.description}</strong>
+                        {line.unitPrice === 0 && (
+                          <span style={{ marginLeft: '6px', background: '#fef3c7', color: '#b45309', padding: '1px 6px', borderRadius: '4px', fontSize: '10px', fontWeight: 700 }}>FOC</span>
+                        )}
+                        <div style={{ fontSize: '10px', color: '#64748b', marginTop: '2px' }}>
+                          HSN/SAC: {line.hsnCode || '-'} | Unit: {line.unit || 'Nos'}
+                        </div>
+                      </td>
+                      <td style={{ padding: '10px 8px', textAlign: 'right', verticalAlign: 'top', fontWeight: 600 }}>
+                        {line.quantity} {line.unit || ''}
+                      </td>
+                      <td style={{ padding: '10px 8px', textAlign: 'right', verticalAlign: 'top' }}>
+                        {formatPrintCurrency(line.unitPrice, currency, locale)}
+                      </td>
+                      <td style={{ padding: '10px 8px', textAlign: 'center', verticalAlign: 'top' }}>
+                        {line.discountPct && line.discountPct > 0 ? `${line.discountPct}%` : '-'}
+                      </td>
+                      <td style={{ padding: '10px 8px', textAlign: 'right', fontWeight: 700, verticalAlign: 'top', color: '#0f172a' }}>
+                        {formatPrintCurrency(lineBase, currency, locale)}
+                      </td>
+                    </tr>
+                  );
+                }) : <tr><td className="ps-empty" colSpan={6}>No invoice lines supplied.</td></tr>}
+              </tbody>
+              {totalWeightKg > 0 && (
+                <tfoot>
+                  <tr style={{ background: '#f8fafc', borderTop: '1.5px solid #cbd5e1', borderBottom: '1px solid #cbd5e1', fontSize: '11.5px' }}>
+                    <td colSpan={6} style={{ padding: '8px 10px', textAlign: 'left', fontWeight: 700, color: '#0f172a' }}>
+                      Total Net Weight:{' '}
+                      <span style={{ color: '#0369a1', background: '#e0f2fe', border: '1px solid #bae6fd', padding: '2px 8px', borderRadius: '4px', marginLeft: '4px' }}>
+                        {Number(totalWeightKg.toFixed(3))} Kg
+                      </span>
+                    </td>
+                  </tr>
+                </tfoot>
+              )}
+            </table>
           </div>
         </div>
-        <SignatureFooter
-          note={`For, ${company.name}`}
-          receiverLabel="Customer / Receiver Sign"
-          signatory={authorizedSignatory}
-        />
+
+        {/* 4. BOTTOM SECTION: BANK DETAILS, TERMS, TAX SUMMARY & SIGNATORY BOX */}
+        <div>
+          <table style={{ width: '100%', borderCollapse: 'collapse', tableLayout: 'fixed', borderTop: '1px solid #cbd5e1' }}>
+            <tbody>
+              <tr>
+                <td style={{ verticalAlign: 'top', width: '52%', paddingRight: '18px', paddingTop: '10px' }}>
+                  <div style={{ background: '#f8fafc', padding: '10px 12px', borderRadius: '6px', border: '1px solid #e2e8f0', marginBottom: '10px', display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: '10px' }}>
+                    <div style={{ flex: 1 }}>
+                      <p style={{ margin: '0 0 4px 0', fontWeight: 700, color: '#334155', fontSize: '11px' }}>
+                        BANK PAYMENT DETAILS:
+                      </p>
+                      <div style={{ fontSize: '10.5px', color: '#475569', lineHeight: 1.45 }}>
+                        {company.bankName && (
+                          <div>
+                            <strong>Bank:</strong> {company.bankName}
+                            {company.bankBranch ? ` (${company.bankBranch})` : ''}
+                          </div>
+                        )}
+                        <div><strong>A/c Name:</strong> {company.bankAccountName || company.name}</div>
+                        {company.bankAccountNo && <div><strong>A/c No:</strong> {company.bankAccountNo}</div>}
+                        {company.bankIfsc && <div><strong>IFSC:</strong> {company.bankIfsc}</div>}
+                        {company.upiId && <div><strong>UPI ID:</strong> {company.upiId}</div>}
+                        {!company.bankName && !company.bankAccountNo && !company.upiId && (
+                          <div><strong>Mode:</strong> NEFT / RTGS / IMPS / UPI</div>
+                        )}
+                      </div>
+                    </div>
+                    {company.upiId && (
+                      <div style={{ textAlign: 'center', background: '#ffffff', padding: '5px', borderRadius: '6px', border: '1px solid #cbd5e1', flexShrink: 0 }}>
+                        <img
+                          src={`https://api.qrserver.com/v1/create-qr-code/?size=148x148&data=${encodeURIComponent(`upi://pay?pa=${company.upiId}&pn=${company.bankAccountName || company.name}&am=${total.toFixed(2)}&cu=${currency}`)}`}
+                          alt="UPI QR"
+                          style={{ width: '74px', height: '74px', display: 'block' }}
+                        />
+                        <div style={{ fontSize: '8.5px', fontWeight: 700, color: '#0369a1', marginTop: '2px' }}>
+                          Scan &amp; Pay (UPI)
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                  <div style={{ fontSize: '10px', color: '#64748b', lineHeight: 1.4 }}>
+                    <strong style={{ color: '#334155' }}>Terms &amp; Conditions:</strong><br />
+                    1. Subject to local Jurisdiction.<br />
+                    2. Our Responsibility Ceases as soon as goods leave our Premises.<br />
+                    3. Goods once sold will not be taken back.<br />
+                    4. Interest @18% p.a. will be charged if payment is delayed.
+                  </div>
+                  {isProforma && (
+                    <div style={{ marginTop: '8px', padding: '6px 8px', background: '#fffbeb', border: '1px solid #fde68a', borderRadius: '4px', fontSize: '10px', color: '#92400e' }}>
+                      <strong>Note:</strong> This is a Proforma Invoice / Estimate issued for order confirmation and advance payment only. Official Tax Invoice will be issued upon final approval.
+                    </div>
+                  )}
+                </td>
+                <td style={{ verticalAlign: 'top', width: '48%', paddingTop: '10px' }}>
+                  <table style={{ width: '100%', fontSize: '11px', borderCollapse: 'collapse' }}>
+                    <tbody>
+                      <tr>
+                        <td style={{ padding: '4px 0', color: '#475569' }}>Taxable Value (Net):</td>
+                        <td style={{ padding: '4px 0', textAlign: 'right', fontWeight: 600 }}>{formatPrintCurrency(base, currency, locale)}</td>
+                      </tr>
+                      {tax > 0 && (isInterState ? (
+                        <tr>
+                          <td style={{ padding: '4px 0', color: '#475569' }}>IGST ({taxRate.toFixed(2)}%):</td>
+                          <td style={{ padding: '4px 0', textAlign: 'right', fontWeight: 600 }}>{formatPrintCurrency(tax, currency, locale)}</td>
+                        </tr>
+                      ) : (
+                        <>
+                          <tr>
+                            <td style={{ padding: '4px 0', color: '#475569' }}>CGST ({halfRate.toFixed(2)}%):</td>
+                            <td style={{ padding: '4px 0', textAlign: 'right', fontWeight: 600 }}>{formatPrintCurrency(halfTax, currency, locale)}</td>
+                          </tr>
+                          <tr>
+                            <td style={{ padding: '4px 0', color: '#475569' }}>SGST ({halfRate.toFixed(2)}%):</td>
+                            <td style={{ padding: '4px 0', textAlign: 'right', fontWeight: 600 }}>{formatPrintCurrency(amount(tax - halfTax), currency, locale)}</td>
+                          </tr>
+                        </>
+                      ))}
+                      <tr>
+                        <td style={{ padding: '4px 0', color: '#0369a1', fontWeight: 700 }}>Total Tax ({taxRate.toFixed(2)}%):</td>
+                        <td style={{ padding: '4px 0', textAlign: 'right', color: '#0369a1', fontWeight: 700 }}>{formatPrintCurrency(tax, currency, locale)}</td>
+                      </tr>
+                      {cuts > 0 && (
+                        <tr>
+                          <td style={{ padding: '4px 0', color: '#475569' }}>{otherCutsLabel}:</td>
+                          <td style={{ padding: '4px 0', textAlign: 'right' }}>−{formatPrintCurrency(cuts, currency, locale)}</td>
+                        </tr>
+                      )}
+                      <tr>
+                        <td colSpan={2} style={{ borderTop: '2px solid #0284c7', paddingTop: '6px' }}></td>
+                      </tr>
+                      <tr style={{ fontSize: '14px', fontWeight: 700 }}>
+                        <td style={{ color: '#0f172a' }}>Grand Total:</td>
+                        <td style={{ textAlign: 'right', color: '#0284c7', fontSize: '15px' }}>{formatPrintCurrency(total, currency, locale)}</td>
+                      </tr>
+                    </tbody>
+                  </table>
+                  <div style={{ marginTop: '8px', padding: '7px 10px', background: '#f8fafc', borderRadius: '4px', border: '1px solid #e2e8f0', fontSize: '10px', color: '#334155' }}>
+                    <strong style={{ color: '#0369a1' }}>Amount in Words:</strong><br />
+                    <strong style={{ color: '#0f172a' }}>{amountToWords(total, currency)}</strong>
+                  </div>
+                </td>
+              </tr>
+            </tbody>
+          </table>
+
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-end', marginTop: '24px' }}>
+            <div style={{ fontSize: '10px', color: '#94a3b8' }}>This is a computer-generated invoice.</div>
+            <div style={{ textAlign: 'center', width: '230px', border: '1px solid #cbd5e1', borderRadius: '6px', padding: '10px 14px' }}>
+              <div style={{ fontSize: '11px', fontWeight: 700, color: '#0f172a', marginBottom: '34px' }}>For, {company.name}</div>
+              <div style={{ borderTop: '1px dashed #64748b', paddingTop: '4px', fontSize: '10.5px', fontWeight: 700, color: '#334155' }}>
+                {authorizedSignatory || 'Authorised Signatory & Stamp'}
+              </div>
+            </div>
+          </div>
+        </div>
       </article>
     </section>
   );
 }
 
 export function PayslipPrint({ company, slips, locale = 'en-IN', authorizedSignatory = 'Authorized Signatory' }: PayslipPrintProps): ReactNode {
-  const { rootRef, print } = usePrintRoot();
+  const noteStr = String(notes || '');
+  const isProforma = noteStr.includes('[PROFORMA INVOICE]') || String(invoiceNumber || '').trim().toUpperCase().startsWith('PI-');
+  const cleanDocNo = String(invoiceNumber || '0001').replace(/^#/, '').replace(/[^a-zA-Z0-9_-]+/g, '_');
+  const cleanCust = String(customer.name || 'Customer').trim().replace(/[^a-zA-Z0-9]+/g, '_').replace(/^_+|_+$/g, '');
+  const pdfFileName = `${isProforma ? 'Proforma_Invoice' : 'Invoice'}_${cleanDocNo}_${cleanCust}`;
+  const { rootRef, print } = usePrintRoot(pdfFileName);
   return (
     <section ref={rootRef} className="print-suite-root">
       <PrintStyles />
@@ -855,7 +1012,12 @@ export function LedgerStatementPrint({
   locale = DEFAULT_LOCALE[currency],
   authorizedSignatory = 'Authorized Signatory',
 }: LedgerStatementPrintProps): ReactNode {
-  const { rootRef, print } = usePrintRoot();
+  const noteStr = String(notes || '');
+  const isProforma = noteStr.includes('[PROFORMA INVOICE]') || String(invoiceNumber || '').trim().toUpperCase().startsWith('PI-');
+  const cleanDocNo = String(invoiceNumber || '0001').replace(/^#/, '').replace(/[^a-zA-Z0-9_-]+/g, '_');
+  const cleanCust = String(customer.name || 'Customer').trim().replace(/[^a-zA-Z0-9]+/g, '_').replace(/^_+|_+$/g, '');
+  const pdfFileName = `${isProforma ? 'Proforma_Invoice' : 'Invoice'}_${cleanDocNo}_${cleanCust}`;
+  const { rootRef, print } = usePrintRoot(pdfFileName);
   const totals = entries.reduce((result, entry) => ({
     gross: result.gross + amount(entry.grossAmount),
     base: result.base + amount(entry.baseAmount),
@@ -951,7 +1113,12 @@ export function ReturnNotePrint({
   locale = DEFAULT_LOCALE[currency],
   authorizedSignatory = 'Authorized Signatory',
 }: ReturnNotePrintProps): ReactNode {
-  const { rootRef, print } = usePrintRoot();
+  const noteStr = String(notes || '');
+  const isProforma = noteStr.includes('[PROFORMA INVOICE]') || String(invoiceNumber || '').trim().toUpperCase().startsWith('PI-');
+  const cleanDocNo = String(invoiceNumber || '0001').replace(/^#/, '').replace(/[^a-zA-Z0-9_-]+/g, '_');
+  const cleanCust = String(customer.name || 'Customer').trim().replace(/[^a-zA-Z0-9]+/g, '_').replace(/^_+|_+$/g, '');
+  const pdfFileName = `${isProforma ? 'Proforma_Invoice' : 'Invoice'}_${cleanDocNo}_${cleanCust}`;
+  const { rootRef, print } = usePrintRoot(pdfFileName);
   const isCredit = noteType === 'CREDIT';
   const title = isCredit ? 'CREDIT NOTE (SALES RETURN)' : 'DEBIT NOTE (PURCHASE RETURN)';
 
@@ -1045,7 +1212,12 @@ export function PurchaseBillPrint({
   transportMode,
   transportRef,
 }: PurchaseBillPrintProps): ReactNode {
-  const { rootRef, print } = usePrintRoot();
+  const noteStr = String(notes || '');
+  const isProforma = noteStr.includes('[PROFORMA INVOICE]') || String(invoiceNumber || '').trim().toUpperCase().startsWith('PI-');
+  const cleanDocNo = String(invoiceNumber || '0001').replace(/^#/, '').replace(/[^a-zA-Z0-9_-]+/g, '_');
+  const cleanCust = String(customer.name || 'Customer').trim().replace(/[^a-zA-Z0-9]+/g, '_').replace(/^_+|_+$/g, '');
+  const pdfFileName = `${isProforma ? 'Proforma_Invoice' : 'Invoice'}_${cleanDocNo}_${cleanCust}`;
+  const { rootRef, print } = usePrintRoot(pdfFileName);
   const base = amount(baseAmount);
   const tax = amount(taxAmount);
   const total = amount(grandTotal);
@@ -1202,7 +1374,12 @@ export function PaymentVoucherPrint({
   locale = DEFAULT_LOCALE[currency],
   authorizedSignatory = 'Authorized Signatory',
 }: PaymentVoucherPrintProps): ReactNode {
-  const { rootRef, print } = usePrintRoot();
+  const noteStr = String(notes || '');
+  const isProforma = noteStr.includes('[PROFORMA INVOICE]') || String(invoiceNumber || '').trim().toUpperCase().startsWith('PI-');
+  const cleanDocNo = String(invoiceNumber || '0001').replace(/^#/, '').replace(/[^a-zA-Z0-9_-]+/g, '_');
+  const cleanCust = String(customer.name || 'Customer').trim().replace(/[^a-zA-Z0-9]+/g, '_').replace(/^_+|_+$/g, '');
+  const pdfFileName = `${isProforma ? 'Proforma_Invoice' : 'Invoice'}_${cleanDocNo}_${cleanCust}`;
+  const { rootRef, print } = usePrintRoot(pdfFileName);
   const [copyCount, setCopyCount] = useState<1 | 2 | 3>(1);
   const allCopies = ['ORIGINAL (PARTY COPY)', 'DUPLICATE (COUNTER COPY)', 'ACCOUNTS / AUDIT COPY'];
   const copies = allCopies.slice(0, copyCount);

@@ -42,16 +42,15 @@ const groups: { title: string; modules: [ModuleKey, string, string, LucideIcon, 
     ['stock_ledger', 'Stock Movement Ledger (Lot-Wise)', 'Inward, outward and distinct lot history.', Layers3, '#0d9488'],
     ['production', 'Factory BOM & Production Orders', 'Order-wise BOM and factory production tracking.', Factory, '#10b981'],
   ] },
-  { title: '3. Banking, Capital & General Ledger', modules: [
+  { title: '3. Banking & General Ledger', modules: [
     ['payments', 'Payments & Bank Reconciliation', 'Payments, receipts, contra and UTR / cheque matching.', Landmark, '#16a34a'],
-    ['capital', 'Partner Capital, Fixed Assets & Loans', 'Record real contributions, assets and borrowing.', Coins, '#7c3aed'],
     ['ledger', 'General Ledger & Folders', 'Unified company-wide double-entry ledger.', BookOpen, '#334155'],
   ] },
   { title: '4. Reports & Governance', modules: [
     ['reports', 'P&L, Balance Sheet & Trial Balance', 'Financial statements from posted ledger entries.', FileText, '#2563eb'],
     ['tax', 'GST / HST Tax Returns & Register', 'Tax register and return preparation.', ReceiptText, '#d97706'],
     ['users', 'Users Management & RBAC (17 Permissions)', 'User roles, cost-centre lock and module permissions.', Users, '#dc2626'],
-    ['settings', 'Company Settings, Opening Balances & Audit Trail', 'Company setup, opening balance vouchers and audit history.', Settings, '#0f172a'],
+    ['settings', 'Company Settings, Capital, Assets & Audit Trail', 'Company setup, bank QR, partner capital, fixed assets & audit history.', Settings, '#0f172a'],
   ] },
 ];
 const allModules = groups.flatMap((group) => group.modules);
@@ -426,7 +425,7 @@ export default function App() {
           {company.cost_centres.map((centre) => <option key={centre.id} value={centre.code}>{centre.name} ({centre.code})</option>)}
         </select>{isStaff && <span className="lock-tag">LOCKED</span>}</label>
         {canAccessModule(user, company, 'approvals') && (
-          <button className="top-icon" onClick={() => setModule('approvals')} title="Pending approvals"><Bell size={17} />{drafts.length > 0 && <span className="notification">{drafts.length}</span>}</button>
+          <button className="top-icon" onClick={() => setModule('approvals')} title="Pending approvals"><Bell size={17} />{(() => { const n = drafts.filter((d) => d.metadata?.doc_type !== 'PROFORMA' && !String(d.narration || '').includes('[PROFORMA INVOICE]')).length; return n > 0 ? <span className="notification">{n}</span> : null; })()}</button>
         )}
         <span className="company-pill"><Building2 size={15} />{company.name}<kbd>Esc</kbd></span>
         <div className="profile-wrap">
@@ -556,7 +555,8 @@ export default function App() {
                 <div className="module-grid">
                   {group.modules.map(([key, title, description, Icon, accent]) => {
                     const index = visibleModules.findIndex(([candidate]) => candidate === key);
-                    const badgeCount = key === 'approvals' && drafts.length > 0 ? drafts.length : undefined;
+                    const approvalCount = drafts.filter((d) => d.metadata?.doc_type !== 'PROFORMA' && !String(d.narration || '').includes('[PROFORMA INVOICE]')).length;
+                    const badgeCount = key === 'approvals' && approvalCount > 0 ? approvalCount : undefined;
                     return (
                       <button
                         key={key}
@@ -1067,12 +1067,30 @@ function Workspace(props: {
                   </tbody>
                 </table>
               </div>
-            ) : (
-              <div style={{ border: '1px solid #e2e8f0', background: '#f8fafc', borderRadius: 8, padding: 12, marginBottom: 14, fontSize: 13 }}>
-                <div><b>Narration:</b> {viewDraft.narration || '—'}</div>
-                <div style={{ color: '#64748b', marginTop: 6 }}>No field-level edit diff recorded (new draft or saved before diff tracking).</div>
+            ) : null}
+            <div style={{ border: '1px solid #e2e8f0', background: '#f8fafc', borderRadius: 8, padding: 12, marginBottom: 14, fontSize: 13 }}>
+              <div style={{ marginBottom: 6 }}><b>Narration:</b> {viewDraft.narration || '—'}</div>
+              <div style={{ display: 'flex', gap: 16, flexWrap: 'wrap', marginBottom: 8, color: '#334155' }}>
+                <span><b>Base:</b> {formatter(props.company.currency).format(Number(viewDraft.base || viewDraft.metadata?.base_amount || 0))}</span>
+                <span><b>Tax:</b> {formatter(props.company.currency).format(Number(viewDraft.tax || viewDraft.metadata?.tax_amount || 0))}</span>
+                <span><b>Total:</b> {formatter(props.company.currency).format(Number(viewDraft.gross || 0))}</span>
               </div>
-            )}
+              {Array.isArray(viewDraft.metadata?.line_items) && viewDraft.metadata.line_items.length > 0 && (
+                <table style={{ width: '100%', fontSize: 12, borderCollapse: 'collapse', marginTop: 6, background: '#fff', borderRadius: 6, overflow: 'hidden' }}>
+                  <thead><tr style={{ background: '#f1f5f9', textAlign: 'left' }}><th style={{ padding: '6px 8px' }}>Item</th><th style={{ padding: '6px 8px', textAlign: 'right' }}>Qty</th><th style={{ padding: '6px 8px', textAlign: 'right' }}>Rate</th><th style={{ padding: '6px 8px', textAlign: 'right' }}>Amount</th></tr></thead>
+                  <tbody>
+                    {viewDraft.metadata.line_items.map((it: any, idx: number) => (
+                      <tr key={idx} style={{ borderTop: '1px solid #e2e8f0' }}>
+                        <td style={{ padding: '6px 8px' }}>{it.item_name || it.name || '—'}</td>
+                        <td style={{ padding: '6px 8px', textAlign: 'right' }}>{it.quantity || '—'} {it.unit || ''}</td>
+                        <td style={{ padding: '6px 8px', textAlign: 'right' }}>{formatter(props.company.currency).format(Number(it.unit_price || 0))}</td>
+                        <td style={{ padding: '6px 8px', textAlign: 'right', fontWeight: 600 }}>{formatter(props.company.currency).format(Number(it.line_total || 0))}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              )}
+            </div>
             <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
               <button className="button small-button" onClick={() => setViewDraft(null)}>Close</button>
               <button className="button danger small-button" disabled={busy || activeRole === 'STAFF'} onClick={() => { const id = viewDraft.id; setViewDraft(null); void reject(id); }}>Reject</button>
@@ -1081,9 +1099,9 @@ function Workspace(props: {
           </div>
         </div>
       )}
-      {props.module === 'approvals' && <section className="panel"><div className="panel-heading"><div><h3>Pending Maker-Checker Drafts</h3><p>Draft vouchers do not affect account balances until approved.</p></div><span className="count-chip">{props.drafts.length} pending</span></div>
-        {props.drafts.length === 0 ? <EmptyState text="No pending drafts are available." /> : <div className="table-scroll"><table><thead><tr><th>Temporary No.</th><th>Date</th><th>Type</th><th>Cost Centre</th><th>Amount</th><th>Narration</th><th>Action</th></tr></thead><tbody>{props.drafts.map((voucher) => <tr key={voucher.id}><td className="mono">{voucher.number}</td><td>{voucher.date}</td><td>{voucher.type}</td><td>{voucher.cost_centre}</td><td>{formatter(props.company.currency).format(Number(voucher.gross || 0))}</td><td>{voucher.narration}</td><td><div className="button-row"><button className="button small-button" style={{ borderColor: '#dc2626', color: '#dc2626', background: '#fef2f2' }} onClick={() => setViewDraft(voucher)}>View Changes</button><button className="button primary small-button" disabled={busy || activeRole === 'STAFF'} onClick={() => void approve(voucher.id)}>Approve &amp; Post</button><button className="button danger small-button" disabled={busy || activeRole === 'STAFF'} onClick={() => void reject(voucher.id)}>Reject</button></div></td></tr>)}</tbody></table></div>}
-      </section>}
+      {props.module === 'approvals' && (() => { const approvalDrafts = props.drafts.filter((d) => d.metadata?.doc_type !== 'PROFORMA' && d.metadata?.doc_type !== 'CHALLAN' && !String(d.narration || '').includes('[PROFORMA INVOICE]') && !String(d.narration || '').includes('[DELIVERY CHALLAN]')); return <section className="panel"><div className="panel-heading"><div><h3>Pending Maker-Checker Drafts</h3><p>Draft vouchers do not affect account balances until approved. (Proforma Estimates & Delivery Challans are excluded.)</p></div><span className="count-chip">{approvalDrafts.length} pending</span></div>
+        {approvalDrafts.length === 0 ? <EmptyState text="No pending drafts are available." /> : <div className="table-scroll"><table><thead><tr><th>Temporary No.</th><th>Date</th><th>Type</th><th>Cost Centre</th><th>Amount</th><th>Narration</th><th>Action</th></tr></thead><tbody>{approvalDrafts.map((voucher) => <tr key={voucher.id}><td className="mono">{voucher.number}</td><td>{voucher.date}</td><td>{voucher.type}</td><td>{voucher.cost_centre}</td><td>{formatter(props.company.currency).format(Number(voucher.gross || 0))}</td><td>{voucher.narration}</td><td><div className="button-row"><button className="button small-button" style={{ borderColor: '#dc2626', color: '#dc2626', background: '#fef2f2' }} onClick={() => setViewDraft(voucher)}>View Changes</button><button className="button primary small-button" disabled={busy || activeRole === 'STAFF'} onClick={() => void approve(voucher.id)}>Approve &amp; Post</button><button className="button danger small-button" disabled={busy || activeRole === 'STAFF'} onClick={() => void reject(voucher.id)}>Reject</button></div></td></tr>)}</tbody></table></div>}
+      </section>; })()}
       {props.module === 'capital' && <OpeningForm company={props.company} costCentres={props.costCentres} costCentre={props.costCentre} staffLocked={props.staffLocked} onCostCentre={props.onCostCentre} onMessage={props.onMessage} onRefresh={props.onRefresh} />}
       {props.module === 'ledger' && <LedgerPanel company={props.company} costCentre={props.costCentre} onMessage={props.onMessage} />}
       {props.module === 'petty_cash' && <TreasuryPayrollPanel company={props.company} costCentres={props.costCentres} costCentre={props.costCentre} staffLocked={props.staffLocked} onCostCentre={props.onCostCentre} onMessage={props.onMessage} onRefresh={props.onRefresh} canPay={['ADMIN', 'OWNER', 'ACCOUNTANT', 'CA'].includes(props.company.role || '')} />}
@@ -1093,7 +1111,7 @@ function Workspace(props: {
       {props.module === 'payments' && <PaymentsPanel company={props.company} costCentres={props.costCentres} costCentre={props.costCentre} staffLocked={props.staffLocked} onCostCentre={props.onCostCentre} onMessage={props.onMessage} onRefresh={props.onRefresh} />}
       {(props.module === 'stock' || props.module === 'stock_ledger' || props.module === 'production') && <InventoryPanel module={props.module} company={props.company} costCentres={props.costCentres} costCentre={props.costCentre} staffLocked={props.staffLocked} onCostCentre={props.onCostCentre} onMessage={props.onMessage} onRefresh={props.onRefresh} />}
       {props.module === 'users' && <OperationsUserAccessPanel company={props.company} currentUserId={props.user.id} onMessage={props.onMessage} onRefreshCompanies={props.onRefreshCompanies} />}
-      {props.module === 'settings' && <CompanyGovernancePanel company={props.company} onMessage={props.onMessage} refreshTrigger={props.vouchers.length} onRefreshCompany={props.onRefresh} />}
+      {props.module === 'settings' && <SettingsCapitalMergedWorkspace company={props.company} costCentres={props.costCentres} costCentre={props.costCentre} staffLocked={props.staffLocked} onCostCentre={props.onCostCentre} onMessage={props.onMessage} onRefresh={props.onRefresh} refreshTrigger={props.vouchers.length} />}
       {props.module === 'reports' && <ReportPanel company={props.company} costCentre={props.costCentre} module="reports" />}
       {props.module === 'tax' && <TaxCompliancePanel company={props.company} costCentre={props.costCentre} />}
       {(props.module === 'customers' || props.module === 'suppliers') && <DirectoryPanel title={heading} company={props.company} module={props.module} onMessage={props.onMessage} />}
@@ -1104,6 +1122,57 @@ function Workspace(props: {
       )}
     </section>
   </main>;
+}
+
+function SettingsCapitalMergedWorkspace(props: {
+  company: CompanyDetails;
+  costCentres: CompanyDetails['cost_centres'];
+  costCentre: string;
+  staffLocked: boolean;
+  onCostCentre: (value: string) => void;
+  onMessage: (value: string) => void;
+  onRefresh: () => Promise<void>;
+  refreshTrigger: number;
+}) {
+  const [tab, setTab] = useState<'capital' | 'settings'>('capital');
+  return (
+    <div style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
+      <div style={{ display: 'flex', gap: '10px', flexWrap: 'wrap' }}>
+        <button
+          type="button"
+          className={tab === 'capital' ? 'button primary' : 'button secondary'}
+          onClick={() => setTab('capital')}
+        >
+          Partners Capital, Fixed Assets &amp; Loans
+        </button>
+        <button
+          type="button"
+          className={tab === 'settings' ? 'button primary' : 'button secondary'}
+          onClick={() => setTab('settings')}
+        >
+          Bank Settings
+        </button>
+      </div>
+      {tab === 'settings' ? (
+        <CompanyGovernancePanel
+          company={props.company}
+          onMessage={props.onMessage}
+          refreshTrigger={props.refreshTrigger}
+          onRefreshCompany={props.onRefresh}
+        />
+      ) : (
+        <OpeningForm
+          company={props.company}
+          costCentres={props.costCentres}
+          costCentre={props.costCentre}
+          staffLocked={props.staffLocked}
+          onCostCentre={props.onCostCentre}
+          onMessage={props.onMessage}
+          onRefresh={props.onRefresh}
+        />
+      )}
+    </div>
+  );
 }
 
 const defaultDialCode = (company: Pick<CompanyDetails, 'country' | 'currency'>) => {
@@ -1347,7 +1416,7 @@ function OpeningForm(props: {
   staffLocked: boolean; onCostCentre: (value: string) => void; onMessage: (value: string) => void;
   onRefresh: () => Promise<void>;
 }) {
-  const [entryKind, setEntryKind] = useState<'contribution' | 'asset' | 'opening'>('contribution');
+  const [entryKind, setEntryKind] = useState<'contribution' | 'asset' | 'opening' | null>(null);
   const [amount, setAmount] = useState('');
   const [bankCode, setBankCode] = useState('1000');
   const [capitalCode, setCapitalCode] = useState('3000');
@@ -1410,8 +1479,20 @@ function OpeningForm(props: {
   const equityAccounts = accounts.filter((account) => account.account_type === 'EQUITY');
   const assetAccounts = accounts.filter((account) => account.account_type === 'ASSET');
   const openingOffsetAccounts = accounts.filter((account) => ['ASSET', 'LIABILITY', 'EQUITY'].includes(account.account_type));
+  const [liveKpis, setLiveKpis] = useState({ netProfit: 0, loansPayable: 0 });
   const refreshRegister = async () => {
-    setRegister(await request<typeof register>(`/companies/${props.company.id}/capital-register/`));
+    const [reg, rep] = await Promise.all([
+      request<typeof register>(`/companies/${props.company.id}/capital-register/`),
+      request<{ profit_and_loss?: { net_profit?: string }; trial_balance?: { code: string; balance: string }[] }>(
+        `/companies/${props.company.id}/reports/?view=reports`,
+      ).catch(() => null),
+    ]);
+    setRegister(reg);
+    if (rep) {
+      const np = Number(rep.profit_and_loss?.net_profit || 0);
+      const loanRow = (rep.trial_balance || []).find((r) => r.code === '2000');
+      setLiveKpis({ netProfit: np, loansPayable: Math.abs(Number(loanRow?.balance || 0)) });
+    }
   };
   useEffect(() => {
     void refreshRegister().catch((error: unknown) => props.onMessage(error instanceof Error ? error.message : 'Could not load the capital register.'));
@@ -1508,12 +1589,43 @@ function OpeningForm(props: {
       setSaving(false);
     }
   };
-  return <section className="panel"><div className="panel-heading"><div><p className="eyebrow">ZERO-BALANCE START</p><h3>Partner capital, fixed assets, loans &amp; opening balances</h3><p>Enter verified balances. Admin entries post immediately; other permitted roles submit balanced drafts for approval.</p></div><div className="balance-start">{formatter(props.company.currency).format(0)}<small>New company opening amount</small></div></div>
-    <div className="capital-entry-tabs" role="tablist" aria-label="Capital register entry type">
-      <button type="button" className={entryKind === 'contribution' ? 'active' : ''} onClick={() => setEntryKind('contribution')}>Partner Contribution</button>
-      <button type="button" className={entryKind === 'asset' ? 'active' : ''} onClick={() => setEntryKind('asset')}>Fixed Asset</button>
-      <button type="button" className={entryKind === 'opening' ? 'active' : ''} onClick={() => setEntryKind('opening')}>Loans &amp; Opening Balances</button>
+  const totalCapital = register.contributions
+    .filter((c) => c.status === 'POSTED')
+    .reduce((sum, c) => sum + Number(c.amount || 0), 0);
+  const totalAssets = register.assets
+    .filter((a) => a.status === 'POSTED')
+    .reduce((sum, a) => sum + Number(a.purchase_value || 0), 0);
+  const totalShare = register.contributions
+    .filter((c) => c.status === 'POSTED')
+    .reduce((sum, c) => sum + Number(c.share_percentage || 0), 0);
+  const moneyFmt = formatter(props.company.currency);
+
+  return <section className="panel">
+    <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(210px, 1fr))', gap: '12px', marginBottom: '18px' }}>
+      <div style={{ background: '#ffffff', border: '1px solid #cbd5e1', borderRadius: '10px', padding: '14px 16px' }}>
+        <div style={{ fontSize: '11px', fontWeight: 700, color: '#64748b', letterSpacing: '0.04em' }}>TOTAL PARTNERS CAPITAL + ASSETS</div>
+        <div style={{ fontSize: '21px', fontWeight: 800, color: '#0f172a', marginTop: '4px' }}>{moneyFmt.format(totalCapital + totalAssets)}</div>
+      </div>
+      <div style={{ background: '#ffffff', border: '1px solid #cbd5e1', borderRadius: '10px', padding: '14px 16px' }}>
+        <div style={{ fontSize: '11px', fontWeight: 700, color: '#64748b', letterSpacing: '0.04em' }}>TOTAL SHARE ALLOCATED</div>
+        <div style={{ fontSize: '21px', fontWeight: 800, color: '#16a34a', marginTop: '4px' }}>{totalShare.toFixed(2)}%</div>
+      </div>
+      <div style={{ background: '#ffffff', border: '1px solid #cbd5e1', borderRadius: '10px', padding: '14px 16px' }}>
+        <div style={{ fontSize: '11px', fontWeight: 700, color: '#64748b', letterSpacing: '0.04em' }}>LIVE COMPANY NET PROFIT / LOSS</div>
+        <div style={{ fontSize: '21px', fontWeight: 800, color: liveKpis.netProfit >= 0 ? '#16a34a' : '#dc2626', marginTop: '4px' }}>{moneyFmt.format(liveKpis.netProfit)}</div>
+      </div>
+      <div style={{ background: '#ffffff', border: '1px solid #cbd5e1', borderRadius: '10px', padding: '14px 16px' }}>
+        <div style={{ fontSize: '11px', fontWeight: 700, color: '#64748b', letterSpacing: '0.04em' }}>OUTSTANDING LOANS / BORROWINGS</div>
+        <div style={{ fontSize: '21px', fontWeight: 800, color: '#7c3aed', marginTop: '4px' }}>{moneyFmt.format(liveKpis.loansPayable)}</div>
+      </div>
     </div>
+    <div className="panel-heading"><div><p className="eyebrow">ZERO-BALANCE START</p><h3>Partner capital, fixed assets, loans &amp; opening balances</h3><p>Enter verified balances. Admin entries post immediately; other permitted roles submit balanced drafts for approval.</p></div><div className="balance-start">{formatter(props.company.currency).format(0)}<small>New company opening amount</small></div></div>
+    <div className="capital-entry-tabs" role="tablist" aria-label="Capital register entry type">
+      <button type="button" className={entryKind === 'contribution' ? 'active' : ''} onClick={() => setEntryKind((c) => (c === 'contribution' ? null : 'contribution'))}>+ Partner Contribution</button>
+      <button type="button" className={entryKind === 'asset' ? 'active' : ''} onClick={() => setEntryKind((c) => (c === 'asset' ? null : 'asset'))}>+ Fixed Asset</button>
+      <button type="button" className={entryKind === 'opening' ? 'active' : ''} onClick={() => setEntryKind((c) => (c === 'opening' ? null : 'opening'))}>+ Loans &amp; Opening Balances</button>
+    </div>
+    {entryKind !== null && (
     <form className="form-grid" onSubmit={(event) => void post(event)}>
       {entryKind === 'contribution' && <>
         <label>Partner Name<input required value={partnerName} onChange={(event) => setPartnerName(event.target.value)} placeholder="e.g. Manish Patel" /></label>
@@ -1564,8 +1676,9 @@ function OpeningForm(props: {
       <label>Voucher Date<input type="date" required value={date} onChange={(event) => setDate(event.target.value)} /></label>
       <label>Narration<input required value={description} onChange={(event) => setDescription(event.target.value)} placeholder="Describe the verified source document" /></label>
       <label>Cost Centre<select disabled={props.staffLocked} value={props.staffLocked ? props.company.default_cost_centre || '' : props.costCentre === 'ALL' ? 'HO' : props.costCentre} onChange={(event) => props.onCostCentre(event.target.value)}>{props.costCentres.map((centre) => <option key={centre.code} value={centre.code}>{centre.name} ({centre.code})</option>)}</select></label>
-      <div className="form-actions"><span className="muted">Balanced double-entry posting · new companies remain at zero until verified entries are submitted.</span><button className="button primary" disabled={saving}>{saving ? 'Saving…' : props.company.role === 'ADMIN' ? 'Post Entry' : 'Submit Draft'}</button></div>
+      <div className="form-actions"><span className="muted">Balanced double-entry posting · new companies remain at zero until verified entries are submitted.</span><span className="button-row"><button type="button" className="button secondary" onClick={() => setEntryKind(null)}>Close</button><button className="button primary" disabled={saving}>{saving ? 'Saving…' : props.company.role === 'ADMIN' ? 'Post Entry' : 'Submit Draft'}</button></span></div>
     </form>
+    )}
     <div className="register-tables">
       <div><h4>Partner Capital Contributions</h4>{register.contributions.length === 0 ? <p className="muted">No contributions recorded.</p> : <div className="table-scroll"><table><thead><tr><th>Partner</th><th>Share</th><th>Amount</th><th>Date</th><th>Voucher</th><th>Status</th>{isAdmin && <th>Action</th>}</tr></thead><tbody>{register.contributions.map((row) => <tr key={row.id}><td>{row.partner_name}</td><td>{row.share_percentage}%</td><td><strong>{formatter(props.company.currency).format(Number(row.amount))}</strong></td><td>{row.voucher_date}</td><td className="mono">{row.voucher}</td><td><span className={`status ${row.status.toLowerCase()}`}>{row.status}</span></td>{isAdmin && <td><button type="button" className="button secondary small-button" disabled={row.status === 'REJECTED'} onClick={() => { setEditError(''); setEditEntry({ kind: 'contribution', id: row.id, voucher: row.voucher, name: row.partner_name, rate: row.share_percentage, amount: row.amount, voucher_date: row.voucher_date, narration: row.narration || '' }); }}>Edit</button></td>}</tr>)}</tbody></table></div>}</div>
       <div><h4>Fixed Assets Register</h4>{register.assets.length === 0 ? <p className="muted">No fixed assets recorded.</p> : <div className="table-scroll"><table><thead><tr><th>Asset</th><th>Category</th><th>Qty &amp; Rate</th><th>Value</th><th>Source / Mode</th><th>Vendor / Bill #</th><th>Depreciation</th><th>Cost Centre</th><th>Voucher</th><th>Status</th>{isAdmin && <th>Action</th>}</tr></thead><tbody>{register.assets.map((asset) => {

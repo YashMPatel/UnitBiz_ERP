@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import type { FormEvent } from 'react';
 import {
-  AlertTriangle, CheckCircle2, Edit2, Eye, Factory, Layers, Plus, RefreshCw, Trash2, X,
+  AlertTriangle, CheckCircle2, Edit2, Eye, Factory, Layers, Plus, Printer, RefreshCw, Trash2, X,
 } from 'lucide-react';
 import { request } from './api';
 import type { CompanyDetails, StockItemRecord } from './types';
@@ -124,7 +124,7 @@ export function ProductionPanel(props: {
   const roleUpper = String(props.company.role || '').trim().toUpperCase();
   const canApprove = ['ADMIN', 'OWNER', 'ACCOUNTANT', 'CA', 'MANAGER', 'GM', 'CEO'].includes(roleUpper);
 
-  const [subTab, setSubTab] = useState<'orders' | 'boms' | 'requests' | 'jobwork'>('boms');
+  const [subTab, setSubTab] = useState<'orders' | 'boms' | 'requests' | 'jobwork' | 'dispatch'>('boms');
   const [items, setItems] = useState<StockItemRecord[]>([]);
   const [lots, setLots] = useState<LotRecord[]>([]);
   const [boms, setBoms] = useState<BomRecord[]>([]);
@@ -168,25 +168,72 @@ export function ProductionPanel(props: {
   const [orderRemarks, setOrderRemarks] = useState('');
   const [picked, setPicked] = useState<Record<number, string>>({});
   const [viewOrder, setViewOrder] = useState<ProductionOrderRecord | null>(null);
+  const [dispatches, setDispatches] = useState<any[]>([]);
+  const [dispatchRefs, setDispatchRefs] = useState<Record<number, string>>({});
 
   const fetchData = async () => {
     setLoading(true);
     setError('');
     try {
-      const [itemRows, lotRows, bomRows, orderRows] = await Promise.all([
+      const [itemRows, lotRows, bomRows, orderRows, vRows, partyRows] = await Promise.all([
         request<StockItemRecord[]>(`/companies/${props.company.id}/items/`),
         request<LotRecord[]>(`/companies/${props.company.id}/lots/`),
         request<BomRecord[]>(`/companies/${props.company.id}/boms/`),
         request<ProductionOrderRecord[]>(`/companies/${props.company.id}/production-orders/`),
+        request<any[]>(`/companies/${props.company.id}/vouchers/`).catch(() => []),
+        request<any[]>(`/companies/${props.company.id}/parties/`).catch(() => []),
       ]);
+      const partyMap = Object.fromEntries((partyRows || []).map((pt: any) => [String(pt.id), pt.name]));
       setItems(itemRows);
       setLots(lotRows);
       setBoms(bomRows);
       setOrders(orderRows);
+      setDispatches(
+        (vRows || [])
+          .filter((v: any) => {
+            const vType = String(v.type || v.voucher_type || '').toUpperCase();
+            const docType = String(v.metadata?.doc_type || '').toUpperCase();
+            const narr = String(v.narration || '').toUpperCase();
+            return (vType === 'SAL' || vType === 'SALES' || !vType) &&
+              (docType === 'CHALLAN' || narr.includes('[FACTORY DISPATCH]') || narr.includes('[DELIVERY CHALLAN]'));
+          })
+          .map((v: any) => ({ ...v, _partyName: partyMap[String(v.party_id || '')] || v.metadata?.party_name || '—' }))
+      );
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : 'Could not load manufacturing data.');
     } finally {
       setLoading(false);
+    }
+  };
+
+  const submitFactoryDispatch = async (v: any) => {
+    const lrText = (dispatchRefs[v.id] ?? String(v.metadata?.transport_ref || '')).trim();
+    if (!lrText) {
+      props.onMessage('Please enter LR No. / Tempo / Vehicle details before submitting.');
+      return;
+    }
+    try {
+      await request(`/vouchers/${v.id}/`, {
+        method: 'PATCH',
+        body: JSON.stringify({
+          date: v.date,
+          lines: v.lines || [],
+          narration: String(v.narration || '').includes('[DISPATCHED]')
+            ? v.narration
+            : `${v.narration || '[FACTORY DISPATCH]'} [DISPATCHED: ${lrText}]`,
+          metadata: {
+            ...(v.metadata || {}),
+            doc_type: 'CHALLAN',
+            transport_ref: lrText,
+            dispatch_status: 'DISPATCHED',
+            dispatched_from: 'FACTORY',
+          },
+        }),
+      });
+      props.onMessage(`Dispatch updated for ${v.number} (${lrText}). Ready for Sales Tax Invoice.`);
+      await Promise.all([fetchData(), props.onRefresh()]);
+    } catch (reason) {
+      props.onMessage(reason instanceof Error ? reason.message : 'Could not update dispatch details.');
     }
   };
 
@@ -278,6 +325,198 @@ export function ProductionPanel(props: {
         : [{ item_id: '', quantity: '1', wastage_percent: '0' }],
     );
     setShowBomModal(true);
+  };
+
+  const openPrintWindow = (title: string, bodyHtml: string) => {
+    const win = window.open('', '_blank', 'width=900,height=700');
+    if (!win) {
+      setError('Please allow pop-ups to print or save as PDF.');
+      return;
+    }
+    win.document.write(`<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <title>${title}</title>
+  <style>
+    @page { size: A4; margin: 14mm; }
+    html, body { height: 100%; }
+    body { font-family: Arial, sans-serif; color: #0f172a; margin: 0; font-size: 12.5px; min-height: 268mm; display: flex; flex-direction: column; }
+    .page-body { flex: 1; }
+    .hdr { display: flex; justify-content: space-between; align-items: flex-start; border-bottom: 2px solid #0f172a; padding-bottom: 10px; margin-bottom: 14px; }
+    .hdr h1 { margin: 0; font-size: 18px; }
+    .hdr .sub { font-size: 11px; color: #475569; margin-top: 2px; }
+    .badge { display: inline-block; padding: 3px 9px; border: 1px solid #0f172a; border-radius: 4px; font-weight: 700; font-size: 11px; }
+    .grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 8px; margin-bottom: 14px; }
+    .card { border: 1px solid #cbd5e1; border-radius: 6px; padding: 8px 10px; background: #f8fafc; }
+    .card .lbl { font-size: 10px; text-transform: uppercase; color: #64748b; font-weight: 700; }
+    .card .val { font-size: 13px; font-weight: 700; margin-top: 2px; }
+    table { width: 100%; border-collapse: collapse; margin-bottom: 14px; }
+    th, td { border: 1px solid #cbd5e1; padding: 6px 8px; text-align: left; }
+    th { background: #f1f5f9; font-size: 11px; text-transform: uppercase; }
+    .num { text-align: right; }
+    .sum-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 8px; margin-bottom: 14px; }
+    .total-box { border: 2px solid #0f172a; border-radius: 6px; padding: 8px 12px; display: flex; justify-content: space-between; font-size: 14px; font-weight: 800; background: #f8fafc; }
+    .remarks { border: 1px solid #cbd5e1; border-radius: 6px; padding: 8px 10px; margin-bottom: 18px; background: #fffbeb; }
+    .signs { display: grid; grid-template-columns: repeat(3, 1fr); gap: 24px; margin-top: auto; padding-top: 30px; padding-bottom: 6px; text-align: center; }
+    .sign-line { border-top: 1px solid #0f172a; padding-top: 5px; font-size: 11px; font-weight: 700; }
+  </style>
+</head>
+<body>
+  <div class="page-body">${bodyHtml}</div>
+  <script>window.onload = function() { window.print(); };</script>
+</body>
+</html>`);
+    win.document.close();
+  };
+
+  const printBomJobCard = (bom: any) => {
+    const rawLines = bom.lines || [];
+    let totalInputQty = 0;
+    let totalRawCost = 0;
+    const linesHtml = rawLines.map((ln: any, idx: number) => {
+      const qty = Number(ln.quantity || 0);
+      const itemObj = items.find((it) => String(it.id) === String(ln.item || ln.item_id));
+      const rate = Number(ln.unit_cost || ln.rate || itemObj?.purchase_rate || 0);
+      const amt = qty * rate;
+      totalInputQty += qty;
+      totalRawCost += amt;
+      const sku = ln.item_sku || ln.sku || itemObj?.sku || '';
+      const name = ln.item_name || itemObj?.name || '';
+      const unit = ln.unit || itemObj?.unit || '';
+      return `
+      <tr>
+        <td>${idx + 1}</td>
+        <td>${sku ? sku + ' · ' : ''}${name}</td>
+        <td class="num">${qty.toFixed(3)} ${unit}</td>
+        <td class="num">${Number(ln.wastage_percent || 0)}%</td>
+        <td class="num">${fmt.format(rate)}</td>
+        <td class="num">${fmt.format(amt)}</td>
+      </tr>`;
+    }).join('');
+
+    const outQty = Number(bom.output_quantity || 1);
+    const outUnit = bom.output_unit || 'Unit';
+    const wastePct = Number(rawLines[0]?.wastage_percent || bom.wastage_percent || 0);
+    const wasteQty = (totalInputQty * wastePct) / 100;
+    const netFinishWt = Math.max(0, totalInputQty - wasteQty);
+    const laborPerUnit = Number(bom.labor_cost_per_unit ?? bom.labor_cost ?? 0);
+    const overheadPerUnit = Number(bom.overhead_cost_per_unit ?? bom.overhead_cost ?? 0);
+    const matCostPerUnit = outQty > 0 ? totalRawCost / outQty : 0;
+    const expPerUnit = laborPerUnit + overheadPerUnit;
+    const finalUnitCostPerUnit = matCostPerUnit + expPerUnit;
+
+    const rawNote = String(bom.notes || '').trim();
+    const cleanNote = rawNote.toLowerCase().includes('copied from tallybiz') ? '' : rawNote;
+
+    const html = `
+      <div class="hdr">
+        <div>
+          <h1>${props.company.name}</h1>
+          <div class="sub">BILL OF MATERIALS (BOM SHEET) · STANDARD JOB CARD</div>
+        </div>
+        <div class="badge">${bom.code}</div>
+      </div>
+      <div class="grid">
+        <div class="card"><div class="lbl">Recipe / BOM Name</div><div class="val">${bom.name}</div></div>
+        <div class="card"><div class="lbl">Finished Product</div><div class="val">${bom.output_item_name || bom.output_item || ''}</div></div>
+        <div class="card"><div class="lbl">Standard Output Qty</div><div class="val">${outQty} ${outUnit}</div></div>
+        <div class="card"><div class="lbl">Cost Centre</div><div class="val">FACTORY</div></div>
+      </div>
+      <div style="font-size:11px;font-weight:700;text-transform:uppercase;color:#334155;margin-bottom:4px;">1. Raw Material Mix</div>
+      <table>
+        <thead>
+          <tr>
+            <th style="width:28px">#</th>
+            <th>Raw Material / Utility</th>
+            <th class="num">Qty</th>
+            <th class="num">Waste %</th>
+            <th class="num">Rate (₹)</th>
+            <th class="num">Amount (₹)</th>
+          </tr>
+        </thead>
+        <tbody>
+          ${linesHtml || '<tr><td colspan="6">No material lines</td></tr>'}
+          <tr style="font-weight:700;background:#f8fafc;">
+            <td colspan="2">Total Raw Input</td>
+            <td class="num">${totalInputQty.toFixed(2)}</td>
+            <td class="num">—</td>
+            <td class="num">—</td>
+            <td class="num">${fmt.format(totalRawCost)}</td>
+          </tr>
+        </tbody>
+      </table>
+      <div class="sum-grid">
+        <div class="card">
+          <div class="lbl" style="margin-bottom:6px;">2. Process Waste &amp; Finish Output</div>
+          <div style="display:flex;justify-content:space-between;margin-bottom:4px;"><span>Waste (${wastePct}%):</span><strong style="color:#dc2626">-${wasteQty.toFixed(3)}</strong></div>
+          <div style="display:flex;justify-content:space-between;margin-bottom:4px;"><span>Net Finish Weight:</span><strong>${netFinishWt.toFixed(3)}</strong></div>
+          <div style="display:flex;justify-content:space-between;margin-bottom:4px;"><span>Output Qty:</span><strong>${outQty} ${outUnit}</strong></div>
+          <div style="display:flex;justify-content:space-between;"><span>Weight per 1 ${outUnit}:</span><strong>${outQty > 0 ? ((netFinishWt / outQty) * 1000).toFixed(1) + ' gm' : '—'}</strong></div>
+        </div>
+        <div class="card">
+          <div class="lbl" style="margin-bottom:6px;">3. Labour, Expense &amp; Costing (/ ${outUnit})</div>
+          <div style="display:flex;justify-content:space-between;margin-bottom:4px;"><span>Labour Work / ${outUnit}:</span><strong>${fmt.format(laborPerUnit)}</strong></div>
+          <div style="display:flex;justify-content:space-between;margin-bottom:4px;"><span>Factory Expense / ${outUnit}:</span><strong>${fmt.format(overheadPerUnit)}</strong></div>
+          <div style="display:flex;justify-content:space-between;margin-bottom:4px;"><span>Cost of Material / ${outUnit}:</span><strong>${fmt.format(matCostPerUnit)}</strong></div>
+          <div style="display:flex;justify-content:space-between;"><span>Total Expense / ${outUnit}:</span><strong>${fmt.format(expPerUnit)}</strong></div>
+        </div>
+      </div>
+      <div class="total-box">
+        <span>Final Unit Cost (Per ${outUnit})</span>
+        <span>${fmt.format(finalUnitCostPerUnit)} / ${outUnit}</span>
+      </div>
+      ${cleanNote ? `<div class="remarks" style="margin-top:12px;"><strong>Notes / Instructions:</strong> ${cleanNote}</div>` : ''}
+    `;
+    const preparedName = bom.created_by_name || bom.created_by_username || bom.prepared_by || 'Factory Staff';
+    const docLink = window.location.href;
+    const signsHtml = `<div class="signs" style="margin-top:auto;padding-top:20px;"><div><div style="font-weight:600;margin-bottom:6px;font-size:11px;color:#0f172a;min-height:15px;">${preparedName}</div><div class="sign-line">Prepared By</div></div><div><div style="min-height:15px;margin-bottom:6px;"></div><div class="sign-line">Production Manager</div></div><div><div style="min-height:15px;margin-bottom:6px;"></div><div class="sign-line">Approved By</div></div></div>`;
+    openPrintWindow(`BOM-${bom.code}`, html + '</div>' + signsHtml + '<div>');
+  };
+
+  const printBatchJobCard = (order: any) => {
+    const consHtml = (order.consumptions || []).map((c: any, idx: number) => `
+      <tr>
+        <td>${idx + 1}</td>
+        <td>${c.sku} · ${c.item_name}</td>
+        <td>${c.lot_number}</td>
+        <td class="num">${c.quantity} ${c.unit}</td>
+        <td class="num">${c.rate}</td>
+        <td class="num">${fmt.format(Number(c.amount || 0))}</td>
+      </tr>`).join('');
+    const html = `
+      <div class="hdr">
+        <div>
+          <h1>${props.company.name}</h1>
+          <div class="sub">PRODUCTION BATCH JOB CARD (FACTORY COST CENTRE)</div>
+        </div>
+        <div class="badge">${order.order_number} · ${order.status}</div>
+      </div>
+      <div class="grid">
+        <div class="card"><div class="lbl">BOM Recipe</div><div class="val">${order.bom}</div></div>
+        <div class="card"><div class="lbl">Posting Date</div><div class="val">${order.posting_date}</div></div>
+        <div class="card"><div class="lbl">Finished Item</div><div class="val">${order.output_item}</div></div>
+        <div class="card"><div class="lbl">New Batch Lot #</div><div class="val">${order.output_lot}</div></div>
+        <div class="card"><div class="lbl">Output Quantity</div><div class="val">${Number(order.output_quantity)} ${order.output_unit}</div></div>
+        <div class="card"><div class="lbl">Batch Unit Cost</div><div class="val">${fmt.format(Number(order.unit_cost || 0))} / ${order.output_unit}</div></div>
+      </div>
+      <table>
+        <thead><tr><th style="width:30px">#</th><th>Raw Material</th><th>Consumed Lot #</th><th class="num">Qty</th><th class="num">Rate</th><th class="num">Amount</th></tr></thead>
+        <tbody>${consHtml || '<tr><td colspan="6">No raw material consumptions</td></tr>'}</tbody>
+      </table>
+      <div class="sum-grid">
+        <div class="card"><div class="lbl">Raw Material Cost</div><div class="val">${fmt.format(Number(order.total_raw_cost || 0))}</div></div>
+        <div class="card"><div class="lbl">Direct Labour</div><div class="val">${fmt.format(Number(order.labor_cost || 0))}</div></div>
+        <div class="card"><div class="lbl">Factory Overhead</div><div class="val">${fmt.format(Number(order.overhead_cost || 0))}</div></div>
+        <div class="card"><div class="lbl">Labour + Overhead Total</div><div class="val">${fmt.format(Number(order.labor_cost || 0) + Number(order.overhead_cost || 0))}</div></div>
+      </div>
+      <div class="total-box"><span>Net Production Batch Cost</span><span>${fmt.format(Number(order.net_production_cost || 0))}</span></div>
+      ${order.remarks ? `<div class="remarks" style="margin-top:12px"><strong>Remarks / Narration:</strong> ${order.remarks}</div>` : ''}
+    `;
+    const batchPreparedName = order.created_by_name || order.created_by_username || order.prepared_by || 'Factory Staff';
+    const batchDocLink = window.location.href;
+    const batchSigns = `<div class="signs" style="margin-top:auto;padding-top:20px;"><div><div style="font-weight:600;margin-bottom:6px;font-size:11px;color:#0f172a;min-height:15px;">${batchPreparedName}</div><div class="sign-line">Prepared By</div></div><div><div style="min-height:15px;margin-bottom:6px;"></div><div class="sign-line">Production Supervisor</div></div><div><div style="min-height:15px;margin-bottom:6px;"></div><div class="sign-line">QC / Approved By</div></div></div>`;
+    openPrintWindow(`Batch-${order.order_number}`, html + '</div>' + batchSigns + '<div>');
   };
 
   const handleDeleteBom = async (bom: BomRecord) => {
@@ -450,7 +689,7 @@ export function ProductionPanel(props: {
     return !q || `${b.code} ${b.name} ${b.output_item} ${b.output_sku}`.toLowerCase().includes(q);
   });
 
-  // Live Padtar calculation for Order modal
+  // Live Unit Cost calculation for Order modal
   const estOrderRawCost = selectedBomObj && orderType === 'OWN'
     ? lots.reduce((sum, lt) => sum + Number(picked[lt.id] || 0) * Number(lt.unit_cost || 0), 0)
     : 0;
@@ -466,7 +705,7 @@ export function ProductionPanel(props: {
             <Factory size={24} color="#0284c7" /> Production &amp; BOM
           </h2>
           <p style={{ color: '#475569', fontSize: '13.5px', margin: '4px 0 0' }}>
-            Bill of Materials (BOM), raw material FIFO lot consumption, distinct batch lots &amp; Padtar costing
+            Bill of Materials (BOM), raw material FIFO lot consumption, distinct batch lots &amp; Costing costing
           </p>
         </div>
         <div style={{ display: 'flex', gap: '10px', flexWrap: 'wrap' }}>
@@ -505,6 +744,7 @@ export function ProductionPanel(props: {
             <Plus size={16} /> New Production Order
           </button>
         </div>
+
       </div>
 
       {error && (
@@ -600,6 +840,22 @@ export function ProductionPanel(props: {
           }}
         >
           Job Work Orders — SAC 9988 ({jobWorkOrders.length})
+        </button>
+        <button
+          type="button"
+          onClick={() => setSubTab('dispatch')}
+          style={{
+            padding: '8px 16px',
+            borderRadius: '8px',
+            border: 'none',
+            cursor: 'pointer',
+            fontWeight: 700,
+            fontSize: '13px',
+            background: subTab === 'dispatch' ? '#0284c7' : '#e0f2fe',
+            color: subTab === 'dispatch' ? '#fff' : '#0369a1',
+          }}
+        >
+          Dispatch Queue — Challans ({dispatches.length})
         </button>
       </div>
 
@@ -769,6 +1025,9 @@ export function ProductionPanel(props: {
                           <button type="button" className="button secondary small-button" onClick={() => openEditBomModal(b)}>
                             <Edit2 size={12} /> Edit
                           </button>
+                          <button type="button" className="button secondary small-button" onClick={() => printBomJobCard(b)}>
+                            <Printer size={12} /> Print
+                          </button>
                           <button type="button" className="button danger small-button" onClick={() => void handleDeleteBom(b)}>
                             Delete
                           </button>
@@ -786,7 +1045,83 @@ export function ProductionPanel(props: {
           <strong style={{ display: 'block', marginBottom: '6px', color: '#0f172a' }}>Incoming Sales Production Requests (0)</strong>
           Create Production Orders directly from <strong>Bill of Materials / Recipes</strong> to manufacture distinct FIFO lots for Sales dispatch.
         </div>
+      ) : subTab === 'dispatch' ? (
+        <div className="panel" style={{ border: '1px solid #bae6fd', background: '#f8fafc', marginTop: '14px' }}>
+          <div className="panel-heading" style={{ marginBottom: '12px' }}>
+            <div>
+              <h3 style={{ margin: 0, color: '#0369a1' }}>Factory Dispatch Queue (Delivery Challans)</h3>
+              <p style={{ margin: '2px 0 0', fontSize: '12.5px', color: '#475569' }}>
+                Enter LR No. &amp; Tempo / Vehicle details and submit so Sales can convert to Tax Invoice.
+              </p>
+            </div>
+            <span className="count-chip">{dispatches.length} challans</span>
+          </div>
+          {dispatches.length === 0 ? (
+            <div className="empty-state">
+              No pending Factory Delivery Challans. Use <strong>Send to Factory</strong> from a Proforma Invoice in Selling.
+            </div>
+          ) : (
+            <div className="table-scroll">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Challan #</th>
+                    <th>Date</th>
+                    <th>Customer</th>
+                    <th>Items &amp; Qty</th>
+                    <th>Amount</th>
+                    <th>Status</th>
+                    <th>LR No. / Tempo / Vehicle Details</th>
+                    <th>Action</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {dispatches.map((d: any) => {
+                    const isDispatched = d.metadata?.dispatch_status === 'DISPATCHED';
+                    const lineItems = Array.isArray(d.metadata?.line_items) ? d.metadata.line_items : [];
+                    const itemsText = lineItems.length > 0
+                      ? lineItems.map((it: any) => `${it.item_name || it.name || 'Item'} (${it.quantity || 0} ${it.unit || ''})`).join(', ')
+                      : (d.narration || '—');
+                    return (
+                      <tr key={d.id}>
+                        <td className="mono">{d.number}</td>
+                        <td>{d.date}</td>
+                        <td>{d._partyName || '—'}</td>
+                        <td style={{ maxWidth: '240px', fontSize: '12.5px' }}>{itemsText}</td>
+                        <td>₹{Number(d.gross || 0).toLocaleString('en-IN', { minimumFractionDigits: 2 })}</td>
+                        <td>
+                          <span className={`status ${isDispatched ? 'posted' : 'draft'}`}>
+                            {isDispatched ? 'DISPATCHED' : 'PENDING LR'}
+                          </span>
+                        </td>
+                        <td>
+                          <input
+                            type="text"
+                            placeholder="e.g. VRL LR-8841 · GJ-01-AB-1234"
+                            value={dispatchRefs[d.id] ?? String(d.metadata?.transport_ref || '')}
+                            onChange={(e) => setDispatchRefs({ ...dispatchRefs, [d.id]: e.target.value })}
+                            style={{ width: '230px', padding: '5px 8px', fontSize: '12.5px' }}
+                          />
+                        </td>
+                        <td>
+                          <button
+                            type="button"
+                            className="button primary small-button"
+                            onClick={() => void submitFactoryDispatch(d)}
+                          >
+                            {isDispatched ? 'Update LR' : 'Submit Dispatch'}
+                          </button>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </div>
       ) : (
+
         <div style={{ background: '#fff', borderRadius: '12px', border: '1px solid #e2e8f0', overflowX: 'auto' }}>
           <table>
             <thead>
@@ -845,7 +1180,7 @@ export function ProductionPanel(props: {
               <div>
                 <h2 style={{ margin: 0 }}>{editingBomId ? 'Edit Bill of Materials (BOM Sheet)' : 'Create Bill of Materials (BOM Sheet)'}</h2>
                 <div className="muted" style={{ fontSize: '13px', marginTop: '2px' }}>
-                  Raw Material Mix, Process Waste %, Finish Output &amp; Per-Unit Padtar Calculation
+                  Raw Material Mix, Process Waste %, Finish Output &amp; Per-Unit Unit Cost Calculation
                 </div>
               </div>
               <button type="button" className="icon-button" aria-label="Close BOM modal" onClick={() => setShowBomModal(false)}>
@@ -916,7 +1251,7 @@ export function ProductionPanel(props: {
                 const labourPerOut = parseFloat(bomLaborCost) || 0;
                 const overheadPerOut = parseFloat(bomOverheadCost) || 0;
                 const totalExpensePerOut = labourPerOut + overheadPerOut;
-                const finalPadtarPerOut = materialPerOut + totalExpensePerOut;
+                const finalUnitCostPerOut = materialPerOut + totalExpensePerOut;
                 const firstRawUnit = lineRows.find((r) => r.rIt)?.rIt?.unit || 'Kg';
                 const weightPerUnit = netFinishWeight > 0 && batchOut > 0 ? netFinishWeight / batchOut : 0;
 
@@ -1009,7 +1344,7 @@ export function ProductionPanel(props: {
                       </div>
                     </div>
 
-                    {/* Two Side-by-Side Padtar Summary Cards */}
+                    {/* Two Side-by-Side Unit Cost Summary Cards */}
                     <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(280px, 1fr))', gap: '16px', marginBottom: '12px' }}>
                       {/* 2. Process Waste & Finish Output */}
                       <div style={{ border: '1px solid #cbd5e1', borderRadius: '10px', padding: '14px', background: '#f8fafc' }}>
@@ -1079,10 +1414,10 @@ export function ProductionPanel(props: {
                         </div>
                       </div>
 
-                      {/* 3. Labour, Expense & Padtar */}
+                      {/* 3. Labour, Expense & Costing */}
                       <div style={{ border: '1px solid #cbd5e1', borderRadius: '10px', padding: '14px', background: '#f8fafc' }}>
                         <div style={{ fontSize: '13.5px', fontWeight: 800, color: '#0f172a', marginBottom: '10px' }}>
-                          3. Labour, Expense &amp; Padtar ({symbol} / {fUnit})
+                          3. Labour, Expense &amp; Costing ({symbol} / {fUnit})
                         </div>
                         <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '10px', marginBottom: '10px' }}>
                           <label style={{ fontSize: '12px' }}>
@@ -1104,14 +1439,14 @@ export function ProductionPanel(props: {
                             <strong style={{ color: '#0369a1' }}>{symbol}{totalExpensePerOut.toFixed(2)}</strong>
                           </div>
                           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', background: '#f0fdf4', border: '1px solid #86efac', padding: '8px 10px', borderRadius: '6px', marginTop: '2px' }}>
-                            <span style={{ color: '#166534', fontWeight: 700, fontSize: '13px' }}>Final Padtar ({hasAlt ? fAlt : fUnit}):</span>
+                            <span style={{ color: '#166534', fontWeight: 700, fontSize: '13px' }}>Final Unit Cost ({hasAlt ? fAlt : fUnit}):</span>
                             <div style={{ textAlign: 'right' }}>
                               <div style={{ color: '#15803d', fontWeight: 800, fontSize: '16px' }}>
-                                {symbol}{(hasAlt ? (finalPadtarPerOut * batchOut) / resolvedAltOut : finalPadtarPerOut).toFixed(2)} / {hasAlt ? fAlt : fUnit}
+                                {symbol}{(hasAlt ? (finalUnitCostPerOut * batchOut) / resolvedAltOut : finalUnitCostPerOut).toFixed(2)} / {hasAlt ? fAlt : fUnit}
                               </div>
                               {hasAlt && (
                                 <div style={{ color: '#475569', fontWeight: 700, fontSize: '12px' }}>
-                                  = {symbol}{finalPadtarPerOut.toFixed(2)} / {fUnit}
+                                  = {symbol}{finalUnitCostPerOut.toFixed(2)} / {fUnit}
                                 </div>
                               )}
                             </div>
@@ -1391,15 +1726,11 @@ export function ProductionPanel(props: {
                 <X size={16} />
               </button>
             </div>
-            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(2, 1fr)', gap: '10px', marginBottom: '14px', fontSize: '13.5px' }}>
-              <div><strong>Finished Item:</strong> {viewOrder.output_item}</div>
-              <div><strong>New Batch Lot #:</strong> <span className="mono" style={{ fontWeight: 800, color: '#0369a1' }}>{viewOrder.output_lot}</span></div>
-              <div><strong>Output Quantity:</strong> {Number(viewOrder.output_quantity)} {viewOrder.output_unit}</div>
-              <div><strong>Date:</strong> {viewOrder.posting_date}</div>
-              <div><strong>Raw Cost:</strong> {fmt.format(Number(viewOrder.total_raw_cost))}</div>
-              <div><strong>Labour + Overhead:</strong> {fmt.format(Number(viewOrder.labor_cost) + Number(viewOrder.overhead_cost))}</div>
-              <div><strong>Net Production Cost:</strong> <strong>{fmt.format(Number(viewOrder.net_production_cost))}</strong></div>
-              <div><strong>Batch Unit Cost:</strong> <strong>{fmt.format(Number(viewOrder.unit_cost))} / {viewOrder.output_unit}</strong></div>
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, minmax(0, 1fr))', gap: '10px', marginBottom: '14px', padding: '12px', background: '#f8fafc', border: '1px solid #e2e8f0', borderRadius: '10px' }}>
+              <div><div className="muted" style={{ fontSize: '11px', fontWeight: 700 }}>FINISHED ITEM</div><div style={{ fontWeight: 700 }}>{viewOrder.output_item}</div></div>
+              <div><div className="muted" style={{ fontSize: '11px', fontWeight: 700 }}>NEW BATCH LOT #</div><div className="mono" style={{ fontWeight: 800, color: '#0369a1' }}>{viewOrder.output_lot}</div></div>
+              <div><div className="muted" style={{ fontSize: '11px', fontWeight: 700 }}>OUTPUT QUANTITY</div><div style={{ fontWeight: 700 }}>{Number(viewOrder.output_quantity)} {viewOrder.output_unit}</div></div>
+              <div><div className="muted" style={{ fontSize: '11px', fontWeight: 700 }}>POSTING DATE</div><div style={{ fontWeight: 700 }}>{viewOrder.posting_date}</div></div>
             </div>
             {viewOrder.consumptions.length > 0 && (
               <div className="table-scroll" style={{ marginBottom: '14px' }}>
@@ -1419,7 +1750,25 @@ export function ProductionPanel(props: {
                 </table>
               </div>
             )}
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, minmax(0, 1fr))', gap: '10px', marginBottom: '12px', padding: '12px', background: '#f8fafc', border: '1px solid #e2e8f0', borderRadius: '10px', fontSize: '13px' }}>
+              <div><div className="muted" style={{ fontSize: '11px', fontWeight: 700 }}>RAW MATERIAL</div><div style={{ fontWeight: 700 }}>{fmt.format(Number(viewOrder.total_raw_cost || 0))}</div></div>
+              <div><div className="muted" style={{ fontSize: '11px', fontWeight: 700 }}>DIRECT LABOUR</div><div style={{ fontWeight: 700 }}>{fmt.format(Number(viewOrder.labor_cost || 0))}</div></div>
+              <div><div className="muted" style={{ fontSize: '11px', fontWeight: 700 }}>FACTORY OVERHEAD</div><div style={{ fontWeight: 700 }}>{fmt.format(Number(viewOrder.overhead_cost || 0))}</div></div>
+              <div><div className="muted" style={{ fontSize: '11px', fontWeight: 700 }}>BATCH UNIT COST</div><div style={{ fontWeight: 800, color: '#0369a1' }}>{fmt.format(Number(viewOrder.unit_cost || 0))} / {viewOrder.output_unit}</div></div>
+              <div style={{ gridColumn: '1 / -1', borderTop: '1px solid #cbd5e1', paddingTop: '8px', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                <span style={{ fontWeight: 700 }}>Net Production Batch Cost (Labour + Overhead: {fmt.format(Number(viewOrder.labor_cost || 0) + Number(viewOrder.overhead_cost || 0))})</span>
+                <strong style={{ fontSize: '15px', color: '#0f172a' }}>{fmt.format(Number(viewOrder.net_production_cost || 0))}</strong>
+              </div>
+              {viewOrder.remarks && (
+                <div style={{ gridColumn: '1 / -1', background: '#fffbeb', border: '1px solid #fde68a', borderRadius: '8px', padding: '8px 10px' }}>
+                  <strong>Remarks:</strong> {viewOrder.remarks}
+                </div>
+              )}
+            </div>
             <div className="dialog-actions">
+              <button type="button" className="button secondary" onClick={() => printBatchJobCard(viewOrder)}>
+                <Printer size={14} /> Print / PDF Job Card
+              </button>
               {viewOrder.status !== 'COMPLETED' && canApprove && viewOrder.voucher_id && (
                 <button
                   type="button"

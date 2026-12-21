@@ -257,7 +257,7 @@ const buildTaxLines = (
   return [
     { account_code: inputTax ? '1310' : '2210', debit: debit ? cgst.toFixed(2) : '0', credit: debit ? '0' : cgst.toFixed(2), description: inputTax ? 'CGST ITC' : 'CGST Payable' },
     { account_code: inputTax ? '1320' : '2220', debit: debit ? sgst.toFixed(2) : '0', credit: debit ? '0' : sgst.toFixed(2), description: inputTax ? 'SGST ITC' : 'SGST Payable' },
-  ].filter((line) => Number(line.debit || line.credit) > 0);
+  ].filter((line) => Number(line.debit) > 0 || Number(line.credit) > 0);
 };
 
 /* ============================================================================
@@ -279,7 +279,7 @@ export function SellingPanel(props: PanelProps) {
   const [lots, setLots] = useState<Lot[]>([]);
   const [vouchers, setVouchers] = useState<VoucherRow[]>([]);
   const [search, setSearch] = useState('');
-  const [statusFilter, setStatusFilter] = useState<'ALL' | 'POSTED' | 'DRAFT'>('ALL');
+  const [statusFilter, setStatusFilter] = useState<'ALL' | 'POSTED' | 'DRAFT' | 'PROFORMA'>('ALL');
   const [showModal, setShowModal] = useState(false);
   const [editingId, setEditingId] = useState<number | null>(null);
   const [newItemRowIdx, setNewItemRowIdx] = useState<number | null>(null);
@@ -301,7 +301,45 @@ export function SellingPanel(props: PanelProps) {
       request<Party[]>(`/companies/${props.company.id}/parties/?type=CUSTOMER`),
       request<Item[]>(`/companies/${props.company.id}/items/`),
       request<Lot[]>(`/companies/${props.company.id}/lots/`),
-      request<VoucherRow[]>(`/companies/${props.company.id}/vouchers/`),
+      Promise.all([
+        request<VoucherRow[]>(`/companies/${props.company.id}/vouchers/`),
+        request<any[]>(`/companies/${props.company.id}/proformas/`).catch(() => []),
+      ]).then(([vRows, piRows]) => {
+        const mappedPis: VoucherRow[] = (piRows || []).map((pi: any) => ({
+          id: pi.id,
+          number: pi.number,
+          type: 'SAL',
+          voucher_type: 'SAL',
+          voucher_date: pi.date,
+          narration: pi.narration || '[PROFORMA INVOICE]',
+          party_id: pi.party_id,
+          party_name: pi.party_name || '',
+          cost_centre_id: pi.cost_centre_id,
+          date: pi.date,
+          base: pi.base_amount,
+          tax: pi.tax_amount,
+          gross: pi.gross_amount,
+          base_amount: pi.base_amount,
+          tax_amount: pi.tax_amount,
+          gross_amount: pi.gross_amount,
+          payment_status: 'UNPAID',
+          created_by: 'Proforma',
+          approved_by: '—',
+          status: 'DRAFT',
+          metadata: {
+            _is_proforma_table: true,
+            _proforma_id: pi.id,
+            _proforma_status: pi.status,
+            doc_type: 'PROFORMA',
+            due_date: pi.due_date || '',
+            tax_rate: String(Number(pi.tax_rate ?? 18)),
+            tax_type: pi.tax_type,
+            payment_mode: pi.payment_mode,
+            line_items: pi.line_items || [],
+          },
+        } as any));
+        return [...mappedPis, ...vRows];
+      }),
     ]);
     setCustomers(partyRows);
     setItems(itemRows);
@@ -385,7 +423,28 @@ export function SellingPanel(props: PanelProps) {
         line_total: l.lineBase.toFixed(2),
       }));
 
-      const res = await request<{ id: number; number: string }>(editingId ? `/vouchers/${editingId}/` : `/companies/${props.company.id}/vouchers/`, {
+      const res = isProforma
+        ? await request<{ id: number; number: string }>(
+            editingId ? `/companies/${props.company.id}/proformas/${editingId}/` : `/companies/${props.company.id}/proformas/`,
+            {
+              method: editingId ? 'PATCH' : 'POST',
+              body: JSON.stringify({
+                date: form.voucher_date,
+                due_date: form.due_date || null,
+                party_id: Number(form.party_id),
+                cost_centre_id: props.costCentreId ? Number(props.costCentreId) : undefined,
+                payment_mode: form.payment_mode,
+                tax_rate: form.tax_rate,
+                tax_type: form.tax_type,
+                narration: form.narration.trim() || '[PROFORMA INVOICE]',
+                line_items: lineItemsMeta,
+                base_amount: lineItemsMeta.reduce((sum, x) => sum + Number(x.line_total || 0), 0).toFixed(2),
+                tax_amount: Number(totalTax || 0).toFixed(2),
+                gross_amount: (lineItemsMeta.reduce((sum, x) => sum + Number(x.line_total || 0), 0) + Number(totalTax || 0)).toFixed(2),
+              }),
+            }
+          )
+        : await request<{ id: number; number: string }>(editingId ? `/vouchers/${editingId}/` : `/companies/${props.company.id}/vouchers/`, {
         method: editingId ? 'PATCH' : 'POST',
         headers: { 'Idempotency-Key': idemKey },
         body: JSON.stringify({
@@ -398,7 +457,7 @@ export function SellingPanel(props: PanelProps) {
           gross_amount: totalGross.toFixed(2),
           base_amount: totalBase.toFixed(2),
           tax_amount: totalTax.toFixed(2),
-          payment_status: form.payment_mode === 'CREDIT' ? 'UNPAID' : 'PAID',
+          payment_status: (form.payment_mode === 'CASH' || form.payment_mode === 'BANK') ? 'PAID' : 'UNPAID',
           lot_allocations: form.doc_type === 'PROFORMA' ? [] : lotAllocations,
           metadata: {
             ...(lineItemsMeta.length === 1 ? { item_id: lineItemsMeta[0].item_id, quantity: lineItemsMeta[0].quantity } : {}),
@@ -441,12 +500,16 @@ export function SellingPanel(props: PanelProps) {
 
   const visibleVouchers = vouchers.filter((v) => {
     if (props.costCentre !== 'ALL' && !props.staffLocked && v.cost_centre !== props.costCentre) return false;
-    if (statusFilter !== 'ALL' && v.status !== statusFilter) return false;
+    const isPI = (v.metadata?.doc_type || '').toUpperCase() === 'PROFORMA' || String(v.narration || '').includes('[PROFORMA INVOICE]');
+    if (statusFilter === 'ALL' && isPI) return false;
+    if (statusFilter === 'PROFORMA' && !isPI) return false;
+    if (statusFilter === 'DRAFT' && (v.status !== 'DRAFT' || isPI)) return false;
+    if (statusFilter === 'POSTED' && v.status !== 'POSTED') return false;
     const q = search.trim().toLowerCase();
     return !q || `${v.number} ${v.party} ${v.narration}`.toLowerCase().includes(q);
   });
   const postedSales = visibleVouchers.filter((v) => v.status === 'POSTED').reduce((s, v) => s + Number(v.gross || 0), 0);
-  const draftCount = visibleVouchers.filter((v) => v.status === 'DRAFT').length;
+  const draftCount = visibleVouchers.filter((v) => v.status === 'DRAFT' && !(v.metadata as Record<string, unknown> | undefined)?._is_proforma_table).length;
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
@@ -490,9 +553,9 @@ export function SellingPanel(props: PanelProps) {
             <input type="text" placeholder="Search invoice # or customer..." value={search} onChange={(e) => setSearch(e.target.value)} style={{ width: '100%', paddingLeft: '30px' }} />
           </div>
           <div className="button-row">
-            {(['ALL', 'POSTED', 'DRAFT'] as const).map((s) => (
+            {(['ALL', 'POSTED', 'DRAFT', 'PROFORMA'] as const).map((s) => (
               <button key={s} type="button" className={statusFilter === s ? 'button primary small-button' : 'button secondary small-button'} onClick={() => setStatusFilter(s)}>
-                {s === 'ALL' ? 'All' : s === 'POSTED' ? 'Posted (#INV)' : 'Drafts (TMP-INV)'}
+                {s === 'ALL' ? 'All' : s === 'POSTED' ? 'Posted (#INV)' : s === 'PROFORMA' ? 'Proforma (PI)' : 'Drafts (TMP-INV)'}
               </button>
             ))}
           </div>
@@ -540,19 +603,20 @@ export function SellingPanel(props: PanelProps) {
                             due_date: String(meta.due_date || addDays(v.date, 30)),
                             cost_centre: v.cost_centre || defaultCC,
                             party_id: String(v.party_id || ''),
-                            payment_mode: (meta.payment_mode || 'CREDIT') as any,
+                            payment_mode: (meta.payment_mode && meta.payment_mode !== 'NONE' ? meta.payment_mode : 'CREDIT') as any,
                             tax_rate: String(meta.tax_rate || '18'),
                             tax_type: String(meta.tax_type || 'CGST_SGST'),
                             narration: v.narration || '',
                           });
                           const mLines = Array.isArray(meta.line_items) ? meta.line_items : [];
                           if (mLines.length > 0) {
+                            const isProforma = (meta.doc_type || '').toUpperCase() === 'PROFORMA' || String(v.narration || '').includes('[PROFORMA INVOICE]');
                             setLines(mLines.map((ml: any) => ({
                               item_id: String(ml.item_id || ''),
                               unit_price: String(ml.unit_price || '0'),
                               is_foc: Number(ml.unit_price || 0) === 0,
-                              discount_percentage: '0',
-                              selectedLots: {},
+                              discount_percentage: String(ml.discount_percentage || '0'),
+                              selectedLots: isProforma && ml.quantity ? { 0: String(ml.quantity) } : {},
                             })));
                           }
                           setShowModal(true);
@@ -561,7 +625,8 @@ export function SellingPanel(props: PanelProps) {
                           if (!window.confirm(`Delete invoice ${v.number}?`)) return;
                           setBusy(true);
                           try {
-                            await request(`/vouchers/${v.id}/`, { method: 'DELETE' });
+                            const _isPiRow = Boolean((v.metadata as Record<string, unknown> | undefined)?._is_proforma_table);
+                            await request(_isPiRow ? `/companies/${props.company.id}/proformas/${v.id}/` : `/vouchers/${v.id}/`, { method: 'DELETE' });
                             props.onMessage(`Deleted ${v.number}.`);
                             await refresh(); await props.onRefresh();
                           } catch (err) {
@@ -571,6 +636,7 @@ export function SellingPanel(props: PanelProps) {
                           }
                         }}>Delete</button>
                         {String((v.metadata as Record<string, unknown> | undefined)?.doc_type || '') === 'PROFORMA' && (
+                          <>
                           <button type="button" className="button primary small-button" onClick={() => {
                             const meta = (v.metadata || {}) as Record<string, any>;
                             const metaLines = Array.isArray(meta.line_items) ? meta.line_items : [];
@@ -581,7 +647,7 @@ export function SellingPanel(props: PanelProps) {
                               due_date: addDays(today(), 30),
                               cost_centre: v.cost_centre || defaultCC,
                               party_id: String(v.party_id || ''),
-                              payment_mode: (meta.payment_mode || 'CREDIT') as any,
+                              payment_mode: (meta.payment_mode && meta.payment_mode !== 'NONE' ? meta.payment_mode : 'CREDIT') as any,
                               tax_rate: String(meta.tax_rate || '18'),
                               tax_type: String(meta.tax_type || 'CGST_SGST'),
                               narration: `Converted from Proforma ${v.number}`,
@@ -597,8 +663,91 @@ export function SellingPanel(props: PanelProps) {
                             }
                             setShowModal(true);
                           }}>Convert → Tax Invoice</button>
+                          <button type="button" className="button secondary small-button" onClick={async () => {
+                            try {
+                              setError('');
+                                                            const meta = (v.metadata || {}) as Record<string, any>;
+                              const metaLines = Array.isArray(meta.line_items) ? meta.line_items : [];
+                              const taxRate = Number(meta.tax_rate ?? 18);
+                              const taxType = String(meta.tax_type || 'CGST_SGST');
+                              const paymentMode = (meta.payment_mode && meta.payment_mode !== 'NONE' ? meta.payment_mode : 'CREDIT') as string;
+                              let totalBase = 0;
+                              let totalCogs = 0;
+                              const lotAllocations: { lot_id: number; quantity: string; direction: string }[] = [];
+                              const lineItemsMeta: any[] = [];
+
+                              for (const ml of metaLines) {
+                                const qty = Number(ml.quantity || 0);
+                                const unitPrice = Number(ml.unit_price || 0);
+                                const lineBase = Number(ml.line_total ?? (qty * unitPrice));
+                                totalBase += lineBase;
+                                const availLot = lots.find((l: any) => String(l.item_id) === String(ml.item_id) && Number(l.available_quantity) >= qty)
+                                  || lots.find((l: any) => String(l.item_id) === String(ml.item_id) && Number(l.available_quantity) > 0);
+                                if (availLot && qty > 0) {
+                                  lotAllocations.push({ lot_id: availLot.id, quantity: qty.toFixed(3), direction: 'OUT' });
+                                  totalCogs += qty * Number(availLot.unit_cost || 0);
+                                }
+                                lineItemsMeta.push({
+                                  item_id: Number(ml.item_id),
+                                  item_name: ml.item_name || '',
+                                  sku: ml.sku || '',
+                                  unit: ml.unit || '',
+                                  quantity: qty.toFixed(3),
+                                  unit_price: unitPrice.toFixed(2),
+                                  line_total: lineBase.toFixed(2),
+                                });
+                              }
+
+                              const totalTax = Number(((totalBase * taxRate) / 100).toFixed(2));
+                              const totalGross = Number((totalBase + totalTax).toFixed(2));
+                              const debitAcc = paymentMode === 'CASH' ? '1010' : paymentMode === 'BANK' ? '1000' : '1100';
+                              const debitDesc = paymentMode === 'CASH' ? 'Cash sale receipt' : paymentMode === 'BANK' ? 'Bank / UPI sale receipt' : 'Customer receivable';
+                              const glLines: { account_code: string; debit: string; credit: string; description: string }[] = [
+                                { account_code: debitAcc, debit: totalGross.toFixed(2), credit: '0', description: debitDesc },
+                                { account_code: '4000', debit: '0', credit: totalBase.toFixed(2), description: 'Sales' },
+                                ...buildTaxLines(props.company, taxType, totalTax, false, false),
+                              ];
+                              if (totalCogs > 0) {
+                                glLines.push(
+                                  { account_code: '5300', debit: totalCogs.toFixed(2), credit: '0', description: 'Cost of goods sold' },
+                                  { account_code: '1200', debit: '0', credit: totalCogs.toFixed(2), description: 'Inventory cost' },
+                                );
+                              }
+
+                              const res = await request<{ id: number; number: string }>(`/companies/${props.company.id}/vouchers/`, {
+                                method: 'POST',
+                                body: JSON.stringify({
+                                  voucher_type: 'SAL',
+                                  date: today(),
+                                  due_date: addDays(today(), 30),
+                                  party_id: Number(v.party_id),
+                                  cost_centre: 'FACTORY',
+                                  gross_amount: totalGross.toFixed(2),
+                                  base_amount: totalBase.toFixed(2),
+                                  tax_amount: totalTax.toFixed(2),
+                                  narration: `[DELIVERY CHALLAN] · [FACTORY DISPATCH] From Proforma ${v.number}`,
+                                  lines: glLines,
+                                  lot_allocations: lotAllocations,
+                                  metadata: {
+                                    doc_type: 'CHALLAN',
+                                    source_proforma_id: v.id,
+                                    source_proforma_number: v.number,
+                                    payment_mode: paymentMode,
+                                    tax_rate: String(taxRate),
+                                    tax_type: taxType,
+                                    line_items: lineItemsMeta,
+                                  },
+                                }),
+                              });
+                              alert(`Sent to Factory! Challan ${res.number} created in Dispatch Queue.`);
+                              await props.onRefresh();
+                            } catch (err: any) {
+                              setError(err?.message || 'Failed to send to Factory.');
+                            }
+                          }}>Send to Factory</button>
+                          </>
                         )}
-                        {canApprove && v.status === 'DRAFT' && (
+                        {canApprove && v.status === 'DRAFT' && !(v.metadata as Record<string, unknown> | undefined)?._is_proforma_table && (
                           <>
                             <button type="button" className="button primary small-button" disabled={busy} onClick={() => void approveOrReject(v.id, 'approve')}>Approve</button>
                             <button type="button" className="button danger small-button" disabled={busy} onClick={() => void approveOrReject(v.id, 'reject')}>Reject</button>
@@ -654,12 +803,13 @@ export function SellingPanel(props: PanelProps) {
                   {gstAutoInfo.note && <small className="muted" style={{ color: '#0369a1', fontWeight: 600 }}>{gstAutoInfo.note}</small>}
                 </label>
                 <label>Cost Centre *
-                  <select disabled={props.staffLocked} value={form.cost_centre} onChange={(e) => setForm({ ...form, cost_centre: e.target.value })}>
+                  <select disabled={props.staffLocked && form.doc_type !== 'CHALLAN'} value={form.cost_centre} onChange={(e) => setForm({ ...form, cost_centre: e.target.value })}>
                     {props.costCentres.map((c) => <option key={c.code} value={c.code}>{c.name} ({c.code})</option>)}
                   </select>
                 </label>
                 <label>Payment Mode
                   <select value={form.payment_mode} onChange={(e) => setForm({ ...form, payment_mode: e.target.value as any })}>
+                    <option value="NONE">None / Not Applicable (PI / Challan)</option>
                     <option value="CREDIT">Credit (Receivable)</option>
                     <option value="CASH">Cash Counter</option>
                     <option value="BANK">Bank / UPI Transfer</option>
@@ -851,6 +1001,12 @@ export function SellingPanel(props: PanelProps) {
               state: (props.company as any).state || (props.company.country === 'IN' ? 'Gujarat (24)' : props.company.country),
               phone: (props.company as any).phone || '+91 79 2287 4410',
               email: (props.company as any).email || 'accounts@unitbiz.in',
+              bankName: props.company.bank_name,
+              bankBranch: props.company.bank_branch,
+              bankAccountName: props.company.bank_account_name,
+              bankAccountNo: props.company.bank_account_no,
+              bankIfsc: props.company.bank_ifsc,
+              upiId: props.company.upi_id,
             }}
             customer={(() => {
               const pObj = customers.find((c) => c.id === printVoucher.party_id || c.name === printVoucher.party);
@@ -1792,6 +1948,12 @@ export function BuyingPanel(props: PanelProps) {
               state: (props.company as any).state || (props.company.country === 'IN' ? 'Gujarat (24)' : props.company.country),
               phone: (props.company as any).phone || '+91 79 2287 4410',
               email: (props.company as any).email || 'accounts@unitbiz.in',
+              bankName: props.company.bank_name,
+              bankBranch: props.company.bank_branch,
+              bankAccountName: props.company.bank_account_name,
+              bankAccountNo: props.company.bank_account_no,
+              bankIfsc: props.company.bank_ifsc,
+              upiId: props.company.upi_id,
             }}
             supplier={(() => {
               const sObj = suppliers.find((s) => s.id === printBill.party_id || s.name === printBill.party);
@@ -2277,7 +2439,7 @@ export function PaymentsPanel(props: PanelProps) {
                     <td>
                       <div className="button-row">
                         <button type="button" className="button secondary small-button" onClick={() => setPrintPay(v)}><Printer size={12} /> Print</button>
-                        {canApprove && v.status === 'DRAFT' && (
+                        {canApprove && v.status === 'DRAFT' && !(v.metadata as Record<string, unknown> | undefined)?._is_proforma_table && (
                           <>
                             <button type="button" className="button primary small-button" disabled={busy} onClick={() => void approveOrReject(v.id, 'approve')}>Approve</button>
                             <button type="button" className="button danger small-button" disabled={busy} onClick={() => void approveOrReject(v.id, 'reject')}>Reject</button>

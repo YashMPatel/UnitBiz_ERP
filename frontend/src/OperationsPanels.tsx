@@ -1095,36 +1095,49 @@ export function InventoryPanel(props: PanelProps & { module: 'stock' | 'stock_le
                 const avail = Number(item.available_stock || 0);
                 const factor = Number(item.alt_unit_factor || 1);
                 const itemVal = Number(item.stock_value || 0);
+                const isUtility = item.category === 'UTILITY';
                 return (
                   <tr key={item.id}>
                     <td className="mono">{item.sku}</td>
                     <td>
                       <strong>{item.name}</strong>
-                      {(item.hsn_code || item.gst_rate) && (
+                      {isUtility ? (
+                        <div className="muted" style={{ fontSize: '12px' }}>Free / Utility</div>
+                      ) : (item.hsn_code || item.gst_rate) ? (
                         <div className="muted" style={{ fontSize: '12px' }}>
                           {item.hsn_code ? `HSN: ${item.hsn_code} · ` : ''}GST {item.gst_rate || '18'}%{item.batch_specs ? ` · ${item.batch_specs}` : ''}
                         </div>
-                      )}
+                      ) : null}
                     </td>
                     <td>
                       <span className="status info">
-                        {ITEM_CATEGORY_LABELS[item.category || 'RAW_MATERIAL'] || item.category || 'Raw Material'}
+                        {isUtility ? 'Free / Utility' : (ITEM_CATEGORY_LABELS[item.category || 'RAW_MATERIAL'] || item.category || 'Raw Material')}
                       </span>
                     </td>
                     <td style={{ whiteSpace: 'nowrap' }}>
-                      {fmt.format(Number(item.purchase_rate || 0))} / <strong>{fmt.format(Number(item.selling_rate || 0))}</strong>
-                    </td>
-                    <td style={{ whiteSpace: 'nowrap' }}>
-                      <strong style={{ color: avail <= 5 && item.category !== 'UTILITY' ? '#dc2626' : '#0f172a' }}>
-                        {avail.toFixed(3)} {item.unit}
-                      </strong>
-                      {item.alt_unit && factor > 0 && (
-                        <span className="count-chip" style={{ marginLeft: '6px', padding: '2px 7px', fontSize: '11px' }}>
-                          {(avail * factor).toFixed(2)} {item.alt_unit}
-                        </span>
+                      {isUtility ? (
+                        <span>{fmt.format(0)} / {item.unit}</span>
+                      ) : (
+                        <>{fmt.format(Number(item.purchase_rate || 0))} / <strong>{fmt.format(Number(item.selling_rate || 0))}</strong></>
                       )}
                     </td>
-                    <td style={{ fontWeight: 700, whiteSpace: 'nowrap' }}>{fmt.format(itemVal)}</td>
+                    <td style={{ whiteSpace: 'nowrap' }}>
+                      {isUtility ? (
+                        <strong style={{ color: '#0f172a' }}>Unlimited ({item.unit})</strong>
+                      ) : (
+                        <>
+                          <strong style={{ color: avail <= 5 ? '#dc2626' : '#0f172a' }}>
+                            {avail.toFixed(3)} {item.unit}
+                          </strong>
+                          {item.alt_unit && factor > 0 && (
+                            <span className="count-chip" style={{ marginLeft: '6px', padding: '2px 7px', fontSize: '11px' }}>
+                              {(avail * factor).toFixed(2)} {item.alt_unit}
+                            </span>
+                          )}
+                        </>
+                      )}
+                    </td>
+                    <td style={{ fontWeight: 700, whiteSpace: 'nowrap' }}>{fmt.format(isUtility ? 0 : itemVal)}</td>
                     <td>
                       <div className="button-row" style={{ flexWrap: 'nowrap' }}>
                         <button type="button" className="button secondary small-button" onClick={() => setLotsModalItem(item)}>
@@ -3224,6 +3237,12 @@ type BankAccountRow = {
   code: string;
   name: string;
   is_restricted: boolean;
+  is_invoice_default?: boolean;
+  bank_branch?: string;
+  bank_account_name?: string;
+  bank_account_no?: string;
+  bank_ifsc?: string;
+  upi_id?: string;
   active: boolean;
   balance: string;
 };
@@ -3243,7 +3262,29 @@ export function CompanyGovernancePanel({
   const [audit, setAudit] = useState<AuditEntry[]>([]);
   const [bankAccounts, setBankAccounts] = useState<BankAccountRow[]>([]);
   const [bankForm, setBankForm] = useState({ code: '', name: '', is_restricted: false });
-  const [editingBank, setEditingBank] = useState<{ id: number; code: string; name: string; is_restricted: boolean } | null>(null);
+  const [selectedInvoiceBankId, setSelectedInvoiceBankId] = useState<string>('');
+  const [showInvoiceBank, setShowInvoiceBank] = useState(false);
+  const [showBankAccounts, setShowBankAccounts] = useState(false);
+  const [invoiceBankForm, setInvoiceBankForm] = useState({
+    bank_name: company.bank_name || '',
+    bank_branch: company.bank_branch || '',
+    bank_account_name: company.bank_account_name || company.name || '',
+    bank_account_no: company.bank_account_no || '',
+    bank_ifsc: company.bank_ifsc || '',
+    upi_id: company.upi_id || '',
+  });
+  const loadBankIntoForm = (bk: BankAccountRow) => {
+    setSelectedInvoiceBankId(String(bk.id));
+    setInvoiceBankForm({
+      bank_name: bk.name || '',
+      bank_branch: bk.bank_branch || '',
+      bank_account_name: bk.bank_account_name || company.name || '',
+      bank_account_no: bk.bank_account_no || '',
+      bank_ifsc: bk.bank_ifsc || '',
+      upi_id: bk.upi_id || '',
+    });
+  };
+  const [editingBank, setEditingBank] = useState<BankAccountRow | null>(null);
   const [isAuditOpen, setIsAuditOpen] = useState(false);
   const [auditSearch, setAuditSearch] = useState('');
   const [expandedAudit, setExpandedAudit] = useState<Record<number, boolean>>({});
@@ -3262,6 +3303,10 @@ export function CompanyGovernancePanel({
     setYears(yearRows);
     setAudit(auditRows);
     setBankAccounts(bankRows);
+    if (bankRows.length > 0) {
+      const preferred = bankRows.find((b) => b.is_invoice_default) || bankRows.find((b) => !b.is_restricted) || bankRows[0];
+      if (preferred) loadBankIntoForm(preferred);
+    }
   };
   useEffect(() => {
     void refresh().catch((reason: unknown) => setError(reason instanceof Error ? reason.message : 'Could not load company governance.'));
@@ -3285,6 +3330,57 @@ export function CompanyGovernancePanel({
       await refresh();
     } catch (reason) { setError(reason instanceof Error ? reason.message : 'Could not update financial year.'); }
     finally { setBusy(false); }
+  };
+
+  const saveInvoiceBankDetails = async (event: FormEvent) => {
+    event.preventDefault();
+    setBusy(true);
+    setError('');
+    try {
+      if (selectedInvoiceBankId) {
+        await request(`/companies/${company.id}/bank-accounts/`, {
+          method: 'PATCH',
+          body: JSON.stringify({
+            id: Number(selectedInvoiceBankId),
+            name: invoiceBankForm.bank_name.trim(),
+            bank_branch: invoiceBankForm.bank_branch.trim(),
+            bank_account_name: invoiceBankForm.bank_account_name.trim(),
+            bank_account_no: invoiceBankForm.bank_account_no.trim(),
+            bank_ifsc: invoiceBankForm.bank_ifsc.trim().toUpperCase(),
+            upi_id: invoiceBankForm.upi_id.trim(),
+            is_invoice_default: true,
+          }),
+        });
+      } else {
+        await request(`/companies/${company.id}/`, {
+          method: 'PATCH',
+          body: JSON.stringify(invoiceBankForm),
+        });
+      }
+      await Promise.all([refresh(), onRefreshCompany ? onRefreshCompany() : Promise.resolve()]);
+      onMessage('Bank & UPI QR details saved to this bank account and set as active for Invoices.');
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : 'Could not save invoice bank details.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const setActiveInvoiceBank = async (bk: BankAccountRow) => {
+    setBusy(true);
+    setError('');
+    try {
+      await request(`/companies/${company.id}/bank-accounts/`, {
+        method: 'PATCH',
+        body: JSON.stringify({ id: bk.id, is_invoice_default: true }),
+      });
+      await Promise.all([refresh(), onRefreshCompany ? onRefreshCompany() : Promise.resolve()]);
+      onMessage(`${bk.code} · ${bk.name} is now active on Tax & Proforma Invoices.`);
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : 'Could not switch invoice bank.');
+    } finally {
+      setBusy(false);
+    }
   };
 
   const addBankAccount = async (event: FormEvent) => {
@@ -3335,6 +3431,12 @@ export function CompanyGovernancePanel({
           id: editingBank.id,
           name: editingBank.name.trim(),
           is_restricted: editingBank.is_restricted,
+          is_invoice_default: Boolean(editingBank.is_invoice_default),
+          bank_branch: (editingBank.bank_branch || '').trim(),
+          bank_account_name: (editingBank.bank_account_name || '').trim(),
+          bank_account_no: (editingBank.bank_account_no || '').trim(),
+          bank_ifsc: (editingBank.bank_ifsc || '').trim().toUpperCase(),
+          upi_id: (editingBank.upi_id || '').trim(),
         }),
       });
       const updatedName = editingBank.name.trim();
@@ -3370,6 +3472,91 @@ export function CompanyGovernancePanel({
     <div className="panel-heading"><div><h3>Two-Tier Bank Accounts, FY Period Lock &amp; Audit Trail</h3><p>Control Admin/CA-restricted reserve banks vs operating banks, lock accounting periods, and inspect all audit events.</p></div><button type="button" className="count-chip" style={{ cursor: 'pointer', border: '1px solid #cbd5e1' }} aria-expanded={isAuditOpen} onClick={() => setIsAuditOpen((prev) => !prev)} title={isAuditOpen ? 'Collapse Audit Trail' : 'Expand Audit Trail'}>{audit.length} audit events {isAuditOpen ? '▴' : '▾'}</button></div>
     {error && <div className="error-box">{error}</div>}
 
+    <div style={{ display: 'flex', gap: '10px', flexWrap: 'wrap', marginBottom: '16px' }}>
+      <button
+        type="button"
+        className={showInvoiceBank ? 'button primary' : 'button secondary'}
+        onClick={() => setShowInvoiceBank((v) => !v)}
+      >
+        {showInvoiceBank ? '▾ Hide Invoice Bank & UPI QR' : '▸ Invoice Bank & UPI Payment Details (QR)'}
+      </button>
+      <button
+        type="button"
+        className={showBankAccounts ? 'button primary' : 'button secondary'}
+        onClick={() => setShowBankAccounts((v) => !v)}
+      >
+        {showBankAccounts ? '▾ Hide Company Bank Accounts' : `▸ Company Bank Accounts (2-Tier · ${bankAccounts.length})`}
+      </button>
+    </div>
+
+    {showInvoiceBank && (
+    <div style={{ marginBottom: '20px', padding: '14px', borderRadius: '10px', border: '1px solid #cbd5e1', background: '#ffffff' }}>
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '10px', flexWrap: 'wrap', gap: '8px' }}>
+        <div>
+          <h4 style={{ margin: 0 }}>Invoice Bank &amp; UPI Payment Details (with QR Code)</h4>
+          <p className="muted" style={{ margin: '2px 0 0', fontSize: '12px' }}>
+            Shown on Tax Invoices &amp; Proforma Invoices along with Scan &amp; Pay UPI QR code.
+          </p>
+        </div>
+        {invoiceBankForm.upi_id && (
+          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', background: '#f8fafc', padding: '6px 10px', borderRadius: '8px', border: '1px solid #cbd5e1' }}>
+            <img
+              src={`https://api.qrserver.com/v1/create-qr-code/?size=96x96&data=${encodeURIComponent(`upi://pay?pa=${invoiceBankForm.upi_id}&pn=${invoiceBankForm.bank_account_name || company.name}&cu=INR`)}`}
+              alt="UPI QR Preview"
+              style={{ width: '48px', height: '48px', borderRadius: '4px' }}
+            />
+            <div style={{ fontSize: '11px', color: '#0369a1', fontWeight: 700 }}>Live UPI QR<br /><span className="mono">{invoiceBankForm.upi_id}</span></div>
+          </div>
+        )}
+      </div>
+      <form className="form-grid" onSubmit={(event) => void saveInvoiceBankDetails(event)}>
+        {bankAccounts.length > 0 && (
+          <label className="form-wide">
+            Select Bank Account (Each bank saves its own details)
+            <select
+              disabled={!canConfigureBanks}
+              value={selectedInvoiceBankId}
+              onChange={(e) => {
+                const found = bankAccounts.find((b) => String(b.id) === e.target.value);
+                if (found) loadBankIntoForm(found);
+              }}
+            >
+              {bankAccounts.map((bk) => (
+                <option key={bk.id} value={bk.id}>
+                  {bk.code} · {bk.name} {bk.is_restricted ? '(Admin/CA Only)' : '(Operating Bank)'}{bk.is_invoice_default ? ' ★ Active on Invoice' : ''}
+                </option>
+              ))}
+            </select>
+          </label>
+        )}
+        <label>Bank Name
+          <input disabled={!canConfigureBanks} value={invoiceBankForm.bank_name} onChange={(e) => setInvoiceBankForm({ ...invoiceBankForm, bank_name: e.target.value })} placeholder="e.g. HDFC Bank" />
+        </label>
+        <label>Branch
+          <input disabled={!canConfigureBanks} value={invoiceBankForm.bank_branch} onChange={(e) => setInvoiceBankForm({ ...invoiceBankForm, bank_branch: e.target.value })} placeholder="e.g. Vastral Branch, Ahmedabad" />
+        </label>
+        <label>A/c Holder Name
+          <input disabled={!canConfigureBanks} value={invoiceBankForm.bank_account_name} onChange={(e) => setInvoiceBankForm({ ...invoiceBankForm, bank_account_name: e.target.value })} placeholder={company.name} />
+        </label>
+        <label>Account Number
+          <input disabled={!canConfigureBanks} className="mono" value={invoiceBankForm.bank_account_no} onChange={(e) => setInvoiceBankForm({ ...invoiceBankForm, bank_account_no: e.target.value })} placeholder="e.g. 50200012345678" />
+        </label>
+        <label>IFSC Code
+          <input disabled={!canConfigureBanks} className="mono" value={invoiceBankForm.bank_ifsc} onChange={(e) => setInvoiceBankForm({ ...invoiceBankForm, bank_ifsc: e.target.value.toUpperCase() })} placeholder="e.g. HDFC0000240" />
+        </label>
+        <label>UPI ID (for QR Code)
+          <input disabled={!canConfigureBanks} value={invoiceBankForm.upi_id} onChange={(e) => setInvoiceBankForm({ ...invoiceBankForm, upi_id: e.target.value })} placeholder="e.g. business@okaxis" />
+        </label>
+        {canConfigureBanks && (
+          <div className="form-actions form-wide">
+            <button type="submit" className="button primary" disabled={busy}>{busy ? 'Saving…' : 'Save Bank & UPI Details'}</button>
+          </div>
+        )}
+      </form>
+    </div>
+    )}
+
+    {showBankAccounts && (
     <div style={{ marginBottom: '20px', padding: '14px', borderRadius: '10px', border: '1px solid #e2e8f0', background: '#f8fafc' }}>
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '10px', flexWrap: 'wrap', gap: '8px' }}>
         <div>
@@ -3417,11 +3604,25 @@ export function CompanyGovernancePanel({
               {bankAccounts.map((bk) => (
                 <tr key={bk.id}>
                   <td className="mono">{bk.code}</td>
-                  <td><strong>{bk.name}</strong></td>
                   <td>
-                    <span className={`status ${bk.is_restricted ? 'locked' : 'posted'}`}>
-                      {bk.is_restricted ? 'Admin & CA Only' : 'Operating Bank'}
-                    </span>
+                    <strong>{bk.name}</strong>
+                    {(bk.bank_account_no || bk.bank_ifsc || bk.upi_id) && (
+                      <div className="muted" style={{ fontSize: '11.5px', marginTop: '2px' }}>
+                        {[bk.bank_account_no ? `A/c: ${bk.bank_account_no}` : '', bk.bank_ifsc ? `IFSC: ${bk.bank_ifsc}` : '', bk.upi_id ? `UPI: ${bk.upi_id}` : ''].filter(Boolean).join(' · ')}
+                      </div>
+                    )}
+                  </td>
+                  <td>
+                    <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap', alignItems: 'center' }}>
+                      <span className={`status ${bk.is_restricted ? 'locked' : 'posted'}`}>
+                        {bk.is_restricted ? 'Admin & CA Only' : 'Operating Bank'}
+                      </span>
+                      {bk.is_invoice_default && (
+                        <span className="status posted" style={{ background: '#e0f2fe', color: '#0369a1', border: '1px solid #bae6fd' }}>
+                          Active for Invoice
+                        </span>
+                      )}
+                    </div>
                   </td>
                   <td><strong>{moneyFmt.format(Number(bk.balance || 0))}</strong></td>
                   {canConfigureBanks && (
@@ -3433,16 +3634,21 @@ export function CompanyGovernancePanel({
                           disabled={busy}
                           onClick={() => {
                             setError('');
-                            setEditingBank({
-                              id: bk.id,
-                              code: bk.code,
-                              name: bk.name,
-                              is_restricted: bk.is_restricted,
-                            });
+                            setEditingBank({ ...bk });
                           }}
                         >
                           Edit
                         </button>
+                        {!bk.is_invoice_default && (
+                          <button
+                            type="button"
+                            className="button primary small-button"
+                            disabled={busy}
+                            onClick={() => void setActiveInvoiceBank(bk)}
+                          >
+                            Set for Invoice
+                          </button>
+                        )}
                         <button
                           type="button"
                           className="button secondary small-button"
@@ -3461,6 +3667,7 @@ export function CompanyGovernancePanel({
         </div>
       )}
     </div>
+    )}
 
     {editingBank && (
       <div
@@ -3498,6 +3705,56 @@ export function CompanyGovernancePanel({
                 onChange={(event) => setEditingBank({ ...editingBank, name: event.target.value })}
                 placeholder="e.g. HDFC Operating Current Bank"
               />
+            </label>
+            <label>
+              Branch
+              <input
+                value={editingBank.bank_branch || ''}
+                onChange={(event) => setEditingBank({ ...editingBank, bank_branch: event.target.value })}
+                placeholder="e.g. Vastral Branch, Ahmedabad"
+              />
+            </label>
+            <label>
+              A/c Holder Name
+              <input
+                value={editingBank.bank_account_name || ''}
+                onChange={(event) => setEditingBank({ ...editingBank, bank_account_name: event.target.value })}
+                placeholder={company.name}
+              />
+            </label>
+            <label>
+              Account Number
+              <input
+                className="mono"
+                value={editingBank.bank_account_no || ''}
+                onChange={(event) => setEditingBank({ ...editingBank, bank_account_no: event.target.value })}
+                placeholder="e.g. 50200012345678"
+              />
+            </label>
+            <label>
+              IFSC Code
+              <input
+                className="mono"
+                value={editingBank.bank_ifsc || ''}
+                onChange={(event) => setEditingBank({ ...editingBank, bank_ifsc: event.target.value.toUpperCase() })}
+                placeholder="e.g. HDFC0000240"
+              />
+            </label>
+            <label>
+              UPI ID (for QR Code)
+              <input
+                value={editingBank.upi_id || ''}
+                onChange={(event) => setEditingBank({ ...editingBank, upi_id: event.target.value })}
+                placeholder="e.g. business@okaxis"
+              />
+            </label>
+            <label className="check-inline form-wide">
+              <input
+                type="checkbox"
+                checked={Boolean(editingBank.is_invoice_default)}
+                onChange={(event) => setEditingBank({ ...editingBank, is_invoice_default: event.target.checked })}
+              />
+              <span>Use this bank account on Tax &amp; Proforma Invoices (Active for Invoice)</span>
             </label>
             <div className="form-actions form-wide">
               <label className="check-inline">

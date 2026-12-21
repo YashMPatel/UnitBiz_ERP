@@ -16,6 +16,12 @@ export interface Company {
 
 export interface CompanyDetails extends Company {
   fy_start_month: number;
+  bank_name?: string;
+  bank_branch?: string;
+  bank_account_name?: string;
+  bank_account_no?: string;
+  bank_ifsc?: string;
+  upi_id?: string;
   default_cost_centre: string | null;
   cost_centres: { id: number; code: string; name: string }[];
   accounts: { code: string; name: string; account_type: string; is_cash_or_bank?: boolean; is_restricted?: boolean }[];

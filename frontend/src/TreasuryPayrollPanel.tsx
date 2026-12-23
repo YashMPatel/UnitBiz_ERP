@@ -126,9 +126,11 @@ export function TreasuryPayrollPanel(props: PanelProps) {
   const [ledgerFilter, setLedgerFilter] = useState<'ALL' | 'PLUS' | 'MINUS'>('ALL');
   const [ledgerSearch, setLedgerSearch] = useState('');
 
-  // Inline Quick Add Worker
+  // Inline Quick Add Employee
   const [newWorkerName, setNewWorkerName] = useState('');
   const [newWorkerPhone, setNewWorkerPhone] = useState('');
+  const [newWorkerUnit, setNewWorkerUnit] = useState(props.staffLocked ? (props.company.default_cost_centre || 'FACTORY') : 'FACTORY');
+  const [newWorkerRole, setNewWorkerRole] = useState('');
 
   // Print states
   const [slipsPrint, setSlipsPrint] = useState<PayslipPrintData[] | null>(null);
@@ -313,12 +315,19 @@ export function TreasuryPayrollPanel(props: PanelProps) {
     try {
       await request(`/companies/${props.company.id}/parties/`, {
         method: 'POST',
-        body: JSON.stringify({ party_type: 'WORKER', name: newWorkerName.trim(), phone: newWorkerPhone.trim() }),
+        body: JSON.stringify({
+          party_type: 'WORKER',
+          name: newWorkerName.trim(),
+          phone: newWorkerPhone.trim(),
+          city: newWorkerUnit,
+          address: newWorkerRole.trim(),
+        }),
       });
       setNewWorkerName('');
       setNewWorkerPhone('');
+      setNewWorkerRole('');
       await refresh();
-      props.onMessage('Staff / Worker added to directory.');
+      props.onMessage('Employee added to directory.');
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : 'Could not add worker.');
     } finally { setBusy(false); }
@@ -661,14 +670,20 @@ export function TreasuryPayrollPanel(props: PanelProps) {
         </div>
       </section>
 
-      {/* Register Worker Quick Bar */}
+      {/* Employee Directory Quick Bar */}
       <section className="panel">
         <form className="form-grid" onSubmit={(e) => void handleCreateWorker(e)}>
-          <label>Quick Add Staff / Worker Name *<input required value={newWorkerName} onChange={(e) => setNewWorkerName(e.target.value)} placeholder="e.g. Ramesh Kumar" /></label>
-          <label>Worker Phone (10 digits)<input type="tel" inputMode="numeric" maxLength={10} pattern="\d{10}" value={newWorkerPhone} onChange={(e) => setNewWorkerPhone(e.target.value.replace(/\D/g, '').slice(0, 10))} placeholder="Optional 10-digit mobile" /></label>
-          <div className="form-actions">
-            <span className="muted">{workers.length} registered worker(s)</span>
-            <button className="button secondary" disabled={busy}><Plus size={14} /> Add Worker Party</button>
+          <label>Employee Name *<input required value={newWorkerName} onChange={(e) => setNewWorkerName(e.target.value)} placeholder="e.g. Ramesh Kumar" /></label>
+          <label>Phone (10 digits)<input type="tel" inputMode="numeric" maxLength={10} pattern="\d{10}" value={newWorkerPhone} onChange={(e) => setNewWorkerPhone(e.target.value.replace(/\D/g, '').slice(0, 10))} placeholder="10-digit mobile" /></label>
+          <label>Unit / Cost Centre
+            <select disabled={props.staffLocked} value={newWorkerUnit} onChange={(e) => setNewWorkerUnit(e.target.value)}>
+              {props.costCentres.map((c) => <option key={c.code} value={c.code}>{c.name} ({c.code})</option>)}
+            </select>
+          </label>
+          <label>Designation<input value={newWorkerRole} onChange={(e) => setNewWorkerRole(e.target.value)} placeholder="e.g. Operator, Supervisor, Helper" /></label>
+          <div className="form-actions form-wide">
+            <span className="muted">{workers.length} registered employee(s)</span>
+            <button className="button secondary" disabled={busy}><Plus size={14} /> Add Employee</button>
           </div>
         </form>
       </section>

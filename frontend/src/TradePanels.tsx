@@ -313,6 +313,7 @@ export function SellingPanel(props: PanelProps) {
           voucher_date: pi.date,
           narration: pi.narration || '[PROFORMA INVOICE]',
           party_id: pi.party_id,
+          party: pi.party_name || pi.party || '',
           party_name: pi.party_name || '',
           cost_centre_id: pi.cost_centre_id,
           date: pi.date,
@@ -663,7 +664,10 @@ export function SellingPanel(props: PanelProps) {
                             }
                             setShowModal(true);
                           }}>Convert → Tax Invoice</button>
-                          <button type="button" className="button secondary small-button" onClick={async () => {
+                          <button type="button" className="button secondary small-button" disabled={busy} onClick={async () => {
+                            if (busy) return;
+                            if (!window.confirm(`Send Proforma ${v.number} to Factory Dispatch Queue?`)) return;
+                            setBusy(true);
                             try {
                               setError('');
                                                             const meta = (v.metadata || {}) as Record<string, any>;
@@ -743,6 +747,8 @@ export function SellingPanel(props: PanelProps) {
                               await props.onRefresh();
                             } catch (err: any) {
                               setError(err?.message || 'Failed to send to Factory.');
+                            } finally {
+                              setBusy(false);
                             }
                           }}>Send to Factory</button>
                           </>
@@ -2300,12 +2306,15 @@ export function PaymentsPanel(props: PanelProps) {
   const [error, setError] = useState('');
   const [idemKey, setIdemKey] = useState(() => newIdemKey());
 
+  const defaultBankCode = props.company.accounts.find((a) => a.is_cash_or_bank && a.code !== '1010' && !a.is_restricted)?.code
+    || props.company.accounts.find((a) => a.is_cash_or_bank)?.code
+    || '1010';
   const [form, setForm] = useState({
     transaction: 'REC' as 'REC' | 'PAY', date: today(), cost_centre: defaultCC,
-    party_id: '', account_code: '1000', ref_voucher: '', amount: '',
+    party_id: '', account_code: defaultBankCode, ref_voucher: '', amount: '',
     utr_or_cheque: '', cleared_date: '', narration: '',
   });
-  const [recoForm, setRecoForm] = useState({ voucher_id: '', bank_account: '1000', utr_or_cheque: '', cleared_date: today() });
+  const [recoForm, setRecoForm] = useState({ voucher_id: '', bank_account: defaultBankCode, utr_or_cheque: '', cleared_date: today() });
 
   const refresh = async () => {
     const [pRows, vRows, rRows] = await Promise.all([
@@ -2430,7 +2439,7 @@ export function PaymentsPanel(props: PanelProps) {
                 {payVouchers.map((v) => (
                   <tr key={v.id}>
                     <td className="mono">{v.number}</td><td>{v.date}</td>
-                    <td>{v.type === 'REC' ? 'Receipt (In)' : 'Payment (Out)'}</td>
+                    <td>{v.type === 'REC' ? 'Receipt (In)' : (v.number.includes('CWD') || (v.metadata as any)?.is_contra) ? 'Contra (Bank Transfer)' : 'Payment (Out)'}</td>
                     <td>{v.party || '—'}</td>
                     <td>{v.metadata?.payment_mode || 'BANK'}</td>
                     <td className="mono">{v.utr_or_cheque || '—'}</td>

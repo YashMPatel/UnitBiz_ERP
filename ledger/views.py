@@ -672,21 +672,36 @@ def delete_voucher_view(request, voucher_id):
             voucher = Voucher.objects.get(pk=voucher_id)
             membership = _membership(request.user, voucher.company_id)
             payload = _json(request)
+            if payload.get("dispatch_only"):
+                if membership.role == Membership.Role.STAFF and (
+                    not membership.default_cost_centre or membership.default_cost_centre.code != "FACTORY"
+                ):
+                    return _error(PermissionDenied("Only Factory staff or managers can submit or update Factory Dispatch LR details."))
+                if "narration" in payload:
+                    voucher.narration = str(payload["narration"])
+                if isinstance(payload.get("metadata"), dict):
+                    merged_meta = dict(voucher.metadata or {})
+                    merged_meta.update(payload["metadata"])
+                    voucher.metadata = merged_meta
+                voucher.save(update_fields=["narration", "metadata"])
+                return JsonResponse({"id": voucher.id, "number": voucher.number, "status": voucher.status})
             cost_centre = _cost_centre_for(membership, payload.get("cost_centre", voucher.cost_centre.code))
-            party = None
-            if payload.get("party_id"):
-                party = Party.objects.get(company=membership.company, pk=payload["party_id"], active=True)
+            party = voucher.party
+            if "party_id" in payload:
+                party = Party.objects.get(company=membership.company, pk=payload["party_id"], active=True) if payload.get("party_id") else None
             updated = update_draft(
                 voucher_id=voucher_id, actor=request.user,
-                voucher_date=date.fromisoformat(payload["date"]),
-                cost_centre=cost_centre, narration=payload.get("narration", ""),
-                lines=payload["lines"], metadata=payload.get("metadata", {}),
-                party=party, gross_amount=payload.get("gross_amount", 0),
-                base_amount=payload.get("base_amount", 0), tax_amount=payload.get("tax_amount", 0),
-                other_cuts=payload.get("other_cuts", 0),
-                payment_status=payload.get("payment_status", "UNPAID"),
-                utr_or_cheque=payload.get("utr_or_cheque", ""),
-                cleared_date=date.fromisoformat(payload["cleared_date"]) if payload.get("cleared_date") else None,
+                voucher_date=date.fromisoformat(payload.get("date") or voucher.voucher_date.isoformat()),
+                cost_centre=cost_centre, narration=payload.get("narration", voucher.narration),
+                lines=payload["lines"], metadata=payload.get("metadata", voucher.metadata or {}),
+                party=party,
+                gross_amount=payload.get("gross_amount", voucher.gross_amount),
+                base_amount=payload.get("base_amount", voucher.base_amount),
+                tax_amount=payload.get("tax_amount", voucher.tax_amount),
+                other_cuts=payload.get("other_cuts", voucher.other_cuts),
+                payment_status=payload.get("payment_status", voucher.payment_status),
+                utr_or_cheque=payload.get("utr_or_cheque", voucher.utr_or_cheque),
+                cleared_date=date.fromisoformat(payload["cleared_date"]) if payload.get("cleared_date") else voucher.cleared_date,
                 lot_allocations=payload.get("lot_allocations", []),
             )
             return JsonResponse({"id": updated.id, "number": updated.number, "status": updated.status})
@@ -3913,6 +3928,7 @@ def _serialize_proforma(p):
         "date": str(p.date),
         "due_date": str(p.due_date) if p.due_date else "",
         "party_id": p.party_id,
+        "party": p.party.name if p.party_id else "",
         "party_name": p.party.name if p.party_id else "",
         "cost_centre_id": p.cost_centre_id,
         "payment_mode": p.payment_mode,
@@ -3940,8 +3956,13 @@ def proformas(request, company_id):
     from datetime import date as _dt_date
     from decimal import Decimal as _Dec
 
-    last_pi = ProformaInvoice.objects.filter(company_id=company_id).order_by("-id").first()
-    next_num = (last_pi.id + 1) if last_pi else 1
+    existing_nums = ProformaInvoice.objects.filter(company_id=company_id).values_list("number", flat=True)
+    max_num = 0
+    for n_str in existing_nums:
+        m = re.match(r"^PI-(\d+)$", str(n_str or "").strip(), re.IGNORECASE)
+        if m:
+            max_num = max(max_num, int(m.group(1)))
+    next_num = max_num + 1
     number = data.get("number") or f"PI-{next_num:04d}"
     while ProformaInvoice.objects.filter(company_id=company_id, number=number).exists():
         next_num += 1

@@ -39,6 +39,7 @@ export interface InvoiceLine {
   lineTotal?: number;
   hsnCode?: string;
   discountPct?: number;
+  weightKg?: number;
 }
 
 export interface SalesInvoicePrintProps {
@@ -731,6 +732,7 @@ export function SalesInvoicePrint({
         ? 'JOB WORK INVOICE (SAC 9988)'
         : 'TAX INVOICE';
   const totalWeightKg = lines.reduce((sum, l) => {
+    if (l.weightKg && l.weightKg > 0) return sum + l.weightKg;
     const u = String(l.unit || '').trim().toLowerCase();
     const q = Number(l.quantity || 0);
     if (['kg', 'kgs', 'kilogram', 'kilograms'].includes(u)) return sum + q;
@@ -825,6 +827,7 @@ export function SalesInvoicePrint({
                         )}
                         <div style={{ fontSize: '10px', color: '#64748b', marginTop: '2px' }}>
                           HSN/SAC: {line.hsnCode || '-'} | Unit: {line.unit || 'Nos'}
+                          {line.weightKg && line.weightKg > 0 ? ` | Net Weight: ${Number(line.weightKg.toFixed(3))} Kg` : ''}
                         </div>
                       </td>
                       <td style={{ padding: '10px 8px', textAlign: 'right', verticalAlign: 'top', fontWeight: 600 }}>
@@ -1374,11 +1377,9 @@ export function PaymentVoucherPrint({
   locale = DEFAULT_LOCALE[currency],
   authorizedSignatory = 'Authorized Signatory',
 }: PaymentVoucherPrintProps): ReactNode {
-  const noteStr = String(notes || '');
-  const isProforma = noteStr.includes('[PROFORMA INVOICE]') || String(invoiceNumber || '').trim().toUpperCase().startsWith('PI-');
-  const cleanDocNo = String(invoiceNumber || '0001').replace(/^#/, '').replace(/[^a-zA-Z0-9_-]+/g, '_');
-  const cleanCust = String(customer.name || 'Customer').trim().replace(/[^a-zA-Z0-9]+/g, '_').replace(/^_+|_+$/g, '');
-  const pdfFileName = `${isProforma ? 'Proforma_Invoice' : 'Invoice'}_${cleanDocNo}_${cleanCust}`;
+  const cleanDocNo = String(voucherNumber || '0001').replace(/^#/, '').replace(/[^a-zA-Z0-9_-]+/g, '_');
+  const cleanParty = String(partyName || 'Party').trim().replace(/[^a-zA-Z0-9]+/g, '_').replace(/^_+|_+$/g, '');
+  const pdfFileName = `Voucher_${cleanDocNo}_${cleanParty}`;
   const { rootRef, print } = usePrintRoot(pdfFileName);
   const [copyCount, setCopyCount] = useState<1 | 2 | 3>(1);
   const allCopies = ['ORIGINAL (PARTY COPY)', 'DUPLICATE (COUNTER COPY)', 'ACCOUNTS / AUDIT COPY'];

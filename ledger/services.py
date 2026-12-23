@@ -395,9 +395,14 @@ def post_voucher(*, voucher_id, actor):
                 raise PermissionDenied(
                     f"Voucher amount {approval_amount} exceeds your role approval limit {effective_limit}."
                 )
-        elif membership.approval_limit > 0 and approval_amount > membership.approval_limit:
+        elif membership.approval_limit > 0:
+            if approval_amount > membership.approval_limit:
+                raise PermissionDenied(
+                    f"Voucher amount {approval_amount} exceeds your approval limit {membership.approval_limit}."
+                )
+        elif voucher.voucher_type in {"PAY", "EXP"}:
             raise PermissionDenied(
-                f"Voucher amount {approval_amount} exceeds your approval limit {membership.approval_limit}."
+                f"Payment/Expense amount {approval_amount} requires approval from Manager, GM, CEO, CA, or Admin (your approval limit is 0.00)."
             )
     entry_kind = voucher.metadata.get("entry_kind")
     doc_prefix = (voucher.metadata or {}).get("doc_prefix")

@@ -861,6 +861,9 @@ export function InventoryPanel(props: PanelProps & { module: 'stock' | 'stock_le
   const [items, setItems] = useState<Item[]>([]);
   const [lots, setLots] = useState<Lot[]>([]);
   const [movements, setMovements] = useState<Record<string, string>[]>([]);
+  const [movementDateAsc, setMovementDateAsc] = useState(true);
+  const [showReceiveLot, setShowReceiveLot] = useState(false);
+  const [showLotsRegister, setShowLotsRegister] = useState(false);
   const [error, setError] = useState('');
   const [modalError, setModalError] = useState('');
   const [showItemModal, setShowItemModal] = useState(false);
@@ -1024,6 +1027,20 @@ export function InventoryPanel(props: PanelProps & { module: 'stock' | 'stock_le
       </div>
       {props.module === 'stock' ? (
         <div className="button-row">
+          <button
+            type="button"
+            className={showReceiveLot ? 'button primary' : 'button secondary'}
+            onClick={() => setShowReceiveLot((v) => !v)}
+          >
+            <Plus size={15} /> {showReceiveLot ? 'Hide Receive Lot' : 'Receive FIFO Lot'}
+          </button>
+          <button
+            type="button"
+            className={showLotsRegister ? 'button primary' : 'button secondary'}
+            onClick={() => setShowLotsRegister((v) => !v)}
+          >
+            <Layers size={15} /> FIFO Lots ({lots.length})
+          </button>
           {props.costCentres.length > 1 && (
             <button
               type="button"
@@ -1055,6 +1072,41 @@ export function InventoryPanel(props: PanelProps & { module: 'stock' | 'stock_le
       )}
     </div>
     {error && <div className="error-box">{error}</div>}
+    {props.module === 'stock' && showReceiveLot && (
+      <form className="form-grid" style={{ marginBottom: '16px', padding: '14px', border: '1px solid #cbd5e1', borderRadius: '10px', background: '#f8fafc' }} onSubmit={(event) => void submitLot(event)}>
+        <h4 className="form-wide" style={{ margin: 0 }}>Receive a New, Distinct FIFO Lot (Opening / Manual Stock)</h4>
+        <label>Item<select required value={lotForm.item_id} onChange={(event) => setLotForm({ ...lotForm, item_id: event.target.value })}><option value="">Select item</option>{items.map((item) => <option key={item.id} value={item.id}>{item.sku} · {item.name}</option>)}</select></label>
+        <label>Lot number<input required value={lotForm.lot_number} onChange={(event) => setLotForm({ ...lotForm, lot_number: event.target.value })} /></label>
+        <label>Received date<input type="date" required value={lotForm.received_date} onChange={(event) => setLotForm({ ...lotForm, received_date: event.target.value })} /></label>
+        <label>Quantity<input type="number" min="0.001" step="0.001" required value={lotForm.quantity} onChange={(event) => setLotForm({ ...lotForm, quantity: event.target.value })} /></label>
+        <label>Unit cost ({props.company.currency})<input type="number" min="0.0001" step="0.0001" required value={lotForm.unit_cost} onChange={(event) => setLotForm({ ...lotForm, unit_cost: event.target.value })} /></label>
+        <label>Batch specs<input value={lotForm.batch_specs} onChange={(event) => setLotForm({ ...lotForm, batch_specs: event.target.value })} /></label>
+        <div className="form-actions form-wide"><span>Creates balanced inventory / payable draft</span><button className="button primary" disabled={busy}>Create receipt draft</button></div>
+      </form>
+    )}
+    {props.module === 'stock' && showLotsRegister && lots.length > 0 && (
+      <div style={{ marginBottom: '16px', padding: '14px', border: '1px solid #cbd5e1', borderRadius: '10px', background: '#f8fafc' }}>
+        <h4 style={{ margin: '0 0 10px 0' }}>FIFO Lots Register ({lots.length})</h4>
+        <div className="table-scroll">
+          <table>
+            <thead><tr><th>Item</th><th>Lot No.</th><th>Date</th><th>Available Qty</th><th>Unit Cost</th><th>Lot Value</th><th>Batch Specs</th></tr></thead>
+            <tbody>
+              {lots.map((lt) => (
+                <tr key={lt.id}>
+                  <td>{lt.item} ({lt.sku})</td>
+                  <td className="mono">{lt.lot_number}</td>
+                  <td>{lt.received_date}</td>
+                  <td>{lt.available_quantity} {lt.unit}</td>
+                  <td>{lt.unit_cost}</td>
+                  <td><strong>{fmt.format(Number(lt.available_quantity) * Number(lt.unit_cost))}</strong></td>
+                  <td>{lt.batch_specs || '—'}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </div>
+    )}
     {props.module === 'stock' && <>
       <div className="opening-cards" style={{ marginBottom: '16px', marginTop: 0 }}>
         <div><strong>Total SKUs</strong><small style={{ fontSize: '18px', fontWeight: 800, color: '#0f172a' }}>{items.length} Products</small><small>Active Company Catalog</small></div>
@@ -1155,16 +1207,6 @@ export function InventoryPanel(props: PanelProps & { module: 'stock' | 'stock_le
           </table>
         </div>
       )}
-
-      <form className="form-grid" style={{ marginTop: '18px' }} onSubmit={(event) => void submitLot(event)}><h4 className="form-wide">Receive a New, Distinct FIFO Lot</h4>
-        <label>Item<select required value={lotForm.item_id} onChange={(event) => setLotForm({ ...lotForm, item_id: event.target.value })}><option value="">Select item</option>{items.map((item) => <option key={item.id} value={item.id}>{item.sku} · {item.name}</option>)}</select></label>
-        <label>Lot number<input required value={lotForm.lot_number} onChange={(event) => setLotForm({ ...lotForm, lot_number: event.target.value })} /></label>
-        <label>Received date<input type="date" required value={lotForm.received_date} onChange={(event) => setLotForm({ ...lotForm, received_date: event.target.value })} /></label>
-        <label>Quantity<input type="number" min="0.001" step="0.001" required value={lotForm.quantity} onChange={(event) => setLotForm({ ...lotForm, quantity: event.target.value })} /></label>
-        <label>Unit cost ({props.company.currency})<input type="number" min="0.0001" step="0.0001" required value={lotForm.unit_cost} onChange={(event) => setLotForm({ ...lotForm, unit_cost: event.target.value })} /></label>
-        <label>Batch specs<input value={lotForm.batch_specs} onChange={(event) => setLotForm({ ...lotForm, batch_specs: event.target.value })} /></label>
-        <div className="form-actions form-wide"><span>Creates balanced inventory / payable draft</span><button className="button primary" disabled={busy}>Create receipt draft</button></div>
-      </form>
     </>}
     {props.module === 'stock_ledger' && (
       <>
@@ -1281,8 +1323,8 @@ export function InventoryPanel(props: PanelProps & { module: 'stock' | 'stock_le
           </div>
         )}
 
-        {movements.length === 0 ? <PanelEmpty text="No approved stock movements yet." /> : <div className="table-scroll"><table><thead><tr><th>Date</th><th>Item</th><th>Lot No.</th><th>Voucher</th><th>Cost Centre</th><th>In (+)</th><th>Out (-)</th><th>Balance</th></tr></thead><tbody>
-          {movements.map((row, index) => <tr key={`${row.id}-${index}`}><td>{row.date}</td><td>{row.item}</td><td className="mono">{row.lot}</td><td className="mono">{row.voucher}</td><td>{row.cost_centre}</td><td style={{ color: Number(row.quantity_in) > 0 ? '#15803d' : undefined, fontWeight: 700 }}>{Number(row.quantity_in) > 0 ? `+${row.quantity_in}` : '—'}</td><td style={{ color: Number(row.quantity_out) > 0 ? '#dc2626' : undefined, fontWeight: 700 }}>{Number(row.quantity_out) > 0 ? `-${row.quantity_out}` : '—'}</td><td style={{ fontWeight: 800 }}>{row.balance}</td></tr>)}
+        {movements.length === 0 ? <PanelEmpty text="No approved stock movements yet." /> : <div className="table-scroll"><table><thead><tr><th><button type="button" onClick={() => setMovementDateAsc((v) => !v)} style={{ background: 'transparent', border: 'none', padding: 0, font: 'inherit', fontWeight: 700, color: 'inherit', cursor: 'pointer' }} title="Click to reverse date order">DATE {movementDateAsc ? '▴' : '▾'}</button></th><th>Item</th><th>Lot No.</th><th>Voucher</th><th>Cost Centre</th><th>In (+)</th><th>Out (-)</th><th>Balance</th></tr></thead><tbody>
+          {(movementDateAsc ? movements : [...movements].reverse()).map((row, index) => <tr key={`${row.id}-${index}`}><td>{row.date}</td><td>{row.item}</td><td className="mono">{row.lot}</td><td className="mono">{row.voucher}</td><td>{row.cost_centre}</td><td style={{ color: Number(row.quantity_in) > 0 ? '#15803d' : undefined, fontWeight: 700 }}>{Number(row.quantity_in) > 0 ? `+${row.quantity_in}` : '—'}</td><td style={{ color: Number(row.quantity_out) > 0 ? '#dc2626' : undefined, fontWeight: 700 }}>{Number(row.quantity_out) > 0 ? `-${row.quantity_out}` : '—'}</td><td style={{ fontWeight: 800 }}>{row.balance}</td></tr>)}
         </tbody></table></div>}
       </>
     )}
@@ -1332,7 +1374,18 @@ export function InventoryPanel(props: PanelProps & { module: 'stock' | 'stock_le
             </label>
             <label>
               Primary Unit *
-              <input required value={itemForm.unit} onChange={(event) => setItemForm({ ...itemForm, unit: event.target.value })} placeholder="pcs / kg / ltr" />
+              <select
+                required
+                value={itemForm.unit}
+                onChange={(event) => setItemForm({ ...itemForm, unit: event.target.value })}
+              >
+                {['Nos', 'Pcs', 'Kg', 'Ltr', 'Mtr', 'Gm', 'Ton', 'Box', 'Roll', 'Sheet', 'Coil'].map((u) => (
+                  <option key={u} value={u}>{u}</option>
+                ))}
+                {itemForm.unit && !['Nos', 'Pcs', 'Kg', 'Ltr', 'Mtr', 'Gm', 'Ton', 'Box', 'Roll', 'Sheet', 'Coil'].includes(itemForm.unit) && (
+                  <option value={itemForm.unit}>{itemForm.unit}</option>
+                )}
+              </select>
             </label>
             <label>
               HSN / SAC Code
@@ -1344,7 +1397,17 @@ export function InventoryPanel(props: PanelProps & { module: 'stock' | 'stock_le
             </label>
             <label>
               Alternate Unit (Optional)
-              <input value={itemForm.alt_unit} onChange={(event) => setItemForm({ ...itemForm, alt_unit: event.target.value })} placeholder="e.g. Box / Sheet" />
+              <input
+                list="alt-unit-options"
+                value={itemForm.alt_unit}
+                onChange={(event) => setItemForm({ ...itemForm, alt_unit: event.target.value })}
+                placeholder="Select or type: Box / Loose / Barrel / Tin / Roll..."
+              />
+              <datalist id="alt-unit-options">
+                {['Box', 'Loose', 'Barrel', 'Tin', 'Bunch', 'Roll', 'Sheet', 'Coil', 'Bag', 'Drum', 'Nos', 'Pcs', 'Kg', 'Ltr', 'Mtr'].map((u) => (
+                  <option key={u} value={u} />
+                ))}
+              </datalist>
             </label>
             <label>
               Alt Unit Factor (per 1 {itemForm.unit || 'unit'})

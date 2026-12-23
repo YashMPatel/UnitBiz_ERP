@@ -216,8 +216,7 @@ export function ProductionPanel(props: {
       await request(`/vouchers/${v.id}/`, {
         method: 'PATCH',
         body: JSON.stringify({
-          date: v.date,
-          lines: v.lines || [],
+          dispatch_only: true,
           narration: String(v.narration || '').includes('[DISPATCHED]')
             ? v.narration
             : `${v.narration || '[FACTORY DISPATCH]'} [DISPATCHED: ${lrText}]`,
@@ -1078,6 +1077,7 @@ export function ProductionPanel(props: {
                 <tbody>
                   {dispatches.map((d: any) => {
                     const isDispatched = d.metadata?.dispatch_status === 'DISPATCHED';
+                    const canSubmitDispatch = !props.staffLocked || props.company.default_cost_centre === 'FACTORY';
                     const lineItems = Array.isArray(d.metadata?.line_items) ? d.metadata.line_items : [];
                     const itemsText = lineItems.length > 0
                       ? lineItems.map((it: any) => `${it.item_name || it.name || 'Item'} (${it.quantity || 0} ${it.unit || ''})`).join(', ')
@@ -1097,20 +1097,26 @@ export function ProductionPanel(props: {
                         <td>
                           <input
                             type="text"
+                            readOnly={!canSubmitDispatch}
+                            disabled={!canSubmitDispatch}
                             placeholder="e.g. VRL LR-8841 · GJ-01-AB-1234"
                             value={dispatchRefs[d.id] ?? String(d.metadata?.transport_ref || '')}
                             onChange={(e) => setDispatchRefs({ ...dispatchRefs, [d.id]: e.target.value })}
-                            style={{ width: '230px', padding: '5px 8px', fontSize: '12.5px' }}
+                            style={{ width: '230px', padding: '5px 8px', fontSize: '12.5px', background: canSubmitDispatch ? '#ffffff' : '#f1f5f9' }}
                           />
                         </td>
                         <td>
-                          <button
-                            type="button"
-                            className="button primary small-button"
-                            onClick={() => void submitFactoryDispatch(d)}
-                          >
-                            {isDispatched ? 'Update LR' : 'Submit Dispatch'}
-                          </button>
+                          {canSubmitDispatch ? (
+                            <button
+                              type="button"
+                              className="button primary small-button"
+                              onClick={() => void submitFactoryDispatch(d)}
+                            >
+                              {isDispatched ? 'Update LR' : 'Submit Dispatch'}
+                            </button>
+                          ) : (
+                            <span className="muted" style={{ fontSize: '12px', fontWeight: 600 }}>Factory Only</span>
+                          )}
                         </td>
                       </tr>
                     );

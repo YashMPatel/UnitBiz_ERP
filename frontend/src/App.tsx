@@ -258,7 +258,27 @@ export default function App() {
         else if (user) logout();
         return;
       }
-      if (!user || !company || module) return;
+      if (!user || !company) return;
+      if (module) {
+        if (['ArrowDown', 'ArrowRight', 'ArrowUp', 'ArrowLeft'].includes(event.key)) {
+          const focusables = Array.from(
+            document.querySelectorAll<HTMLElement>('.workspace button:not([disabled]), .workspace a[href], .workspace [tabindex]:not([tabindex="-1"])'),
+          ).filter((el) => el.offsetParent !== null);
+          if (focusables.length === 0) return;
+          event.preventDefault();
+          const activeIdx = focusables.indexOf(document.activeElement as HTMLElement);
+          const step = (event.key === 'ArrowDown' || event.key === 'ArrowRight') ? 1 : -1;
+          const nextIdx = activeIdx < 0
+            ? (step > 0 ? 0 : focusables.length - 1)
+            : (activeIdx + step + focusables.length) % focusables.length;
+          const nextEl = focusables[nextIdx];
+          if (nextEl) {
+            nextEl.focus({ preventScroll: true });
+            nextEl.scrollIntoView({ behavior: 'auto', block: 'nearest' });
+          }
+        }
+        return;
+      }
       const visibleModules = allModules.filter(([key]) => canAccessModule(user, company, key));
       if (visibleModules.length === 0) return;
       const selectByKey = (idx: number) => {
@@ -496,6 +516,7 @@ export default function App() {
             </button>
           </div>
 
+          {!hubKpis.restricted && (
           <div className="hub-kpi-grid">
             <div className="hub-kpi-card">
               <div>
@@ -538,6 +559,7 @@ export default function App() {
               </div>
             </div>
           </div>
+          )}
         </div>
         {message && <div className="notice" role="status">{message}<button onClick={() => setMessage('')} aria-label="Dismiss">×</button></div>}
         <div className="module-groups">

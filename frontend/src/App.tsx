@@ -8,6 +8,7 @@ import {
 } from 'lucide-react';
 import type { LucideIcon } from 'lucide-react';
 import { InstallShareModal } from './InstallShareModal';
+import { UserGuideModal } from './UserGuideModal';
 import { request, requestBlob } from './api';
 import {
   CompanyGovernancePanel, DirectoryPanel, InventoryPanel, LedgerPanel,
@@ -82,6 +83,7 @@ export default function App() {
   const [message, setMessage] = useState('');
   const [showCreateCompany, setShowCreateCompany] = useState(false);
   const [showShare, setShowShare] = useState(false);
+  const [showGuide, setShowGuide] = useState(false);
   const [showProfile, setShowProfile] = useState(false);
   const [showProfileModal, setShowProfileModal] = useState(false);
   const [companySelection, setCompanySelection] = useState(0);
@@ -401,9 +403,11 @@ export default function App() {
         onOpenProfileModal={() => { setShowProfile(false); setShowProfileModal(true); }}
         onSwitchCompany={() => { setShowProfile(false); setModule(null); setCompany(null); }}
         onOpenShare={() => { setShowProfile(false); setShowShare(true); }}
+        onOpenGuide={() => { setShowProfile(false); setShowGuide(true); }}
         onLogout={logout}
       />
       {showShare && <InstallShareModal onClose={() => setShowShare(false)} />}
+      {showGuide && <UserGuideModal onClose={() => setShowGuide(false)} />}
       {showProfileModal && (
         <UserProfileDialog
           company={company}
@@ -469,6 +473,9 @@ export default function App() {
                 <button type="button" onClick={() => { setShowProfile(false); setShowShare(true); }}>
                   <QrCode size={15} /> Install / Share App
                 </button>
+                <button type="button" onClick={() => { setShowProfile(false); setShowGuide(true); }}>
+                  <BookOpen size={15} /> User Guide &amp; Demo Flow
+                </button>
                 <button type="button" className="danger" onClick={logout}>
                   <LogOut size={15} /> Sign out
                 </button>
@@ -478,6 +485,7 @@ export default function App() {
         </div>
       </header>
       {showShare && <InstallShareModal onClose={() => setShowShare(false)} />}
+      {showGuide && <UserGuideModal onClose={() => setShowGuide(false)} />}
       {showProfileModal && (
         <UserProfileDialog
           company={company}
@@ -645,6 +653,7 @@ function Login(props: {
   const [showForgot, setShowForgot] = useState(false);
   const [showSignup, setShowSignup] = useState(false);
   const [showAccessRequest, setShowAccessRequest] = useState(false);
+  const [showGuide, setShowGuide] = useState(false);
   const [error, setError] = useState('');
 
   useEffect(() => {
@@ -714,12 +723,14 @@ function Login(props: {
             <button type="button" className="text-button login-signup-link" onClick={() => setShowSignup(true)}>Create Company / Sign Up</button>
           </div>
         </div>
-        <div className="login-share-wrap">
+        <div className="login-share-wrap" style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', justifyContent: 'center' }}>
           <button type="button" className="login-share-btn" onClick={props.onShowShare}><QrCode size={14} /> Install App / Share Link (QR)</button>
+          <button type="button" className="login-share-btn" onClick={() => setShowGuide(true)}><BookOpen size={14} /> User Guide &amp; Demo (EN / ગુ / हि)</button>
         </div>
       </div>
     </form>
     {props.showShare && <InstallShareModal onClose={props.onCloseShare} />}
+    {showGuide && <UserGuideModal onClose={() => setShowGuide(false)} />}
     {showForgot && <SimpleDialog title="Forgot Password?" onClose={() => setShowForgot(false)}><p>For a secure password reset, contact your company administrator. Password reset requests are not sent to unverified email addresses.</p></SimpleDialog>}
     {showSignup && <SignupDialog onClose={() => setShowSignup(false)} onRequestAccess={() => { setShowSignup(false); setShowAccessRequest(true); }} onCreated={(note) => { setShowSignup(false); props.onMessage(note); }} />}
     {showAccessRequest && <AccessRequestDialog onClose={() => setShowAccessRequest(false)} onSubmitted={(note) => { setShowAccessRequest(false); props.onMessage(note); }} />}
@@ -994,7 +1005,7 @@ function Workspace(props: {
   onRefreshCompanies: () => Promise<void>;
   onMessage: (value: string) => void; message: string;
   showProfile: boolean; setShowProfile: (value: boolean | ((prev: boolean) => boolean)) => void;
-  onOpenProfileModal: () => void; onSwitchCompany: () => void; onOpenShare: () => void; onLogout: () => void;
+  onOpenProfileModal: () => void; onSwitchCompany: () => void; onOpenShare: () => void; onOpenGuide: () => void; onLogout: () => void;
 }) {
   const [busy, setBusy] = useState(false);
   const [viewDraft, setViewDraft] = useState<any | null>(null);
@@ -1051,6 +1062,9 @@ function Workspace(props: {
               </button>
               <button type="button" onClick={props.onOpenShare}>
                 <QrCode size={15} /> Install / Share App
+              </button>
+              <button type="button" onClick={props.onOpenGuide}>
+                <BookOpen size={15} /> User Guide &amp; Demo Flow
               </button>
               <button type="button" className="danger" onClick={props.onLogout}>
                 <LogOut size={15} /> Sign out

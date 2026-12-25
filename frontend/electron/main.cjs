@@ -32,7 +32,15 @@ function createWindow() {
       preload: path.join(__dirname, 'preload.cjs'),
       contextIsolation: true,
       nodeIntegration: false,
+      sandbox: true,
     },
+  });
+  window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+  window.webContents.on('will-navigate', (event, targetUrl) => {
+    const allowed = app.isPackaged
+      ? targetUrl.startsWith('file://')
+      : targetUrl.startsWith('http://localhost:5173');
+    if (!allowed) event.preventDefault();
   });
   if (app.isPackaged) window.loadFile(path.join(__dirname, '..', 'dist', 'index.html'));
   else window.loadURL('http://localhost:5173');

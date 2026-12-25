@@ -129,9 +129,18 @@ def _has_module_access(membership, module):
     return module in {"approvals", "ledger", "reports", "tax", "users"}
 
 
+from rest_framework.decorators import api_view, permission_classes, throttle_classes
+from rest_framework.throttling import AnonRateThrottle
+
+
+class AuthRateThrottle(AnonRateThrottle):
+    scope = "auth"
+
+
 @csrf_exempt
 @api_view(["POST"])
 @permission_classes([AllowAny])
+@throttle_classes([AuthRateThrottle])
 def login(request):
     payload = _json(request)
     identifier = str(payload.get("username", "")).strip()
@@ -318,6 +327,7 @@ def change_password(request):
 @csrf_exempt
 @api_view(["POST"])
 @permission_classes([AllowAny])
+@throttle_classes([AuthRateThrottle])
 def signup(request):
     payload = _json(request)
     user_model = get_user_model()
@@ -370,6 +380,8 @@ def signup(request):
                     is_restricted=(code == "1005"),
                 )
         return JsonResponse({"message": "Company created with a clean 0.00 opening balance. Sign in to continue."}, status=201)
+    except IntegrityError:
+        return JsonResponse({"error": "That username, email, or company code is already in use."}, status=400)
     except (KeyError, ValueError, ValidationError) as exc:
         return _error(exc if isinstance(exc, ValidationError) else ValidationError("Company details are invalid or incomplete."))
 
@@ -2169,7 +2181,7 @@ def inventory_lots(request, company_id):
 
 BACKUP_MODELS = [
     CostCentre, Account, FinancialYear, Membership, Party, InventoryItem, InventoryLot,
-    CompanyPartner, BillOfMaterials, BOMLine, Voucher, CapitalContribution, FixedAsset,
+    CompanyPartner, BillOfMaterials, BOMLine, Voucher, ProformaInvoice, CapitalContribution, FixedAsset,
     VoucherLine, GLEntry, VoucherLotAllocation,
     StockMovement, ProductionOrder, ProductionMaterial, PayrollRun, PayrollLine,
     BankReconciliation, PendingSignup, AuditLog,
@@ -2318,6 +2330,7 @@ def company_restore(request, company_id):
                 VoucherLotAllocation.objects.filter(voucher__company=company).delete()
                 GLEntry.objects.filter(company=company).delete()
                 VoucherLine.objects.filter(voucher__company=company).delete()
+                ProformaInvoice.objects.filter(company=company).delete()
                 Voucher.objects.filter(company=company).delete()
                 InventoryLot.objects.filter(company=company).delete()
                 InventoryItem.objects.filter(company=company).delete()
@@ -2334,6 +2347,9 @@ def company_restore(request, company_id):
                 company.tax_regime = company_data["tax_regime"]
                 company.fy_start_month = company_data["fy_start_month"]
                 company.approval_limits = company_data.get("approval_limits", company.approval_limits)
+                for bank_field in ("bank_name", "bank_branch", "bank_account_name", "bank_account_no", "bank_ifsc", "upi_id"):
+                    if bank_field in company_data:
+                        setattr(company, bank_field, company_data[bank_field] or "")
                 company.save()
                 for fixture in fixtures:
                     model = allowed_models[fixture["model"]]
@@ -3318,11 +3334,16 @@ def boms(request, company_id):
         centre = _cost_centre_for(membership, payload.get("cost_centre", "FACTORY"))
         if centre.code != "FACTORY":
             raise ValidationError("Factory BOMs must be tagged to the Factory cost centre.")
-        next_num = BillOfMaterials.objects.filter(company=membership.company).count() + 1
-        data = _parse_bom_payload(membership.company, payload, default_code=f"BOM-{next_num:03d}")
-        if BillOfMaterials.objects.filter(company=membership.company, code=data["code"]).exists():
-            raise ValidationError(f"BOM code {data['code']} already exists in this company.")
         with transaction.atomic():
+            Company.objects.select_for_update().get(pk=membership.company_id)
+            max_bom = 0
+            for c in BillOfMaterials.objects.filter(company=membership.company).values_list("code", flat=True):
+                m = re.search(r"-(\d+)$", str(c or "").strip())
+                if m:
+                    max_bom = max(max_bom, int(m.group(1)))
+            data = _parse_bom_payload(membership.company, payload, default_code=f"BOM-{max_bom + 1:03d}")
+            if BillOfMaterials.objects.filter(company=membership.company, code=data["code"]).exists():
+                raise ValidationError(f"BOM code {data['code']} already exists in this company.")
             bom = BillOfMaterials.objects.create(
                 company=membership.company,
                 code=data["code"],
@@ -3402,17 +3423,29 @@ def bom_detail(request, company_id, bom_id):
 
 
 def _next_unique_production_refs(company, bom_code):
-    existing_count = ProductionOrder.objects.filter(company=company).count() + 1
+    Company.objects.select_for_update().get(pk=company.pk)
+    max_ord = 0
+    for n in ProductionOrder.objects.filter(company=company).values_list("order_number", flat=True):
+        m = re.search(r"-(\d+)$", str(n or "").strip())
+        if m:
+            max_ord = max(max_ord, int(m.group(1)))
+    existing_count = max_ord + 1
     order_no = f"MFG-{existing_count:04d}"
     while ProductionOrder.objects.filter(company=company, order_number=order_no).exists():
         existing_count += 1
         order_no = f"MFG-{existing_count:04d}"
     clean_bom = re.sub(r"[^A-Z0-9]", "", bom_code.upper())[:8] or "BOM"
-    lot_seq = ProductionOrder.objects.filter(company=company, bom__code=bom_code).count() + 1
-    lot_no = f"LOT-{clean_bom}-{lot_seq:04d}"[:40]
+    lot_prefix = f"LOT-{clean_bom}-"
+    max_lot = 0
+    for ln in InventoryLot.objects.filter(company=company, lot_number__startswith=lot_prefix).values_list("lot_number", flat=True):
+        m = re.search(r"-(\d+)$", str(ln or "").strip())
+        if m:
+            max_lot = max(max_lot, int(m.group(1)))
+    lot_seq = max_lot + 1
+    lot_no = f"{lot_prefix}{lot_seq:04d}"[:40]
     while InventoryLot.objects.filter(company=company, lot_number=lot_no).exists():
         lot_seq += 1
-        lot_no = f"LOT-{clean_bom}-{lot_seq:04d}"[:40]
+        lot_no = f"{lot_prefix}{lot_seq:04d}"[:40]
     return order_no, lot_no
 
 
@@ -4078,9 +4111,18 @@ def proformas(request, company_id):
         if not cost_centre:
             return _error(ValidationError("No cost centre configured for this company."))
 
-    pi_date = data.get("date") or str(_dt_date.today())
-    due_date = data.get("due_date") or None
-    if due_date == "":
+    pi_date_raw = str(data.get("date") or _dt_date.today()).strip()
+    try:
+        pi_date = _dt_date.fromisoformat(pi_date_raw)
+    except ValueError:
+        return _error(ValidationError("Proforma date must be a valid YYYY-MM-DD date."))
+    due_date_raw = str(data.get("due_date") or "").strip()
+    if due_date_raw:
+        try:
+            due_date = _dt_date.fromisoformat(due_date_raw)
+        except ValueError:
+            return _error(ValidationError("Due date must be a valid YYYY-MM-DD date."))
+    else:
         due_date = None
 
     try:
@@ -4090,6 +4132,10 @@ def proformas(request, company_id):
         gross_amount = _Dec(str(data.get("gross_amount") or "0.00"))
     except (_InvOp, ValueError, TypeError):
         return _error(ValidationError("Proforma amounts and tax rate must be valid numbers."))
+    if not all(v.is_finite() for v in (tax_rate, base_amount, tax_amount, gross_amount)):
+        return _error(ValidationError("Proforma amounts and tax rate must be finite numbers."))
+    if tax_rate < 0 or tax_rate > 100 or base_amount < 0 or tax_amount < 0 or gross_amount < 0:
+        return _error(ValidationError("Proforma amounts cannot be negative and tax rate must be between 0 and 100."))
 
     with transaction.atomic():
         Company.objects.select_for_update().get(pk=membership.company_id)
@@ -4154,19 +4200,33 @@ def proforma_detail(request, company_id, proforma_id):
         if field in data:
             setattr(pi, field, data[field])
     if "date" in data and data["date"]:
-        pi.date = data["date"]
+        try:
+            pi.date = date.fromisoformat(str(data["date"]).strip())
+        except ValueError:
+            return _error(ValidationError("Proforma date must be a valid YYYY-MM-DD date."))
     if "due_date" in data:
-        pi.due_date = data["due_date"] or None
+        dd_raw = str(data["due_date"] or "").strip()
+        if dd_raw:
+            try:
+                pi.due_date = date.fromisoformat(dd_raw)
+            except ValueError:
+                return _error(ValidationError("Due date must be a valid YYYY-MM-DD date."))
+        else:
+            pi.due_date = None
     if "party_id" in data and data["party_id"]:
         try:
             pi.party = Party.objects.get(pk=data["party_id"], company=membership.company, active=True)
         except (Party.DoesNotExist, ValueError, TypeError):
             return _error(ValidationError("Select a valid customer from this company."))
     if "cost_centre_id" in data and data["cost_centre_id"]:
-        if membership.role == Membership.Role.STAFF and membership.default_cost_centre_id and int(data["cost_centre_id"]) != membership.default_cost_centre_id:
+        try:
+            next_cc_id = int(data["cost_centre_id"])
+        except (ValueError, TypeError):
+            return _error(ValidationError("Select a valid cost centre from this company."))
+        if membership.role == Membership.Role.STAFF and membership.default_cost_centre_id and next_cc_id != membership.default_cost_centre_id:
             return _error(PermissionDenied("Your assigned cost centre is locked."))
         try:
-            pi.cost_centre = CostCentre.objects.get(pk=data["cost_centre_id"], company=membership.company)
+            pi.cost_centre = CostCentre.objects.get(pk=next_cc_id, company=membership.company)
         except (CostCentre.DoesNotExist, ValueError, TypeError):
             return _error(ValidationError("Select a valid cost centre from this company."))
     if "line_items" in data:
@@ -4174,9 +4234,12 @@ def proforma_detail(request, company_id, proforma_id):
     for dec_field in ("tax_rate", "base_amount", "tax_amount", "gross_amount"):
         if dec_field in data:
             try:
-                setattr(pi, dec_field, _Dec(str(data[dec_field] or "0")))
+                val = _Dec(str(data[dec_field] or "0"))
             except (_InvOp, ValueError, TypeError):
                 return _error(ValidationError("Proforma amounts and tax rate must be valid numbers."))
+            if not val.is_finite() or val < 0 or (dec_field == "tax_rate" and val > 100):
+                return _error(ValidationError("Proforma amounts must be finite non-negative numbers (tax rate 0–100)."))
+            setattr(pi, dec_field, val)
     if "converted_voucher_id" in data:
         cv_id = data["converted_voucher_id"]
         if cv_id:

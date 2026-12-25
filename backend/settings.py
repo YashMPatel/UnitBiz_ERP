@@ -102,6 +102,11 @@ REST_FRAMEWORK = {
         "rest_framework_simplejwt.authentication.JWTAuthentication",
     ],
     "DEFAULT_PERMISSION_CLASSES": ["rest_framework.permissions.IsAuthenticated"],
+    "DEFAULT_THROTTLE_RATES": {
+        "auth": "30/minute",
+        "anon": "60/minute",
+        "user": "300/minute",
+    },
 }
 if not DEBUG:
     SECURE_SSL_REDIRECT = True

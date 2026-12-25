@@ -283,7 +283,7 @@ class DemoSignupApiTests(TestCase):
         company = Company.objects.get(code="UBTEST")
         self.assertEqual(company.gl_entries.count(), 0)
         self.assertEqual(company.cost_centres.count(), 3)
-        self.assertEqual(company.accounts.count(), 24)
+        self.assertEqual(company.accounts.count(), 25)
         self.assertTrue(company.accounts.get(code="1005").is_restricted)
         self.assertFalse(company.accounts.get(code="1000").is_restricted)
 

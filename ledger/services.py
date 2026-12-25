@@ -89,6 +89,22 @@ def _check_fiscal_year(company, voucher_date):
         raise ValidationError("This financial year is locked; backdated vouchers cannot be changed.")
 
 
+def _next_serial_for_prefix(company, prefixes, *, posted_only=False):
+    import re as _re
+    qs = Voucher.objects.filter(company=company)
+    if posted_only:
+        qs = qs.filter(status=Voucher.Status.POSTED)
+    q_filter = Q()
+    for p in prefixes:
+        q_filter |= Q(number__startswith=p)
+    max_num = 0
+    for num in qs.filter(q_filter).values_list("number", flat=True):
+        m = _re.search(r"-(\d+)$", str(num or "").strip())
+        if m:
+            max_num = max(max_num, int(m.group(1)))
+    return max_num + 1
+
+
 @transaction.atomic
 def create_draft(
     *, company, actor, voucher_type, voucher_date, cost_centre, narration, lines,
@@ -163,24 +179,15 @@ def create_draft(
     doc_prefix = (metadata or {}).get("doc_prefix")
     if doc_prefix in {"PCR", "CWD", "LMP"}:
         type_code = doc_prefix
-        next_number = Voucher.objects.filter(company=company).filter(
-            Q(number__startswith=f"TMP-{type_code}-") | Q(number__startswith=f"#{type_code}-")
-        ).count() + 1
     elif voucher_type == "SAL" and not (metadata or {}).get("payroll_line_id"):
         type_code = "INV"
-        next_number = Voucher.objects.filter(
-            company=company, voucher_type="SAL"
-        ).filter(Q(number__startswith="TMP-INV-") | Q(number__startswith="#INV-")).count() + 1
     elif voucher_type == "SAL":
         type_code = "SAL"
-        next_number = Voucher.objects.filter(
-            company=company, voucher_type="SAL"
-        ).filter(Q(number__startswith="TMP-SAL-") | Q(number__startswith="#SAL-")).count() + 1
     elif voucher_type == "INV":
         type_code = "STK"
-        next_number = Voucher.objects.filter(company=company, voucher_type="INV").count() + 1
     else:
-        next_number = Voucher.objects.filter(company=company, voucher_type=voucher_type).count() + 1
+        type_code = voucher_type
+    next_number = _next_serial_for_prefix(company, [f"TMP-{type_code}-", f"#{type_code}-"])
     number = f"TMP-{type_code}-{next_number:04d}"
     voucher = Voucher.objects.create(
         company=company,
@@ -262,10 +269,13 @@ def update_draft(
             raise PermissionDenied("Staff can only edit their own vouchers.")
         if not membership.default_cost_centre_id or membership.default_cost_centre_id != cost_centre.id:
             raise PermissionDenied("Your assigned cost centre is locked.")
+    if voucher.status != Voucher.Status.DRAFT:
+        raise ValidationError("Only draft vouchers can be edited. Posted or rejected vouchers are locked.")
     if cost_centre.company_id != company.id:
         raise ValidationError("Cost centre must belong to this company.")
     if party is not None and party.company_id != company.id:
         raise ValidationError("Party must belong to this company.")
+    _check_fiscal_year(company, voucher.voucher_date)
     _check_fiscal_year(company, voucher_date)
     if not lines or len(lines) < 2:
         raise ValidationError("A voucher requires at least two ledger lines.")
@@ -386,7 +396,7 @@ def post_voucher(*, voucher_id, actor):
     credit_total = sum((line.credit for line in lines), Decimal("0.00"))
     if len(lines) < 2 or debit_total != credit_total or debit_total <= 0:
         raise ValidationError("Voucher must have at least two lines and balance exactly to 0.00 variance.")
-    approval_amount = voucher.gross_amount or debit_total
+    approval_amount = max(voucher.gross_amount or Decimal("0.00"), debit_total)
     role_limit = membership.company.approval_limits.get(membership.role)
     if membership.role not in {Membership.Role.ADMIN, Membership.Role.OWNER}:
         if role_limit is not None:
@@ -428,39 +438,22 @@ def post_voucher(*, voucher_id, actor):
     if not voucher.number.startswith("TMP-"):
         pass
     elif register_prefix:
-        serial = Voucher.objects.filter(
-            company=voucher.company, status=Voucher.Status.POSTED,
-            number__startswith=f"#{register_prefix}-",
-        ).count() + 1
+        serial = _next_serial_for_prefix(voucher.company, [f"#{register_prefix}-"], posted_only=True)
         voucher.number = f"#{register_prefix}-{serial:04d}"
     elif doc_prefix in {"PCR", "CWD", "LMP"}:
-        serial = Voucher.objects.filter(
-            company=voucher.company, status=Voucher.Status.POSTED,
-            number__startswith=f"#{doc_prefix}-",
-        ).count() + 1
+        serial = _next_serial_for_prefix(voucher.company, [f"#{doc_prefix}-"], posted_only=True)
         voucher.number = f"#{doc_prefix}-{serial:04d}"
     elif voucher.voucher_type == "SAL" and not (voucher.metadata or {}).get("payroll_line_id"):
-        serial = Voucher.objects.filter(
-            company=voucher.company, status=Voucher.Status.POSTED,
-            number__startswith="#INV-",
-        ).count() + 1
+        serial = _next_serial_for_prefix(voucher.company, ["#INV-"], posted_only=True)
         voucher.number = f"#INV-{serial:04d}"
     elif voucher.voucher_type == "SAL":
-        serial = Voucher.objects.filter(
-            company=voucher.company, status=Voucher.Status.POSTED,
-            number__startswith="#SAL-",
-        ).count() + 1
+        serial = _next_serial_for_prefix(voucher.company, ["#SAL-"], posted_only=True)
         voucher.number = f"#SAL-{serial:04d}"
     elif voucher.voucher_type == "INV":
-        serial = Voucher.objects.filter(
-            company=voucher.company, status=Voucher.Status.POSTED,
-            number__startswith="#STK-",
-        ).count() + 1
+        serial = _next_serial_for_prefix(voucher.company, ["#STK-"], posted_only=True)
         voucher.number = f"#STK-{serial:04d}"
     else:
-        serial = Voucher.objects.filter(
-            company=voucher.company, voucher_type=voucher.voucher_type, status=Voucher.Status.POSTED
-        ).count() + 1
+        serial = _next_serial_for_prefix(voucher.company, [f"#{voucher.voucher_type}-"], posted_only=True)
         voucher.number = f"#{voucher.voucher_type}-{serial:04d}"
     allocations = list(voucher.lot_allocations.select_related("lot").order_by("lot__received_date", "lot__lot_number"))
     for allocation in allocations:

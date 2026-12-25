@@ -326,6 +326,13 @@ export function ProductionPanel(props: {
     setShowBomModal(true);
   };
 
+  const escHtml = (v: unknown) => String(v ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+
   const openPrintWindow = (title: string, bodyHtml: string) => {
     const win = window.open('', '_blank', 'width=900,height=700');
     if (!win) {
@@ -336,7 +343,7 @@ export function ProductionPanel(props: {
 <html>
 <head>
   <meta charset="utf-8" />
-  <title>${title}</title>
+  <title>${escHtml(title)}</title>
   <style>
     @page { size: A4; margin: 14mm; }
     html, body { height: 100%; }
@@ -386,8 +393,8 @@ export function ProductionPanel(props: {
       return `
       <tr>
         <td>${idx + 1}</td>
-        <td>${sku ? sku + ' · ' : ''}${name}</td>
-        <td class="num">${qty.toFixed(3)} ${unit}</td>
+        <td>${sku ? escHtml(sku) + ' · ' : ''}${escHtml(name)}</td>
+        <td class="num">${qty.toFixed(3)} ${escHtml(unit)}</td>
         <td class="num">${Number(ln.wastage_percent || 0)}%</td>
         <td class="num">${fmt.format(rate)}</td>
         <td class="num">${fmt.format(amt)}</td>
@@ -411,15 +418,15 @@ export function ProductionPanel(props: {
     const html = `
       <div class="hdr">
         <div>
-          <h1>${props.company.name}</h1>
+          <h1>${escHtml(props.company.name)}</h1>
           <div class="sub">BILL OF MATERIALS (BOM SHEET) · STANDARD JOB CARD</div>
         </div>
-        <div class="badge">${bom.code}</div>
+        <div class="badge">${escHtml(bom.code)}</div>
       </div>
       <div class="grid">
-        <div class="card"><div class="lbl">Recipe / BOM Name</div><div class="val">${bom.name}</div></div>
-        <div class="card"><div class="lbl">Finished Product</div><div class="val">${bom.output_item_name || bom.output_item || ''}</div></div>
-        <div class="card"><div class="lbl">Standard Output Qty</div><div class="val">${outQty} ${outUnit}</div></div>
+        <div class="card"><div class="lbl">Recipe / BOM Name</div><div class="val">${escHtml(bom.name)}</div></div>
+        <div class="card"><div class="lbl">Finished Product</div><div class="val">${escHtml(bom.output_item_name || bom.output_item || '')}</div></div>
+        <div class="card"><div class="lbl">Standard Output Qty</div><div class="val">${outQty} ${escHtml(outUnit)}</div></div>
         <div class="card"><div class="lbl">Cost Centre</div><div class="val">FACTORY</div></div>
       </div>
       <div style="font-size:11px;font-weight:700;text-transform:uppercase;color:#334155;margin-bottom:4px;">1. Raw Material Mix</div>
@@ -465,11 +472,10 @@ export function ProductionPanel(props: {
         <span>Final Unit Cost (Per ${outUnit})</span>
         <span>${fmt.format(finalUnitCostPerUnit)} / ${outUnit}</span>
       </div>
-      ${cleanNote ? `<div class="remarks" style="margin-top:12px;"><strong>Notes / Instructions:</strong> ${cleanNote}</div>` : ''}
+      ${cleanNote ? `<div class="remarks" style="margin-top:12px;"><strong>Notes / Instructions:</strong> ${escHtml(cleanNote)}</div>` : ''}
     `;
     const preparedName = bom.created_by_name || bom.created_by_username || bom.prepared_by || 'Factory Staff';
-    const docLink = window.location.href;
-    const signsHtml = `<div class="signs" style="margin-top:auto;padding-top:20px;"><div><div style="font-weight:600;margin-bottom:6px;font-size:11px;color:#0f172a;min-height:15px;">${preparedName}</div><div class="sign-line">Prepared By</div></div><div><div style="min-height:15px;margin-bottom:6px;"></div><div class="sign-line">Production Manager</div></div><div><div style="min-height:15px;margin-bottom:6px;"></div><div class="sign-line">Approved By</div></div></div>`;
+    const signsHtml = `<div class="signs" style="margin-top:auto;padding-top:20px;"><div><div style="font-weight:600;margin-bottom:6px;font-size:11px;color:#0f172a;min-height:15px;">${escHtml(preparedName)}</div><div class="sign-line">Prepared By</div></div><div><div style="min-height:15px;margin-bottom:6px;"></div><div class="sign-line">Production Manager</div></div><div><div style="min-height:15px;margin-bottom:6px;"></div><div class="sign-line">Approved By</div></div></div>`;
     openPrintWindow(`BOM-${bom.code}`, html + '</div>' + signsHtml + '<div>');
   };
 
@@ -477,27 +483,27 @@ export function ProductionPanel(props: {
     const consHtml = (order.consumptions || []).map((c: any, idx: number) => `
       <tr>
         <td>${idx + 1}</td>
-        <td>${c.sku} · ${c.item_name}</td>
-        <td>${c.lot_number}</td>
-        <td class="num">${c.quantity} ${c.unit}</td>
-        <td class="num">${c.rate}</td>
+        <td>${escHtml(c.sku)} · ${escHtml(c.item_name)}</td>
+        <td>${escHtml(c.lot_number)}</td>
+        <td class="num">${escHtml(c.quantity)} ${escHtml(c.unit)}</td>
+        <td class="num">${escHtml(c.rate)}</td>
         <td class="num">${fmt.format(Number(c.amount || 0))}</td>
       </tr>`).join('');
     const html = `
       <div class="hdr">
         <div>
-          <h1>${props.company.name}</h1>
+          <h1>${escHtml(props.company.name)}</h1>
           <div class="sub">PRODUCTION BATCH JOB CARD (FACTORY COST CENTRE)</div>
         </div>
-        <div class="badge">${order.order_number} · ${order.status}</div>
+        <div class="badge">${escHtml(order.order_number)} · ${escHtml(order.status)}</div>
       </div>
       <div class="grid">
-        <div class="card"><div class="lbl">BOM Recipe</div><div class="val">${order.bom}</div></div>
-        <div class="card"><div class="lbl">Posting Date</div><div class="val">${order.posting_date}</div></div>
-        <div class="card"><div class="lbl">Finished Item</div><div class="val">${order.output_item}</div></div>
-        <div class="card"><div class="lbl">New Batch Lot #</div><div class="val">${order.output_lot}</div></div>
-        <div class="card"><div class="lbl">Output Quantity</div><div class="val">${Number(order.output_quantity)} ${order.output_unit}</div></div>
-        <div class="card"><div class="lbl">Batch Unit Cost</div><div class="val">${fmt.format(Number(order.unit_cost || 0))} / ${order.output_unit}</div></div>
+        <div class="card"><div class="lbl">BOM Recipe</div><div class="val">${escHtml(order.bom)}</div></div>
+        <div class="card"><div class="lbl">Posting Date</div><div class="val">${escHtml(order.posting_date)}</div></div>
+        <div class="card"><div class="lbl">Finished Item</div><div class="val">${escHtml(order.output_item)}</div></div>
+        <div class="card"><div class="lbl">New Batch Lot #</div><div class="val">${escHtml(order.output_lot)}</div></div>
+        <div class="card"><div class="lbl">Output Quantity</div><div class="val">${Number(order.output_quantity)} ${escHtml(order.output_unit)}</div></div>
+        <div class="card"><div class="lbl">Batch Unit Cost</div><div class="val">${fmt.format(Number(order.unit_cost || 0))} / ${escHtml(order.output_unit)}</div></div>
       </div>
       <table>
         <thead><tr><th style="width:30px">#</th><th>Raw Material</th><th>Consumed Lot #</th><th class="num">Qty</th><th class="num">Rate</th><th class="num">Amount</th></tr></thead>
@@ -510,11 +516,10 @@ export function ProductionPanel(props: {
         <div class="card"><div class="lbl">Labour + Overhead Total</div><div class="val">${fmt.format(Number(order.labor_cost || 0) + Number(order.overhead_cost || 0))}</div></div>
       </div>
       <div class="total-box"><span>Net Production Batch Cost</span><span>${fmt.format(Number(order.net_production_cost || 0))}</span></div>
-      ${order.remarks ? `<div class="remarks" style="margin-top:12px"><strong>Remarks / Narration:</strong> ${order.remarks}</div>` : ''}
+      ${order.remarks ? `<div class="remarks" style="margin-top:12px"><strong>Remarks / Narration:</strong> ${escHtml(order.remarks)}</div>` : ''}
     `;
     const batchPreparedName = order.created_by_name || order.created_by_username || order.prepared_by || 'Factory Staff';
-    const batchDocLink = window.location.href;
-    const batchSigns = `<div class="signs" style="margin-top:auto;padding-top:20px;"><div><div style="font-weight:600;margin-bottom:6px;font-size:11px;color:#0f172a;min-height:15px;">${batchPreparedName}</div><div class="sign-line">Prepared By</div></div><div><div style="min-height:15px;margin-bottom:6px;"></div><div class="sign-line">Production Supervisor</div></div><div><div style="min-height:15px;margin-bottom:6px;"></div><div class="sign-line">QC / Approved By</div></div></div>`;
+    const batchSigns = `<div class="signs" style="margin-top:auto;padding-top:20px;"><div><div style="font-weight:600;margin-bottom:6px;font-size:11px;color:#0f172a;min-height:15px;">${escHtml(batchPreparedName)}</div><div class="sign-line">Prepared By</div></div><div><div style="min-height:15px;margin-bottom:6px;"></div><div class="sign-line">Production Supervisor</div></div><div><div style="min-height:15px;margin-bottom:6px;"></div><div class="sign-line">QC / Approved By</div></div></div>`;
     openPrintWindow(`Batch-${order.order_number}`, html + '</div>' + batchSigns + '<div>');
   };
 

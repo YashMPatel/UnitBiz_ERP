@@ -50,6 +50,7 @@ DEFAULT_CHART = [
     ("1500", "Fixed Assets", "ASSET", False),
     ("2000", "Loans Payable", "LIABILITY", False), ("2100", "Accounts Payable", "LIABILITY", False),
     ("2200", "GST / HST Payable", "LIABILITY", False), ("3000", "Partner Capital", "EQUITY", False),
+    ("2300", "Payroll Statutory Payable (PF/PT/ESI/TDS)", "LIABILITY", False),
     ("2210", "CGST Payable", "LIABILITY", False), ("2220", "SGST Payable", "LIABILITY", False),
     ("2230", "IGST Payable", "LIABILITY", False),
     ("1310", "CGST Input Tax Credit", "ASSET", False), ("1320", "SGST Input Tax Credit", "ASSET", False),
@@ -424,9 +425,9 @@ def companies(request):
     try:
         payload = _json(request)
         if not (request.user.is_superuser or request.user.is_staff or Membership.objects.filter(
-            user=request.user, role=Membership.Role.ADMIN, active=True
+            user=request.user, role__in={Membership.Role.OWNER, Membership.Role.ADMIN}, active=True
         ).exists()):
-            return JsonResponse({"error": "Only an administrator can create a company."}, status=403)
+            return JsonResponse({"error": "Only the company owner or administrator can create a company."}, status=403)
         with transaction.atomic():
             company_code = str(payload.get("code", "")).strip().upper() or None
             if company_code and (len(company_code) > 8 or not company_code.isalnum()):
@@ -510,7 +511,14 @@ def company_detail(request, company_id):
             debit, credit = totals["debit"] or Decimal("0.00"), totals["credit"] or Decimal("0.00")
             totals = {"debit": debit, "credit": credit, "variance": debit - credit}
         else:
-            totals = ledger_totals(membership.company)
+            if can_view_restricted_banks(membership):
+                totals = ledger_totals(membership.company)
+            else:
+                agg = GLEntry.objects.filter(
+                    company=membership.company, account__is_restricted=False
+                ).aggregate(debit=Sum("debit"), credit=Sum("credit"))
+                debit, credit = agg["debit"] or Decimal("0.00"), agg["credit"] or Decimal("0.00")
+                totals = {"debit": debit, "credit": credit, "variance": debit - credit}
         accounts_qs = membership.company.accounts.filter(active=True)
         if not can_view_restricted_banks(membership):
             accounts_qs = accounts_qs.filter(is_restricted=False)
@@ -673,17 +681,31 @@ def delete_voucher_view(request, voucher_id):
             membership = _membership(request.user, voucher.company_id)
             payload = _json(request)
             if payload.get("dispatch_only"):
+                if not (_has_module_access(membership, "selling") or _has_module_access(membership, "production") or _has_module_access(membership, "approvals")):
+                    return _error(PermissionDenied("You do not have permission to update Factory Dispatch LR details."))
                 if membership.role == Membership.Role.STAFF and (
                     not membership.default_cost_centre or membership.default_cost_centre.code != "FACTORY"
                 ):
                     return _error(PermissionDenied("Only Factory staff or managers can submit or update Factory Dispatch LR details."))
                 if "narration" in payload:
                     voucher.narration = str(payload["narration"])
+                allowed_dispatch_keys = {
+                    "vehicle_lr_no", "transport_ref", "receipt_mode", "dispatch_notes",
+                    "vehicle_no", "lr_number", "lr_no", "transporter", "eway_bill_no",
+                    "dispatch_date", "dispatch_status", "gross_weight", "tare_weight",
+                    "net_weight", "transport_mode", "delivery_note",
+                }
                 if isinstance(payload.get("metadata"), dict):
                     merged_meta = dict(voucher.metadata or {})
-                    merged_meta.update(payload["metadata"])
+                    filtered = {k: v for k, v in payload["metadata"].items() if k in allowed_dispatch_keys}
+                    merged_meta.update(filtered)
                     voucher.metadata = merged_meta
                 voucher.save(update_fields=["narration", "metadata"])
+                AuditLog.objects.create(
+                    company=membership.company, actor=request.user, action="DISPATCH_LR_UPDATED",
+                    entity_type="Voucher", entity_id=str(voucher.pk),
+                    details={"number": voucher.number, "updated_keys": list((payload.get("metadata") or {}).keys())},
+                )
                 return JsonResponse({"id": voucher.id, "number": voucher.number, "status": voucher.status})
             cost_centre = _cost_centre_for(membership, payload.get("cost_centre", voucher.cost_centre.code))
             party = voucher.party
@@ -710,14 +732,25 @@ def delete_voucher_view(request, voucher_id):
         except (Membership.DoesNotExist, CostCentre.DoesNotExist, Party.DoesNotExist, KeyError, ValueError, ValidationError, PermissionDenied) as exc:
             return _error(exc if isinstance(exc, (ValidationError, PermissionDenied)) else ValidationError(str(exc)))
     try:
+        from django.db.models import ProtectedError
         voucher = Voucher.objects.get(pk=voucher_id)
         membership = _membership(request.user, voucher.company_id)
-        if voucher.status == "POSTED" and not _has_module_access(membership, "approvals"):
-            return _error(PermissionDenied("Only Maker-Checker approvers can delete posted vouchers."))
-        if voucher.status != "POSTED" and voucher.created_by_id != request.user.id and not _has_module_access(membership, "approvals"):
-            return _error(PermissionDenied("You do not have permission to delete this voucher."))
+        if voucher.status == Voucher.Status.POSTED:
+            return _error(ValidationError("Posted vouchers cannot be deleted. Create a reversal / credit-debit note instead."))
+        if voucher.created_by_id != request.user.id and not _has_module_access(membership, "approvals"):
+            return _error(PermissionDenied("You do not have permission to delete this draft voucher."))
+        _check_fiscal_year(membership.company, voucher.voucher_date)
         num = voucher.number
-        voucher.delete()
+        v_type = voucher.voucher_type
+        try:
+            voucher.delete()
+        except ProtectedError as exc:
+            raise ValidationError("This voucher is linked to other records and cannot be deleted.") from exc
+        AuditLog.objects.create(
+            company=membership.company, actor=request.user, action="DRAFT_DELETED",
+            entity_type="Voucher", entity_id=str(voucher_id),
+            details={"number": num, "type": v_type},
+        )
         return JsonResponse({"deleted": True, "number": num})
     except Voucher.DoesNotExist:
         return JsonResponse({"error": "Voucher not found."}, status=404)
@@ -818,6 +851,8 @@ def reports(request, company_id):
         if not _has_module_access(membership, report_module):
             return _error(PermissionDenied("Your role does not have access to this report."))
         entries = GLEntry.objects.filter(company=membership.company).select_related("account", "cost_centre", "voucher", "voucher__party")
+        if not can_view_restricted_banks(membership):
+            entries = entries.filter(account__is_restricted=False)
         period_entries = entries
         vouchers_qs = Voucher.objects.filter(company=membership.company, status=Voucher.Status.POSTED)
         if membership.role == Membership.Role.STAFF:
@@ -1029,12 +1064,22 @@ def reports(request, company_id):
             "tax_register": [{
                 "date": voucher.voucher_date.isoformat(), "number": voucher.number,
                 "type": voucher.voucher_type,
+                "tax_direction": (
+                    "REVERSAL" if voucher.voucher_type == "RET"
+                    else ("INPUT" if voucher.voucher_type in {"PUR", "EXP"} else "OUTPUT")
+                ),
                 "party": voucher.party.name if voucher.party_id else "",
                 "party_tax_id": voucher.party.tax_id if voucher.party_id else "",
-                "gross": str(voucher.gross_amount), "base": str(voucher.base_amount),
-                "tax": str(voucher.tax_amount), "other_cuts": str(voucher.other_cuts),
+                "gross": str(-voucher.gross_amount if voucher.voucher_type == "RET" else voucher.gross_amount),
+                "base": str(-voucher.base_amount if voucher.voucher_type == "RET" else voucher.base_amount),
+                "tax": str(-voucher.tax_amount if voucher.voucher_type == "RET" else voucher.tax_amount),
+                "other_cuts": str(voucher.other_cuts),
                 "status": voucher.payment_status,
-            } for voucher in vouchers_qs.filter(tax_amount__gt=0).select_related("party").order_by("voucher_date")],
+            } for voucher in vouchers_qs.filter(
+                tax_amount__gt=0,
+                voucher_type__in={"SAL", "PUR", "RET", "EXP"},
+            ).select_related("party").order_by("voucher_date")
+              if not (voucher.metadata or {}).get("payroll_line_id")],
         })
     except Membership.DoesNotExist as exc:
         return _error(PermissionDenied("You do not have access to this company."))
@@ -1233,7 +1278,9 @@ def company_users(request, company_id, user_id=None):
                 member.user.email = next_email
             member.user.save(update_fields=["first_name", "last_name", "email"])
             if role not in cross_company_roles:
-                extra_memberships = Membership.objects.filter(user=member.user).exclude(pk=member.pk).select_related("company")
+                extra_memberships = Membership.objects.filter(
+                    user=member.user, company_id__in=admin_company_ids
+                ).exclude(pk=member.pk).select_related("company")
                 for extra in extra_memberships:
                     if (
                         extra.role == Membership.Role.ADMIN and extra.active
@@ -2194,10 +2241,8 @@ def company_restore(request, company_id):
         if payload.get("format") != "unitbiz-company-backup-v1":
             raise ValidationError("Unsupported UnitBiz backup format.")
         source_company = payload.get("company", {})
-        company_matches = (
+        company_matches = bool(source_company.get("code")) and (
             source_company.get("code") == membership.company.code
-            if source_company.get("code")
-            else source_company.get("name") == membership.company.name
         )
         if not company_matches:
             raise ValidationError("Backup company code does not match the selected company.")
@@ -2213,18 +2258,22 @@ def company_restore(request, company_id):
             user_ids[str(old_id)] = user.pk
         fixtures = payload["objects"]
         allowed_models = {model._meta.label_lower: model for model in BACKUP_MODELS}
+        fixture_pks_by_model = {}
         for fixture in fixtures:
-            if fixture.get("model") not in allowed_models or not isinstance(fixture.get("fields"), dict):
+            m_label = fixture.get("model")
+            if m_label not in allowed_models or not isinstance(fixture.get("fields"), dict):
                 raise ValidationError("Backup includes an unsupported model record.")
+            fixture_pks_by_model.setdefault(m_label, set()).add(fixture.get("pk"))
+
+        for fixture in fixtures:
             model = allowed_models[fixture["model"]]
             fields = fixture["fields"]
             if "company" in fields:
                 fields["company"] = membership.company_id
             for field in model._meta.fields:
-                if (
-                    field.is_relation and field.remote_field.model == user_model
-                    and field.name in fields and fields[field.name] is not None
-                ):
+                if not field.is_relation or field.name not in fields or fields[field.name] is None:
+                    continue
+                if field.remote_field.model == user_model:
                     old_user_id = str(fields[field.name])
                     if old_user_id not in user_ids:
                         raise ValidationError(
@@ -2232,6 +2281,20 @@ def company_restore(request, company_id):
                             f"with ID {old_user_id}, which is missing from its manifest."
                         )
                     fields[field.name] = user_ids[old_user_id]
+                elif field.remote_field.model != Company:
+                    ref_model = field.remote_field.model
+                    ref_label = ref_model._meta.label_lower
+                    ref_pk = fields[field.name]
+                    if ref_pk not in fixture_pks_by_model.get(ref_label, set()):
+                        if hasattr(ref_model, "company_id"):
+                            if not ref_model.objects.filter(pk=ref_pk, company_id=membership.company_id).exists():
+                                raise ValidationError(
+                                    f"Backup {fixture['model']} references {ref_label} ID {ref_pk} outside this company."
+                                )
+                        else:
+                            raise ValidationError(
+                                f"Backup {fixture['model']} references {ref_label} ID {ref_pk} missing from backup."
+                            )
 
         try:
             with transaction.atomic():
@@ -2279,9 +2342,17 @@ def company_restore(request, company_id):
                 for item in restored:
                     item.save()
                 if not Membership.objects.filter(
-                    company=company, user=request.user, role=Membership.Role.ADMIN, active=True
+                    company=company, user=request.user, role__in={Membership.Role.ADMIN, Membership.Role.OWNER}, active=True
                 ).exists():
                     raise ValidationError("The backup must preserve the restoring administrator's company access.")
+                gl_check = GLEntry.objects.filter(company=company).aggregate(d=Sum("debit"), c=Sum("credit"))
+                if (gl_check["d"] or Decimal("0.00")) != (gl_check["c"] or Decimal("0.00")):
+                    raise ValidationError("Restored ledger is unbalanced (Debit total does not equal Credit total).")
+                AuditLog.objects.create(
+                    company=company, actor=request.user, action="COMPANY_RESTORED",
+                    entity_type="Company", entity_id=str(company.pk),
+                    details={"restored_objects": len(fixtures), "source_code": source_company.get("code")},
+                )
         except IntegrityError as exc:
             raise ValidationError("Backup references conflict with existing database records.") from exc
         return JsonResponse({"message": "Company data restored successfully from the verified backup."})
@@ -2339,6 +2410,7 @@ def pending_signups(request, company_id):
 
 @api_view(["POST"])
 @permission_classes([IsAuthenticated])
+@transaction.atomic
 def review_signup(request, company_id, signup_id):
     try:
         reviewer = _membership(request.user, company_id)
@@ -2430,13 +2502,23 @@ def cross_company_access(request, company_id):
             } for member in Membership.objects.filter(user=request.user, active=True).select_related("company")]
             available = [{
                 "id": company.id, "code": company.code, "name": company.name,
-            } for company in Company.objects.exclude(memberships__user=request.user).order_by("name")]
+            } for company in Company.objects.exclude(memberships__user=request.user).order_by("name")] if request.user.is_superuser else []
             return JsonResponse({"accessible": accessible, "available": available})
         target_id = _json(request).get("company_id")
         try:
             target = Company.objects.get(pk=target_id)
         except Company.DoesNotExist as exc:
             raise ValidationError("Target company does not exist.") from exc
+        if not (
+            request.user.is_superuser
+            or Membership.objects.filter(
+                user=request.user, company=target,
+                role__in={Membership.Role.OWNER, Membership.Role.ADMIN}, active=True,
+            ).exists()
+        ):
+            return _error(PermissionDenied(
+                "Only the owner/creator of the target company can grant access to it. Self-granting access is blocked."
+            ))
         membership, created = Membership.objects.get_or_create(
             user=request.user, company=target, defaults={"role": source.role}
         )
@@ -2574,8 +2656,16 @@ def payroll(request, company_id):
                         "description": f"Net salary ({payout_mode}): {worker.name}",
                     })
                 if tax > 0:
+                    stat_acc, _ = Account.objects.get_or_create(
+                        company=membership.company, code="2300",
+                        defaults={
+                            "name": "Payroll Statutory Payable (PF/PT/ESI/TDS)",
+                            "account_type": Account.AccountType.LIABILITY,
+                            "is_cash_or_bank": False,
+                        },
+                    )
                     voucher_lines.append({
-                        "account_code": "2200", "debit": "0", "credit": str(tax),
+                        "account_code": stat_acc.code, "debit": "0", "credit": str(tax),
                         "description": f"Salary statutory tax withheld: {worker.name}",
                     })
                 if cuts > 0:
@@ -3948,55 +4038,88 @@ def _serialize_proforma(p):
 @api_view(["GET", "POST"])
 @permission_classes([IsAuthenticated])
 def proformas(request, company_id):
+    try:
+        membership = _membership(request.user, company_id)
+    except Membership.DoesNotExist:
+        return _error(PermissionDenied("You do not have access to this company."))
+    if not (_has_module_access(membership, "selling") or _has_module_access(membership, "production") or _has_module_access(membership, "approvals")):
+        return _error(PermissionDenied("Your role does not have access to proforma invoices."))
+
     if request.method == "GET":
-        qs = ProformaInvoice.objects.filter(company_id=company_id).select_related("party").order_by("-date", "-id")
+        qs = ProformaInvoice.objects.filter(company=membership.company).select_related("party").order_by("-date", "-id")
+        if membership.role == Membership.Role.STAFF and membership.default_cost_centre_id:
+            qs = qs.filter(cost_centre_id=membership.default_cost_centre_id)
         return Response([_serialize_proforma(p) for p in qs])
 
     data = request.data or {}
     from datetime import date as _dt_date
-    from decimal import Decimal as _Dec
+    from decimal import Decimal as _Dec, InvalidOperation as _InvOp
 
-    existing_nums = ProformaInvoice.objects.filter(company_id=company_id).values_list("number", flat=True)
-    max_num = 0
-    for n_str in existing_nums:
-        m = re.match(r"^PI-(\d+)$", str(n_str or "").strip(), re.IGNORECASE)
-        if m:
-            max_num = max(max_num, int(m.group(1)))
-    next_num = max_num + 1
-    number = data.get("number") or f"PI-{next_num:04d}"
-    while ProformaInvoice.objects.filter(company_id=company_id, number=number).exists():
-        next_num += 1
-        number = f"PI-{next_num:04d}"
+    try:
+        party = Party.objects.get(pk=data.get("party_id"), company=membership.company, active=True)
+    except (Party.DoesNotExist, ValueError, TypeError):
+        return _error(ValidationError("Select a valid customer from this company."))
+
+    cc_id = data.get("cost_centre_id")
+    if membership.role == Membership.Role.STAFF:
+        if not membership.default_cost_centre_id:
+            return _error(ValidationError("Staff membership has no assigned cost centre."))
+        cost_centre = membership.default_cost_centre
+    elif cc_id:
+        try:
+            cost_centre = CostCentre.objects.get(pk=cc_id, company=membership.company)
+        except (CostCentre.DoesNotExist, ValueError, TypeError):
+            return _error(ValidationError("Select a valid cost centre from this company."))
+    else:
+        cost_centre = CostCentre.objects.filter(company=membership.company).first()
+        if not cost_centre:
+            return _error(ValidationError("No cost centre configured for this company."))
 
     pi_date = data.get("date") or str(_dt_date.today())
     due_date = data.get("due_date") or None
     if due_date == "":
         due_date = None
 
-    cc_id = data.get("cost_centre_id")
-    if not cc_id:
-        from .models import CostCentre
-        cc = CostCentre.objects.filter(company_id=company_id).first()
-        cc_id = cc.id if cc else None
+    try:
+        tax_rate = _Dec(str(data.get("tax_rate") or "18"))
+        base_amount = _Dec(str(data.get("base_amount") or "0.00"))
+        tax_amount = _Dec(str(data.get("tax_amount") or "0.00"))
+        gross_amount = _Dec(str(data.get("gross_amount") or "0.00"))
+    except (_InvOp, ValueError, TypeError):
+        return _error(ValidationError("Proforma amounts and tax rate must be valid numbers."))
 
-    pi = ProformaInvoice.objects.create(
-        company_id=company_id,
-        number=number,
-        date=pi_date,
-        due_date=due_date,
-        party_id=data["party_id"],
-        cost_centre_id=cc_id,
-        payment_mode=data.get("payment_mode") or "CREDIT",
-        tax_rate=_Dec(str(data.get("tax_rate") or "18")),
-        tax_type=data.get("tax_type") or "CGST_SGST",
-        narration=data.get("narration") or "",
-        line_items=data.get("line_items") or [],
-        base_amount=_Dec(str(data.get("base_amount") or "0.00")),
-        tax_amount=_Dec(str(data.get("tax_amount") or "0.00")),
-        gross_amount=_Dec(str(data.get("gross_amount") or "0.00")),
-        status=data.get("status") or ProformaInvoice.Status.OPEN,
-        created_by=request.user,
-    )
+    with transaction.atomic():
+        Company.objects.select_for_update().get(pk=membership.company_id)
+        existing_nums = ProformaInvoice.objects.filter(company=membership.company).values_list("number", flat=True)
+        max_num = 0
+        for n_str in existing_nums:
+            m = re.match(r"^PI-(\d+)$", str(n_str or "").strip(), re.IGNORECASE)
+            if m:
+                max_num = max(max_num, int(m.group(1)))
+        next_num = max_num + 1
+        number = str(data.get("number") or f"PI-{next_num:04d}").strip()
+        while ProformaInvoice.objects.filter(company=membership.company, number=number).exists():
+            next_num += 1
+            number = f"PI-{next_num:04d}"
+
+        pi = ProformaInvoice.objects.create(
+            company=membership.company,
+            number=number,
+            date=pi_date,
+            due_date=due_date,
+            party=party,
+            cost_centre=cost_centre,
+            payment_mode=data.get("payment_mode") or "CREDIT",
+            tax_rate=tax_rate,
+            tax_type=data.get("tax_type") or "CGST_SGST",
+            narration=data.get("narration") or "",
+            line_items=data.get("line_items") or [],
+            base_amount=base_amount,
+            tax_amount=tax_amount,
+            gross_amount=gross_amount,
+            status=data.get("status") or ProformaInvoice.Status.OPEN,
+            created_by=request.user,
+        )
     return Response(_serialize_proforma(pi), status=201)
 
 
@@ -4004,16 +4127,26 @@ def proformas(request, company_id):
 @permission_classes([IsAuthenticated])
 def proforma_detail(request, company_id, proforma_id):
     try:
-        pi = ProformaInvoice.objects.select_related("party").get(id=proforma_id, company_id=company_id)
+        membership = _membership(request.user, company_id)
+    except Membership.DoesNotExist:
+        return _error(PermissionDenied("You do not have access to this company."))
+    if not (_has_module_access(membership, "selling") or _has_module_access(membership, "production") or _has_module_access(membership, "approvals")):
+        return _error(PermissionDenied("Your role does not have access to proforma invoices."))
+
+    try:
+        pi = ProformaInvoice.objects.select_related("party").get(id=proforma_id, company=membership.company)
     except ProformaInvoice.DoesNotExist:
         return Response({"detail": "Proforma invoice not found."}, status=404)
+
+    if membership.role == Membership.Role.STAFF and membership.default_cost_centre_id and pi.cost_centre_id != membership.default_cost_centre_id:
+        return _error(PermissionDenied("Your assigned cost centre is locked."))
 
     if request.method == "DELETE":
         pi.delete()
         return Response(status=204)
 
     data = request.data or {}
-    from decimal import Decimal as _Dec
+    from decimal import Decimal as _Dec, InvalidOperation as _InvOp
     for field in ("payment_mode", "tax_type", "narration", "status"):
         if field in data:
             setattr(pi, field, data[field])
@@ -4022,15 +4155,34 @@ def proforma_detail(request, company_id, proforma_id):
     if "due_date" in data:
         pi.due_date = data["due_date"] or None
     if "party_id" in data and data["party_id"]:
-        pi.party_id = data["party_id"]
+        try:
+            pi.party = Party.objects.get(pk=data["party_id"], company=membership.company, active=True)
+        except (Party.DoesNotExist, ValueError, TypeError):
+            return _error(ValidationError("Select a valid customer from this company."))
     if "cost_centre_id" in data and data["cost_centre_id"]:
-        pi.cost_centre_id = data["cost_centre_id"]
+        if membership.role == Membership.Role.STAFF and membership.default_cost_centre_id and int(data["cost_centre_id"]) != membership.default_cost_centre_id:
+            return _error(PermissionDenied("Your assigned cost centre is locked."))
+        try:
+            pi.cost_centre = CostCentre.objects.get(pk=data["cost_centre_id"], company=membership.company)
+        except (CostCentre.DoesNotExist, ValueError, TypeError):
+            return _error(ValidationError("Select a valid cost centre from this company."))
     if "line_items" in data:
         pi.line_items = data["line_items"]
     for dec_field in ("tax_rate", "base_amount", "tax_amount", "gross_amount"):
         if dec_field in data:
-            setattr(pi, dec_field, _Dec(str(data[dec_field] or "0")))
+            try:
+                setattr(pi, dec_field, _Dec(str(data[dec_field] or "0")))
+            except (_InvOp, ValueError, TypeError):
+                return _error(ValidationError("Proforma amounts and tax rate must be valid numbers."))
     if "converted_voucher_id" in data:
-        pi.converted_voucher_id = data["converted_voucher_id"] or None
+        cv_id = data["converted_voucher_id"]
+        if cv_id:
+            try:
+                cv = Voucher.objects.get(pk=cv_id, company=membership.company)
+            except (Voucher.DoesNotExist, ValueError, TypeError):
+                return _error(ValidationError("Converted voucher must belong to this company."))
+            pi.converted_voucher = cv
+        else:
+            pi.converted_voucher = None
     pi.save()
     return Response(_serialize_proforma(pi))

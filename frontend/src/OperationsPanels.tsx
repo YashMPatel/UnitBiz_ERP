@@ -949,24 +949,30 @@ export function InventoryPanel(props: PanelProps & { module: 'stock' | 'stock_le
   }
 
   function printMonthlyStatement() {
+    const esc = (v: unknown) => String(v ?? '')
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
     const rows = buildMonthlyRows();
     const win = window.open('', '_blank', 'width=1024,height=768');
     if (!win) return;
     const bodyRows = rows.map((r, idx) => `
       <tr>
         <td style="text-align:center">${idx + 1}</td>
-        <td><strong>${r.item.sku}</strong></td>
-        <td>${r.item.name}</td>
-        <td style="text-align:center">${r.item.unit}</td>
+        <td><strong>${esc(r.item.sku)}</strong></td>
+        <td>${esc(r.item.name)}</td>
+        <td style="text-align:center">${esc(r.item.unit)}</td>
         <td style="text-align:right">${r.isUtility ? 'Unlimited' : r.opening.toFixed(3)}</td>
         <td style="text-align:right;color:#15803d">${r.isUtility ? '0.000' : '+' + r.inward.toFixed(3)}</td>
         <td style="text-align:right;color:#b91c1c">${r.isUtility ? '0.000' : '-' + r.outward.toFixed(3)}</td>
         <td style="text-align:right;font-weight:700">${r.isUtility ? 'Unlimited' : r.closing.toFixed(3)}</td>
-        <td style="text-align:right">${r.physStr || '&nbsp;'}</td>
+        <td style="text-align:right">${r.physStr ? esc(r.physStr) : '&nbsp;'}</td>
         <td style="text-align:right">${r.variance !== null ? r.variance.toFixed(3) : '&nbsp;'}</td>
       </tr>
     `).join('');
-    win.document.write(`<!doctype html><html><head><title>Monthly Stock Statement - ${statementMonth}</title>
+    win.document.write(`<!doctype html><html><head><title>Monthly Stock Statement - ${esc(statementMonth)}</title>
       <style>
         body { font-family: Arial, sans-serif; color: #0f172a; margin: 20px; font-size: 12px; }
         h2 { margin: 0 0 4px; font-size: 18px; }
@@ -978,8 +984,8 @@ export function InventoryPanel(props: PanelProps & { module: 'stock' | 'stock_le
         .sig-box { width: 220px; text-align: center; border-top: 1px solid #0f172a; padding-top: 6px; font-weight: 600; }
         @media print { body { margin: 10mm; } }
       </style></head><body>
-      <h2>${props.company.name} — Monthly Stock &amp; Physical Verification Statement</h2>
-      <div class="meta">Statement Month: <strong>${statementMonth}</strong> &nbsp;|&nbsp; Printed: ${new Date().toLocaleString()}</div>
+      <h2>${esc(props.company.name)} — Monthly Stock &amp; Physical Verification Statement</h2>
+      <div class="meta">Statement Month: <strong>${esc(statementMonth)}</strong> &nbsp;|&nbsp; Printed: ${esc(new Date().toLocaleString())}</div>
       <table>
         <thead>
           <tr>
@@ -2684,7 +2690,7 @@ const buildAutoUsername = (role: string, costCentre: string, fullName: string) =
 function getEffectivePermissions(member: Pick<Member, 'role' | 'permissions'>): ModuleKey[] {
   const role = String(member.role || '').toUpperCase();
   if (role === 'ADMIN' || role === 'OWNER') return ALL_MODULE_KEYS;
-  if (member.permissions && member.permissions.length > 0) return member.permissions;
+  if (Array.isArray(member.permissions)) return member.permissions;
   if (role === 'ACCOUNTANT' || role === 'CA') {
     return ALL_MODULE_KEYS.filter((key) => !['users', 'settings'].includes(key));
   }

@@ -62,8 +62,8 @@ function canAccessModule(user: SessionUser, company: CompanyDetails, module: Mod
   const membership = user.companies.find((item) => item.id === company.id);
   const role = company.role || membership?.role;
   if (role === 'ADMIN' || role === 'OWNER') return true;
-  const permissions = company.permissions?.length ? company.permissions : membership?.permissions;
-  if (permissions?.length) return permissions.includes(module);
+  const permissions = Array.isArray(company.permissions) ? company.permissions : membership?.permissions;
+  if (Array.isArray(permissions)) return permissions.includes(module);
   if (role === 'ACCOUNTANT' || role === 'CA') return !['users', 'settings'].includes(module);
   if (role === 'STAFF') return [
     'petty_cash', 'selling', 'buying', 'customers', 'suppliers', 'returns',

@@ -464,10 +464,10 @@ export function SellingPanel(props: PanelProps) {
             {
               method: editingId ? 'PATCH' : 'POST',
               body: JSON.stringify({
-                date: form.voucher_date,
+                date: form.date,
                 due_date: form.due_date || null,
                 party_id: Number(form.party_id),
-                cost_centre_id: props.costCentreId ? Number(props.costCentreId) : undefined,
+                cost_centre_id: props.costCentres.find((cc) => cc.code === (props.staffLocked ? props.company.default_cost_centre : form.cost_centre))?.id,
                 payment_mode: form.payment_mode,
                 tax_rate: form.tax_rate,
                 tax_type: form.tax_type,
@@ -1175,7 +1175,7 @@ export function BuyingPanel(props: PanelProps) {
     const discNum = ln.is_foc ? 0 : Math.min(100, Math.max(0, Number(ln.discount_percentage || 0)));
     const grossLine = billedQty * rateNum;
     const netLine = Math.max(0, Math.round((grossLine - (grossLine * discNum) / 100) * 100) / 100);
-    const stockUnitCost = ln.is_foc || billedQty <= 0 || stockQty <= 0 ? 0 : (billedQty * rateNum) / stockQty;
+    const stockUnitCost = ln.is_foc || billedQty <= 0 || stockQty <= 0 ? 0 : netLine / stockQty;
     return { ...ln, itemObj, hasAlt, conv, activeUnit, isAltSelected, billedQty, stockQty, netLine, stockUnitCost };
   });
 

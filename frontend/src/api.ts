@@ -80,15 +80,18 @@ async function performFetch(url: string, init?: RequestInit): Promise<Response> 
 }
 
 export async function authorizedFetch(path: string, init?: RequestInit): Promise<Response> {
-  const response = await performFetch(`${API}${path}`, withAuthorization(init, getToken()));
+  const sentToken = getToken();
+  const response = await performFetch(`${API}${path}`, withAuthorization(init, sentToken));
   if (
     response.status !== 401
     || path === '/token/refresh/'
-    || path === '/auth/refresh/'
     || path === '/auth/login/'
   ) return response;
 
-  const refreshedToken = await refreshAccessToken();
+  const latestToken = getToken();
+  const refreshedToken = latestToken && latestToken !== sentToken
+    ? latestToken
+    : await refreshAccessToken();
   if (!refreshedToken) throw new SessionExpiredError();
   const retry = await performFetch(`${API}${path}`, withAuthorization(init, refreshedToken));
   if (retry.status === 401) {

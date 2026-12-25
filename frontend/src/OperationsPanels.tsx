@@ -6,6 +6,7 @@ import {
   LedgerStatementPrint, PayslipPrint, ReturnNotePrint, SalesInvoicePrint,
 } from './PrintSuite';
 import { ProductionPanel } from './ProductionPanel';
+import { LocalQrImage } from './LocalQrImage';
 import type { LedgerPrintEntry, PayslipPrintData } from './PrintSuite';
 import type { Company, CompanyDetails, ModuleKey, PartyRecord, StockItemRecord } from './types';
 
@@ -37,7 +38,10 @@ type Voucher = {
 const money = (currency: string) => new Intl.NumberFormat(currency === 'INR' ? 'en-IN' : undefined, {
   style: 'currency', currency, minimumFractionDigits: 2,
 });
-const today = () => new Date().toISOString().slice(0, 10);
+const today = () => {
+  const d = new Date();
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+};
 const PanelEmpty = ({ text }: { text: string }) => <div className="empty-state"><span>{text}</span></div>;
 
 const sanitizePhone = (value: string) => value.replace(/\D/g, '').slice(0, 10);
@@ -53,8 +57,12 @@ const parsePhoneParts = (raw: string | undefined, fallback: '+91' | '+1' = '+91'
   return { code: fallback, digits: sanitizePhone(txt) };
 };
 const isValidPhoneDigits = (raw: string | undefined, fallback: '+91' | '+1' = '+91') => {
-  const { digits } = parsePhoneParts(raw, fallback);
-  return !digits || /^\d{10}$/.test(digits);
+  const txt = String(raw || '').trim();
+  const stripped = txt.startsWith('+1') ? txt.slice(2) : (txt.startsWith('+91') ? txt.slice(3) : txt);
+  const allDigits = stripped.replace(/\D/g, '');
+  if (!allDigits) return true;
+  if (allDigits.length !== 10) return false;
+  return /^\d{10}$/.test(parsePhoneParts(raw, fallback).digits);
 };
 
 function PhoneWithCodeField({
@@ -922,7 +930,11 @@ export function InventoryPanel(props: PanelProps & { module: 'stock' | 'stock_le
 
   function downloadMonthlyCsv() {
     const rows = buildMonthlyRows();
-    const esc = (v: string | number) => `"${String(v ?? '').replace(/"/g, '""')}"`;
+    const esc = (v: string | number) => {
+      const s = String(v ?? '');
+      const safe = /^[=+\-@\t\r]/.test(s) ? `'${s}` : s;
+      return `"${safe.replace(/"/g, '""')}"`;
+    };
     const header = ['SKU', 'Item Name', 'Category', 'Unit', 'Opening Stock', 'Inward (+)', 'Despatch / Outward (-)', 'Closing (Book) Stock', 'Physical Stock', 'Variance'];
     const lines = [
       header.map(esc).join(','),
@@ -2662,10 +2674,17 @@ type Signup = {
 const CROSS_COMPANY_ROLES = ['ADMIN', 'OWNER', 'CA', 'CEO', 'GM'];
 type RoleLimits = { MANAGER: string; GM: string; CEO: string; CA: string };
 const makeTempPassword = () => {
-  // Unambiguous alphabet (excludes 0/O, 1/I/L, 2/Z, 5/S, 8/B) so manual typing never confuses characters
-  const alphabet = 'ACDEFGHJKMNPQRTUVWXY34679';
-  const bytes = crypto.getRandomValues(new Uint8Array(4));
-  return `UB@${Array.from(bytes, (byte) => alphabet[byte % alphabet.length]).join('')}`;
+  // 12-char unambiguous cryptographically random password (no predictable prefix)
+  const alphabet = 'ACDEFGHJKMNPQRTUVWXYacdefghjkmnpqrtuvwxy34679@#$';
+  const limit = Math.floor(256 / alphabet.length) * alphabet.length;
+  let out = '';
+  while (out.length < 12) {
+    const buf = crypto.getRandomValues(new Uint8Array(16));
+    for (const byte of buf) {
+      if (byte < limit && out.length < 12) out += alphabet[byte % alphabet.length];
+    }
+  }
+  return out;
 };
 
 const ALL_MODULE_KEYS: ModuleKey[] = moduleLabels.map(([key]) => key);
@@ -3706,7 +3725,7 @@ export function CompanyGovernancePanel({
   const [form, setForm] = useState({ start_date: '', end_date: '', is_locked: true });
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
-  const canManage = ['ADMIN', 'CA'].includes(company.role || '');
+  const canManage = ['ADMIN', 'OWNER', 'CA'].includes(company.role || '');
   const canConfigureBanks = ['ADMIN', 'OWNER'].includes(company.role || '');
   const moneyFmt = money(company.currency);
   const refresh = async () => {
@@ -3915,10 +3934,11 @@ export function CompanyGovernancePanel({
         </div>
         {invoiceBankForm.upi_id && (
           <div style={{ display: 'flex', alignItems: 'center', gap: '8px', background: '#f8fafc', padding: '6px 10px', borderRadius: '8px', border: '1px solid #cbd5e1' }}>
-            <img
-              src={`https://api.qrserver.com/v1/create-qr-code/?size=96x96&data=${encodeURIComponent(`upi://pay?pa=${invoiceBankForm.upi_id}&pn=${invoiceBankForm.bank_account_name || company.name}&cu=INR`)}`}
+            <LocalQrImage
+              value={`upi://pay?pa=${invoiceBankForm.upi_id}&pn=${invoiceBankForm.bank_account_name || company.name}&cu=${company.currency || 'INR'}`}
+              size={48}
               alt="UPI QR Preview"
-              style={{ width: '48px', height: '48px', borderRadius: '4px' }}
+              style={{ borderRadius: '4px' }}
             />
             <div style={{ fontSize: '11px', color: '#0369a1', fontWeight: 700 }}>Live UPI QR<br /><span className="mono">{invoiceBankForm.upi_id}</span></div>
           </div>

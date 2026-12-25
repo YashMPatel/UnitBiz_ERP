@@ -774,10 +774,13 @@ def ledger_entries(request, company_id):
         if centre and membership.role != Membership.Role.STAFF:
             entries = entries.filter(cost_centre__code=centre)
         date_from, date_to = request.query_params.get("from"), request.query_params.get("to")
-        if date_from:
-            entries = entries.filter(voucher__voucher_date__gte=date.fromisoformat(date_from))
-        if date_to:
-            entries = entries.filter(voucher__voucher_date__lte=date.fromisoformat(date_to))
+        try:
+            if date_from:
+                entries = entries.filter(voucher__voucher_date__gte=date.fromisoformat(date_from))
+            if date_to:
+                entries = entries.filter(voucher__voucher_date__lte=date.fromisoformat(date_to))
+        except ValueError as exc:
+            raise ValidationError("Ledger date filters must use ISO YYYY-MM-DD dates.") from exc
         folder = request.query_params.get("folder", "ALL").upper()
         if folder == "DEBTORS":
             entries = entries.filter(account__code__startswith="1100")

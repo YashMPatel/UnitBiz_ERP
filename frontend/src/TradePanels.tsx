@@ -13,7 +13,10 @@ const newIdemKey = () => (typeof crypto !== 'undefined' && crypto.randomUUID
   ? crypto.randomUUID()
   : `${Date.now()}-${Math.random().toString(36).slice(2)}`);
 
-const today = () => new Date().toISOString().slice(0, 10);
+const today = () => {
+  const d = new Date();
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+};
 const addDays = (iso: string, days: number) => {
   const dt = new Date(iso);
   if (Number.isNaN(dt.getTime())) return iso;
@@ -24,10 +27,15 @@ const GST_SLABS = ['0', '5', '12', '18', '28'];
 
 const exportCsv = (rows: Record<string, string | number>[], filename: string) => {
   if (!rows.length) return;
+  const csvCell = (val: unknown) => {
+    const s = String(val ?? '');
+    const safe = /^[=+\-@\t\r]/.test(s) ? `'${s}` : s;
+    return `"${safe.replace(/"/g, '""')}"`;
+  };
   const headers = Object.keys(rows[0]);
   const csv = [
-    headers.join(','),
-    ...rows.map((r) => headers.map((h) => `"${String(r[h] ?? '').replace(/"/g, '""')}"`).join(',')),
+    headers.map(csvCell).join(','),
+    ...rows.map((r) => headers.map((h) => csvCell(r[h])).join(',')),
   ].join('\n');
   const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
   const url = URL.createObjectURL(blob);

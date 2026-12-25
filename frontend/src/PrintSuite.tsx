@@ -1,5 +1,6 @@
 import { useRef, useState } from 'react';
 import type { ReactNode } from 'react';
+import { LocalQrImage } from './LocalQrImage';
 
 export type PrintCurrency = 'INR' | 'CAD' | 'USD';
 export type PrintPaymentStatus = 'PAID' | 'UNPAID';
@@ -891,10 +892,10 @@ export function SalesInvoicePrint({
                     </div>
                     {company.upiId && (
                       <div style={{ textAlign: 'center', background: '#ffffff', padding: '5px', borderRadius: '6px', border: '1px solid #cbd5e1', flexShrink: 0 }}>
-                        <img
-                          src={`https://api.qrserver.com/v1/create-qr-code/?size=148x148&data=${encodeURIComponent(`upi://pay?pa=${company.upiId}&pn=${company.bankAccountName || company.name}&am=${total.toFixed(2)}&cu=${currency}`)}`}
+                        <LocalQrImage
+                          value={`upi://pay?pa=${company.upiId}&pn=${company.bankAccountName || company.name}&am=${total.toFixed(2)}&cu=${currency}`}
+                          size={74}
                           alt="UPI QR"
-                          style={{ width: '74px', height: '74px', display: 'block' }}
                         />
                         <div style={{ fontSize: '8.5px', fontWeight: 700, color: '#0369a1', marginTop: '2px' }}>
                           Scan &amp; Pay (UPI)

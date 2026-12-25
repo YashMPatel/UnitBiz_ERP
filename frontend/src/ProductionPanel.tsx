@@ -623,9 +623,21 @@ export function ProductionPanel(props: {
     setModalError('');
     setBusy(true);
     try {
+      const outQty = Number(orderOutputQty || 0);
+      if (!Number.isFinite(outQty) || outQty <= 0) {
+        throw new Error('Output quantity must be greater than 0.');
+      }
       const materials = Object.entries(picked)
         .filter(([, q]) => Number(q) > 0)
         .map(([lot_id, quantity]) => ({ lot_id: Number(lot_id), quantity }));
+      for (const m of materials) {
+        const q = Number(m.quantity);
+        if (!Number.isFinite(q) || q <= 0) throw new Error('Picked lot quantity must be positive.');
+        const lotObj = lots.find((l) => l.id === m.lot_id);
+        if (lotObj && q > Number(lotObj.available_quantity) + 1e-6) {
+          throw new Error(`Lot ${lotObj.lot_number} has only ${lotObj.available_quantity} available.`);
+        }
+      }
       const res = await request<{ id: number; voucher_id: number; number: string; order_number: string; output_lot: string }>(
         `/companies/${props.company.id}/production-orders/`,
         {

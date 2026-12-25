@@ -444,6 +444,9 @@ export function TreasuryPayrollPanel(props: PanelProps) {
         };
       } else if (action === 'BANK_WITHDRAWAL' || action === 'CASH_DEPOSIT' || action === 'BANK_TO_BANK') {
         const amt = Number(cbAmount || 0);
+        if (!Number.isFinite(amt) || amt <= 0) {
+          throw new Error('Enter a valid positive transfer amount.');
+        }
         if (cbAction === 'CASH_DEPOSIT') {
           const unitCard = treasury.unit_balances.find((u) => u.code === cbCentre);
           const avail = Number(unitCard?.available_cash || 0);
@@ -469,11 +472,15 @@ export function TreasuryPayrollPanel(props: PanelProps) {
           narration: cbRemarks.trim(),
         };
       } else if (action === 'SCRAP_INCOME') {
+        const scrapAmt = Number(scrapAmount || 0);
+        if (!Number.isFinite(scrapAmt) || scrapAmt <= 0) {
+          throw new Error('Enter a valid positive scrap cash amount.');
+        }
         body = {
           action: 'SCRAP_INCOME',
           cost_centre: scrapCentre,
           date: scrapDate,
-          amount: Number(scrapAmount || 0).toFixed(2),
+          amount: scrapAmt.toFixed(2),
           payee: scrapBuyer.trim(),
           narration: scrapDesc.trim() || `Scrap Cash from ${scrapBuyer.trim() || 'Buyer'}`,
         };

@@ -871,6 +871,140 @@ export function InventoryPanel(props: PanelProps & { module: 'stock' | 'stock_le
   const [itemForm, setItemForm] = useState(emptyItemForm);
   const [lotsModalItem, setLotsModalItem] = useState<Item | null>(null);
   const [showTransferModal, setShowTransferModal] = useState(false);
+  const [showMonthlyStatement, setShowMonthlyStatement] = useState(false);
+  const [statementMonth, setStatementMonth] = useState(() => new Date().toISOString().slice(0, 7));
+  const [statementMovements, setStatementMovements] = useState<Record<string, string>[]>([]);
+  const [statementLoading, setStatementLoading] = useState(false);
+  const [statementError, setStatementError] = useState('');
+  const [physicalCounts, setPhysicalCounts] = useState<Record<number, string>>({});
+
+  async function openMonthlyStatement() {
+    setShowMonthlyStatement(true);
+    setStatementError('');
+    setStatementLoading(true);
+    try {
+      const rows = await request<Record<string, string>[]>(`/companies/${props.company.id}/stock-movements/`);
+      setStatementMovements(rows);
+    } catch (reason: unknown) {
+      setStatementError(reason instanceof Error ? reason.message : 'Could not load stock movements.');
+    } finally {
+      setStatementLoading(false);
+    }
+  }
+
+  function buildMonthlyRows() {
+    return items.map((item) => {
+      const isUtility = item.category === 'UTILITY';
+      let opening = 0;
+      let inward = 0;
+      let outward = 0;
+      if (!isUtility) {
+        statementMovements.forEach((m) => {
+          if (Number(m.item_id) !== item.id) return;
+          const mMonth = String(m.date || '').slice(0, 7);
+          const qIn = Number(m.quantity_in || 0);
+          const qOut = Number(m.quantity_out || 0);
+          if (mMonth && mMonth < statementMonth) {
+            opening += qIn - qOut;
+          } else if (mMonth === statementMonth) {
+            inward += qIn;
+            outward += qOut;
+          }
+        });
+      }
+      const closing = opening + inward - outward;
+      const physStr = physicalCounts[item.id] ?? '';
+      const physNum = physStr !== '' ? Number(physStr) : null;
+      const variance = physNum !== null && !Number.isNaN(physNum) ? physNum - closing : null;
+      return { item, isUtility, opening, inward, outward, closing, physStr, variance };
+    });
+  }
+
+  function downloadMonthlyCsv() {
+    const rows = buildMonthlyRows();
+    const esc = (v: string | number) => `"${String(v ?? '').replace(/"/g, '""')}"`;
+    const header = ['SKU', 'Item Name', 'Category', 'Unit', 'Opening Stock', 'Inward (+)', 'Despatch / Outward (-)', 'Closing (Book) Stock', 'Physical Stock', 'Variance'];
+    const lines = [
+      header.map(esc).join(','),
+      ...rows.map((r) => [
+        r.item.sku,
+        r.item.name,
+        ITEM_CATEGORY_LABELS[r.item.category || 'RAW_MATERIAL'] || r.item.category || '',
+        r.item.unit,
+        r.isUtility ? 'Unlimited' : r.opening.toFixed(3),
+        r.isUtility ? '0.000' : r.inward.toFixed(3),
+        r.isUtility ? '0.000' : r.outward.toFixed(3),
+        r.isUtility ? 'Unlimited' : r.closing.toFixed(3),
+        r.physStr,
+        r.variance !== null ? r.variance.toFixed(3) : '',
+      ].map(esc).join(',')),
+    ];
+    const blob = new Blob([lines.join('\n')], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `Monthly_Stock_Statement_${props.company.code || 'COMPANY'}_${statementMonth}.csv`;
+    a.click();
+    URL.revokeObjectURL(url);
+  }
+
+  function printMonthlyStatement() {
+    const rows = buildMonthlyRows();
+    const win = window.open('', '_blank', 'width=1024,height=768');
+    if (!win) return;
+    const bodyRows = rows.map((r, idx) => `
+      <tr>
+        <td style="text-align:center">${idx + 1}</td>
+        <td><strong>${r.item.sku}</strong></td>
+        <td>${r.item.name}</td>
+        <td style="text-align:center">${r.item.unit}</td>
+        <td style="text-align:right">${r.isUtility ? 'Unlimited' : r.opening.toFixed(3)}</td>
+        <td style="text-align:right;color:#15803d">${r.isUtility ? '0.000' : '+' + r.inward.toFixed(3)}</td>
+        <td style="text-align:right;color:#b91c1c">${r.isUtility ? '0.000' : '-' + r.outward.toFixed(3)}</td>
+        <td style="text-align:right;font-weight:700">${r.isUtility ? 'Unlimited' : r.closing.toFixed(3)}</td>
+        <td style="text-align:right">${r.physStr || '&nbsp;'}</td>
+        <td style="text-align:right">${r.variance !== null ? r.variance.toFixed(3) : '&nbsp;'}</td>
+      </tr>
+    `).join('');
+    win.document.write(`<!doctype html><html><head><title>Monthly Stock Statement - ${statementMonth}</title>
+      <style>
+        body { font-family: Arial, sans-serif; color: #0f172a; margin: 20px; font-size: 12px; }
+        h2 { margin: 0 0 4px; font-size: 18px; }
+        .meta { color: #475569; margin-bottom: 14px; font-size: 12px; }
+        table { width: 100%; border-collapse: collapse; margin-top: 8px; }
+        th, td { border: 1px solid #cbd5e1; padding: 6px 8px; }
+        th { background: #f1f5f9; text-align: left; font-size: 11px; text-transform: uppercase; }
+        .sigs { display: flex; justify-content: space-between; margin-top: 48px; }
+        .sig-box { width: 220px; text-align: center; border-top: 1px solid #0f172a; padding-top: 6px; font-weight: 600; }
+        @media print { body { margin: 10mm; } }
+      </style></head><body>
+      <h2>${props.company.name} — Monthly Stock &amp; Physical Verification Statement</h2>
+      <div class="meta">Statement Month: <strong>${statementMonth}</strong> &nbsp;|&nbsp; Printed: ${new Date().toLocaleString()}</div>
+      <table>
+        <thead>
+          <tr>
+            <th style="width:36px;text-align:center">#</th>
+            <th>SKU</th>
+            <th>Item Name</th>
+            <th style="text-align:center">Unit</th>
+            <th style="text-align:right">Opening</th>
+            <th style="text-align:right">Inward (+)</th>
+            <th style="text-align:right">Despatch (-)</th>
+            <th style="text-align:right">Book Closing</th>
+            <th style="text-align:right;min-width:85px">Physical Stock</th>
+            <th style="text-align:right;min-width:75px">Variance</th>
+          </tr>
+        </thead>
+        <tbody>${bodyRows}</tbody>
+      </table>
+      <div class="sigs">
+        <div class="sig-box">Store Keeper / Verified By</div>
+        <div class="sig-box">Authorized Signatory</div>
+      </div>
+      <script>window.onload = () => { window.print(); };</script>
+      </body></html>`);
+    win.document.close();
+  }
   const [trfForm, setTrfForm] = useState({
     from_cost_centre: props.staffLocked ? props.company.default_cost_centre || 'FACTORY' : 'FACTORY',
     to_cost_centre: 'TRADING',
@@ -906,10 +1040,29 @@ export function InventoryPanel(props: PanelProps & { module: 'stock' | 'stock_le
     void refresh(selectedLotFilter, selectedItemFilter).catch((reason: unknown) => setError(reason instanceof Error ? reason.message : 'Could not load inventory.'));
   }, [props.company.id, props.module, selectedLotFilter, selectedItemFilter]);
 
+  const nextSkuForCategory = (cat: string) => {
+    const prefixMap: Record<string, string> = {
+      RAW_MATERIAL: 'RM',
+      FINISHED_GOODS: 'FG',
+      PACKAGING: 'PKG',
+      CONSUMABLES: 'CON',
+      UTILITY: 'UTL',
+    };
+    const prefix = prefixMap[cat] || 'ITM';
+    const re = new RegExp(`^${prefix}-(\\d+)$`, 'i');
+    let maxNum = 0;
+    for (const it of items) {
+      const m = re.exec(String(it.sku || '').trim());
+      if (m) maxNum = Math.max(maxNum, parseInt(m[1], 10));
+    }
+    return `${prefix}-${String(maxNum + 1).padStart(3, '0')}`;
+  };
+
   const openNewItemModal = () => {
     setEditingItemId(null);
     setModalError('');
-    setItemForm(emptyItemForm());
+    const base = emptyItemForm();
+    setItemForm({ ...base, sku: nextSkuForCategory(base.category) });
     setShowItemModal(true);
   };
 
@@ -1116,15 +1269,20 @@ export function InventoryPanel(props: PanelProps & { module: 'stock' | 'stock_le
 
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '10px', flexWrap: 'wrap', gap: '8px' }}>
         <h4 style={{ margin: 0 }}>Stock Items Master ({filteredItemsList.length})</h4>
-        <div className="audit-search-wrap" style={{ minWidth: '260px' }}>
-          <Search size={14} />
-          <input
-            type="search"
-            className="audit-search-input"
-            placeholder="Search Code, Item Name, HSN..."
-            value={searchItem}
-            onChange={(e) => setSearchItem(e.target.value)}
-          />
+        <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+          <button type="button" className="button secondary small-button" onClick={openMonthlyStatement}>
+            Monthly Stock Statement (Print / CSV)
+          </button>
+          <div className="audit-search-wrap" style={{ minWidth: '260px' }}>
+            <Search size={14} />
+            <input
+              type="search"
+              className="audit-search-input"
+              placeholder="Search Code, Item Name, HSN..."
+              value={searchItem}
+              onChange={(e) => setSearchItem(e.target.value)}
+            />
+          </div>
         </div>
       </div>
 
@@ -1205,6 +1363,116 @@ export function InventoryPanel(props: PanelProps & { module: 'stock' | 'stock_le
               })}
             </tbody>
           </table>
+        </div>
+      )}
+      {showMonthlyStatement && (
+        <div className="modal-backdrop" onClick={() => setShowMonthlyStatement(false)}>
+          <div
+            className="modal-card"
+            style={{
+              maxWidth: '1120px',
+              width: '96vw',
+              maxHeight: '88vh',
+              display: 'flex',
+              flexDirection: 'column',
+              overflow: 'hidden',
+            }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: '12px', marginBottom: '12px', flexShrink: 0 }}>
+              <div>
+                <p className="eyebrow" style={{ marginBottom: '2px' }}>MONTHLY PHYSICAL STOCK VERIFICATION</p>
+                <h3 style={{ margin: 0 }}>Monthly Stock Statement · {statementMonth}</h3>
+              </div>
+              <button
+                type="button"
+                className="button secondary small-button"
+                aria-label="Close"
+                style={{ padding: '6px 8px', flexShrink: 0 }}
+                onClick={() => setShowMonthlyStatement(false)}
+              >
+                <X size={16} />
+              </button>
+            </div>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '12px', flexWrap: 'wrap', marginBottom: '12px', flexShrink: 0 }}>
+              <label style={{ display: 'flex', alignItems: 'center', gap: '8px', margin: 0, flexDirection: 'row' }}>
+                <span style={{ fontWeight: 600, whiteSpace: 'nowrap' }}>Select Month:</span>
+                <input
+                  type="month"
+                  value={statementMonth}
+                  onChange={(e) => setStatementMonth(e.target.value)}
+                  style={{ width: 'auto' }}
+                />
+              </label>
+              <div className="button-row" style={{ margin: 0 }}>
+                <button type="button" className="button secondary small-button" onClick={() => void openMonthlyStatement()} disabled={statementLoading}>
+                  {statementLoading ? 'Loading…' : 'Refresh'}
+                </button>
+                <button type="button" className="button secondary small-button" onClick={downloadMonthlyCsv} disabled={statementLoading}>
+                  Download CSV (Excel)
+                </button>
+                <button type="button" className="button small-button" onClick={printMonthlyStatement} disabled={statementLoading}>
+                  <Printer size={14} /> Print A4 Statement
+                </button>
+              </div>
+            </div>
+            {statementError && (
+              <div className="error-banner" style={{ marginBottom: '10px', flexShrink: 0 }}>{statementError}</div>
+            )}
+            <div className="table-scroll" style={{ flex: 1, minHeight: 0, overflow: 'auto', border: '1px solid #e2e8f0', borderRadius: '8px' }}>
+              <table>
+                <thead>
+                  <tr>
+                    <th>Code</th>
+                    <th>Item Name</th>
+                    <th>Unit</th>
+                    <th style={{ textAlign: 'right' }}>Opening</th>
+                    <th style={{ textAlign: 'right' }}>Inward (+)</th>
+                    <th style={{ textAlign: 'right' }}>Despatch (-)</th>
+                    <th style={{ textAlign: 'right' }}>Book Closing</th>
+                    <th style={{ textAlign: 'right' }}>Physical Stock</th>
+                    <th style={{ textAlign: 'right' }}>Variance</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {statementLoading ? (
+                    <tr><td colSpan={9} style={{ textAlign: 'center', padding: '24px', color: '#475569' }}>Loading monthly stock movements…</td></tr>
+                  ) : buildMonthlyRows().map(({ item, isUtility, opening, inward, outward, closing, physStr, variance }) => (
+                    <tr key={item.id}>
+                      <td className="mono">{item.sku}</td>
+                      <td><strong>{item.name}</strong></td>
+                      <td>{item.unit}</td>
+                      <td style={{ textAlign: 'right' }}>{isUtility ? 'Unlimited' : opening.toFixed(3)}</td>
+                      <td style={{ textAlign: 'right', color: '#15803d', fontWeight: 600 }}>{isUtility ? '0.000' : `+${inward.toFixed(3)}`}</td>
+                      <td style={{ textAlign: 'right', color: '#b91c1c', fontWeight: 600 }}>{isUtility ? '0.000' : `-${outward.toFixed(3)}`}</td>
+                      <td style={{ textAlign: 'right', fontWeight: 700 }}>{isUtility ? 'Unlimited' : closing.toFixed(3)}</td>
+                      <td style={{ textAlign: 'right' }}>
+                        {isUtility ? '—' : (
+                          <input
+                            type="number"
+                            step="0.001"
+                            placeholder="Count"
+                            value={physStr}
+                            onChange={(e) => setPhysicalCounts({ ...physicalCounts, [item.id]: e.target.value })}
+                            style={{ width: '100px', textAlign: 'right', padding: '4px 6px' }}
+                          />
+                        )}
+                      </td>
+                      <td style={{ textAlign: 'right', fontWeight: 700, color: variance === null ? '#64748b' : variance === 0 ? '#15803d' : '#dc2626' }}>
+                        {variance === null ? '—' : (variance > 0 ? `+${variance.toFixed(3)}` : variance.toFixed(3))}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: '12px', flexShrink: 0, gap: '12px' }}>
+              <small style={{ color: '#475569' }}>
+                Loaded <strong>{statementMovements.length}</strong> stock movements · Month <strong>{statementMonth}</strong>
+              </small>
+              <button type="button" className="button secondary" onClick={() => setShowMonthlyStatement(false)}>Close</button>
+            </div>
+          </div>
         </div>
       )}
     </>}
@@ -1368,7 +1636,19 @@ export function InventoryPanel(props: PanelProps & { module: 'stock' | 'stock_le
             </label>
             <label>
               Category
-              <select value={itemForm.category} onChange={(event) => setItemForm({ ...itemForm, category: event.target.value })}>
+              <select
+                value={itemForm.category}
+                onChange={(event) => {
+                  const nextCat = event.target.value;
+                  const currentSku = itemForm.sku.trim();
+                  const isAutoSku = !currentSku || /^(RM|FG|PKG|CON|UTL|ITM)-\d+$/i.test(currentSku);
+                  setItemForm({
+                    ...itemForm,
+                    category: nextCat,
+                    sku: (!editingItemId || isAutoSku) ? nextSkuForCategory(nextCat) : itemForm.sku,
+                  });
+                }}
+              >
                 {ITEM_CATEGORY_OPTIONS.map((opt) => <option key={opt.value} value={opt.value}>{opt.label}</option>)}
               </select>
             </label>
@@ -1377,19 +1657,73 @@ export function InventoryPanel(props: PanelProps & { module: 'stock' | 'stock_le
               <select
                 required
                 value={itemForm.unit}
-                onChange={(event) => setItemForm({ ...itemForm, unit: event.target.value })}
+                onChange={(event) => {
+                  const val = event.target.value;
+                  if (val === '__CUSTOM__') {
+                    const custom = window.prompt('Enter custom Primary Unit (e.g., Bundle, Crate, Pair):');
+                    if (custom && custom.trim()) {
+                      setItemForm({ ...itemForm, unit: custom.trim() });
+                    }
+                    return;
+                  }
+                  setItemForm({ ...itemForm, unit: val });
+                }}
               >
-                {['Nos', 'Pcs', 'Kg', 'Ltr', 'Mtr', 'Gm', 'Ton', 'Box', 'Roll', 'Sheet', 'Coil'].map((u) => (
+                {['Nos', 'Pcs', 'Kg', 'Ltr', 'Mtr', 'Gm', 'Ton', 'Bag', 'Box', 'Loose', 'Barrel', 'Tin', 'Bunch', 'Roll', 'Sheet', 'Coil', 'Drum'].map((u) => (
                   <option key={u} value={u}>{u}</option>
                 ))}
-                {itemForm.unit && !['Nos', 'Pcs', 'Kg', 'Ltr', 'Mtr', 'Gm', 'Ton', 'Box', 'Roll', 'Sheet', 'Coil'].includes(itemForm.unit) && (
+                {itemForm.unit && !['Nos', 'Pcs', 'Kg', 'Ltr', 'Mtr', 'Gm', 'Ton', 'Bag', 'Box', 'Loose', 'Barrel', 'Tin', 'Bunch', 'Roll', 'Sheet', 'Coil', 'Drum'].includes(itemForm.unit) && (
                   <option value={itemForm.unit}>{itemForm.unit}</option>
                 )}
+                <option value="__CUSTOM__">+ Custom Unit...</option>
               </select>
             </label>
             <label>
               HSN / SAC Code
-              <input value={itemForm.hsn_code} onChange={(event) => setItemForm({ ...itemForm, hsn_code: event.target.value })} placeholder="e.g. 7219" />
+              <input value={itemForm.hsn_code} onChange={(event) => setItemForm({ ...itemForm, hsn_code: event.target.value })} placeholder="e.g. 7318, 7219, 5208" />
+              {(() => {
+                if (itemForm.hsn_code.trim()) return null;
+                const nm = itemForm.name.toLowerCase();
+                const match: [RegExp, string, string, string][] = [
+                  [/bolt|nut|screw|washer|rivet|stud|fastener/, '7318', '18.00', 'Screws, Bolts, Nuts & Washers'],
+                  [/clamp|clip|bracket|hook/, '7326', '18.00', 'Articles of Iron / Steel'],
+                  [/weld|electrode/, '8311', '18.00', 'Welding Rods / Electrodes'],
+                  [/paint|epoxy|primer|enamel|varnish|coating/, '3208', '18.00', 'Paints & Varnishes'],
+                  [/resin|polymer/, '3907', '18.00', 'Resins / Polymers'],
+                  [/polyester|lycra|synthetic/, '5407', '18.00', 'Synthetic / Lycra Fabrics'],
+                  [/cotton|denim|yarn|fabric/, '5208', '5.00', 'Cotton Fabrics / Yarn'],
+                  [/iron rod|steel rod|tmt|rebar/, '7214', '18.00', 'Iron / Steel Bars & Rods'],
+                  [/raw iron|row iron|ingot/, '7206', '18.00', 'Iron & Non-Alloy Steel Ingots'],
+                  [/pipe|tube/, '7306', '18.00', 'Steel Pipes & Tubes'],
+                  [/sheet|coil|plate/, '7219', '18.00', 'Stainless Steel Flat Products'],
+                  [/box|carton/, '4819', '18.00', 'Cartons / Boxes'],
+                  [/bag|sack|pouch/, '3923', '18.00', 'Plastic Bags / Packaging'],
+                  [/oil|grease|lubricant/, '2710', '18.00', 'Industrial Oils / Lubricants'],
+                  [/water/, '2201', '0.00', 'Water'],
+                ];
+                const hit = match.find(([re]) => re.test(nm));
+                if (!hit) return null;
+                return (
+                  <button
+                    type="button"
+                    onClick={() => setItemForm({ ...itemForm, hsn_code: hit[1], gst_rate: hit[2] })}
+                    style={{
+                      marginTop: '4px',
+                      alignSelf: 'flex-start',
+                      background: '#eff6ff',
+                      color: '#1d4ed8',
+                      border: '1px solid #bfdbfe',
+                      borderRadius: '6px',
+                      padding: '2px 8px',
+                      fontSize: '11.5px',
+                      fontWeight: 600,
+                      cursor: 'pointer',
+                    }}
+                  >
+                    Suggest HSN: {hit[1]} (GST {hit[2]}%) — {hit[3]} · Click to apply
+                  </button>
+                );
+              })()}
             </label>
             <label>
               GST / Tax Rate (%)
@@ -1397,17 +1731,29 @@ export function InventoryPanel(props: PanelProps & { module: 'stock' | 'stock_le
             </label>
             <label>
               Alternate Unit (Optional)
-              <input
-                list="alt-unit-options"
+              <select
                 value={itemForm.alt_unit}
-                onChange={(event) => setItemForm({ ...itemForm, alt_unit: event.target.value })}
-                placeholder="Select or type: Box / Loose / Barrel / Tin / Roll..."
-              />
-              <datalist id="alt-unit-options">
-                {['Box', 'Loose', 'Barrel', 'Tin', 'Bunch', 'Roll', 'Sheet', 'Coil', 'Bag', 'Drum', 'Nos', 'Pcs', 'Kg', 'Ltr', 'Mtr'].map((u) => (
-                  <option key={u} value={u} />
+                onChange={(event) => {
+                  const val = event.target.value;
+                  if (val === '__CUSTOM__') {
+                    const custom = window.prompt('Enter custom Alternate Unit (e.g., Bundle, Crate, Pair):');
+                    if (custom && custom.trim()) {
+                      setItemForm({ ...itemForm, alt_unit: custom.trim() });
+                    }
+                    return;
+                  }
+                  setItemForm({ ...itemForm, alt_unit: val });
+                }}
+              >
+                <option value="">None (Optional)</option>
+                {['Box', 'Bag', 'Loose', 'Barrel', 'Tin', 'Bunch', 'Roll', 'Sheet', 'Coil', 'Drum', 'Nos', 'Pcs', 'Kg', 'Ltr', 'Mtr'].map((u) => (
+                  <option key={u} value={u}>{u}</option>
                 ))}
-              </datalist>
+                {itemForm.alt_unit && !['Box', 'Bag', 'Loose', 'Barrel', 'Tin', 'Bunch', 'Roll', 'Sheet', 'Coil', 'Drum', 'Nos', 'Pcs', 'Kg', 'Ltr', 'Mtr'].includes(itemForm.alt_unit) && (
+                  <option value={itemForm.alt_unit}>{itemForm.alt_unit}</option>
+                )}
+                <option value="__CUSTOM__">+ Custom Unit...</option>
+              </select>
             </label>
             <label>
               Alt Unit Factor (per 1 {itemForm.unit || 'unit'})

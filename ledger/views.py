@@ -3088,7 +3088,7 @@ def party_detail(request, company_id, party_id):
 def stock_movements(request, company_id):
     try:
         membership = _membership(request.user, company_id)
-        if not _has_module_access(membership, "stock_ledger"):
+        if not (_has_module_access(membership, "stock_ledger") or _has_module_access(membership, "stock")):
             return _error(PermissionDenied("Your role does not have Stock Movement Ledger access."))
         movements = StockMovement.objects.filter(company=membership.company).select_related("lot", "lot__item", "voucher", "voucher__cost_centre")
         lot_id = request.query_params.get("lot")

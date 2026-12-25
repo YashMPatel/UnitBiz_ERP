@@ -117,9 +117,25 @@ function QuickNewItemModal(props: {
   onClose: () => void;
   onCreated: (created: Item) => void;
 }) {
-  const nextSkuNum = props.existingItems.length + 1;
+  const nextSkuForCategory = (cat: string) => {
+    const prefixMap: Record<string, string> = {
+      RAW_MATERIAL: 'RM',
+      FINISHED_GOODS: 'FG',
+      PACKAGING: 'PKG',
+      CONSUMABLES: 'CON',
+      UTILITY: 'UTL',
+    };
+    const prefix = prefixMap[cat] || 'ITM';
+    const re = new RegExp(`^${prefix}-(\\d+)$`, 'i');
+    let maxNum = 0;
+    for (const it of props.existingItems) {
+      const m = re.exec(String(it.sku || '').trim());
+      if (m) maxNum = Math.max(maxNum, parseInt(m[1], 10));
+    }
+    return `${prefix}-${String(maxNum + 1).padStart(3, '0')}`;
+  };
   const [form, setForm] = useState({
-    sku: `ITM-${String(nextSkuNum).padStart(4, '0')}`,
+    sku: nextSkuForCategory('RAW_MATERIAL'),
     name: '',
     category: 'RAW_MATERIAL',
     unit: 'Kg',
@@ -166,7 +182,13 @@ function QuickNewItemModal(props: {
           <label>SKU / Code *<input required value={form.sku} onChange={(e) => setForm({ ...form, sku: e.target.value })} /></label>
           <label>Item Name *<input required value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} placeholder="e.g. Poly Yarn 20D" /></label>
           <label>Category
-            <select value={form.category} onChange={(e) => setForm({ ...form, category: e.target.value })}>
+            <select
+              value={form.category}
+              onChange={(e) => {
+                const nextCat = e.target.value;
+                setForm({ ...form, category: nextCat, sku: nextSkuForCategory(nextCat) });
+              }}
+            >
               <option value="RAW_MATERIAL">Raw Material</option>
               <option value="FINISHED_GOODS">Finished Goods</option>
               <option value="PACKAGING">Packaging</option>
@@ -181,7 +203,19 @@ function QuickNewItemModal(props: {
               ))}
             </select>
           </label>
-          <label>Alt Unit (Optional)<input value={form.alt_unit} onChange={(e) => setForm({ ...form, alt_unit: e.target.value })} placeholder="e.g. Kg / Nos" /></label>
+          <label>Alt Unit (Optional)
+            <input
+              list="quick-alt-unit-options"
+              value={form.alt_unit}
+              onChange={(e) => setForm({ ...form, alt_unit: e.target.value })}
+              placeholder="Select or type: Box / Loose / Nos / Kg..."
+            />
+            <datalist id="quick-alt-unit-options">
+              {['Box', 'Loose', 'Barrel', 'Tin', 'Bunch', 'Roll', 'Sheet', 'Coil', 'Bag', 'Drum', 'Nos', 'Pcs', 'Kg', 'Ltr', 'Mtr'].map((u) => (
+                <option key={u} value={u} />
+              ))}
+            </datalist>
+          </label>
           <label>1 Primary = Alt Factor<input type="number" min="0.0001" step="0.0001" value={form.alt_unit_factor} onChange={(e) => setForm({ ...form, alt_unit_factor: e.target.value })} /></label>
           <label>HSN / SAC<input value={form.hsn_code} onChange={(e) => setForm({ ...form, hsn_code: e.target.value })} placeholder="e.g. 3907" /></label>
           <label>GST %

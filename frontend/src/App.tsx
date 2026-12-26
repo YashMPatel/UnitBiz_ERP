@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { ChangeEvent, CSSProperties, FormEvent, ReactNode } from 'react';
 import {
   ArrowLeft, ArrowRight, Bell, BookOpen, Building2, CheckCircle2, ChevronDown,
-  ClipboardCheck, Coins, CornerUpLeft, Download, Factory, FileText, KeyRound, Landmark, Layers3, Lock,
+  ClipboardCheck, CornerUpLeft, Download, Factory, FileText, KeyRound, Landmark, Layers3, Lock,
   LogOut, Package, PlusCircle, QrCode, ReceiptText, Settings, ShoppingBag, ShoppingCart,
   Truck, Upload, UserCheck, Users, Wallet, X,
 } from 'lucide-react';
@@ -635,6 +635,7 @@ interface VoucherSummary {
   tax: string;
   other_cuts: string;
   payment_status: 'PAID' | 'UNPAID' | 'PARTIAL';
+  metadata?: { doc_type?: string; _is_proforma_table?: boolean; [key: string]: unknown };
 }
 
 function Login(props: {

@@ -696,7 +696,7 @@ export function SalesInvoicePrint({
   otherCutsLabel = 'Other deductions',
   grandTotal,
   amountPaid = 0,
-  balanceDue,
+  balanceDue: _balanceDue,
   status: _status = 'UNPAID',
   notes,
   locale = 'en-IN',
@@ -984,12 +984,8 @@ export function SalesInvoicePrint({
 }
 
 export function PayslipPrint({ company, slips, locale = 'en-IN', authorizedSignatory = 'Authorized Signatory' }: PayslipPrintProps): ReactNode {
-  const noteStr = String(notes || '');
-  const isProforma = noteStr.includes('[PROFORMA INVOICE]') || String(invoiceNumber || '').trim().toUpperCase().startsWith('PI-');
-  const cleanDocNo = String(invoiceNumber || '0001').replace(/^#/, '').replace(/[^a-zA-Z0-9_-]+/g, '_');
-  const cleanCust = String(customer.name || 'Customer').trim().replace(/[^a-zA-Z0-9]+/g, '_').replace(/^_+|_+$/g, '');
-  const pdfFileName = `${isProforma ? 'Proforma_Invoice' : 'Invoice'}_${cleanDocNo}_${cleanCust}`;
-  const { rootRef, print } = usePrintRoot(pdfFileName);
+  const firstPeriod = String(slips[0]?.payPeriod || 'Payslips').replace(/[^a-zA-Z0-9_-]+/g, '_');
+  const { rootRef, print } = usePrintRoot(`Payslips_${firstPeriod}`);
   return (
     <section ref={rootRef} className="print-suite-root">
       <PrintStyles />
@@ -1016,12 +1012,8 @@ export function LedgerStatementPrint({
   locale = DEFAULT_LOCALE[currency],
   authorizedSignatory = 'Authorized Signatory',
 }: LedgerStatementPrintProps): ReactNode {
-  const noteStr = String(notes || '');
-  const isProforma = noteStr.includes('[PROFORMA INVOICE]') || String(invoiceNumber || '').trim().toUpperCase().startsWith('PI-');
-  const cleanDocNo = String(invoiceNumber || '0001').replace(/^#/, '').replace(/[^a-zA-Z0-9_-]+/g, '_');
-  const cleanCust = String(customer.name || 'Customer').trim().replace(/[^a-zA-Z0-9]+/g, '_').replace(/^_+|_+$/g, '');
-  const pdfFileName = `${isProforma ? 'Proforma_Invoice' : 'Invoice'}_${cleanDocNo}_${cleanCust}`;
-  const { rootRef, print } = usePrintRoot(pdfFileName);
+  const cleanAcc = String(accountName || 'Ledger').replace(/[^a-zA-Z0-9_-]+/g, '_');
+  const { rootRef, print } = usePrintRoot(`Ledger_${cleanAcc}`);
   const totals = entries.reduce((result, entry) => ({
     gross: result.gross + amount(entry.grossAmount),
     base: result.base + amount(entry.baseAmount),
@@ -1117,12 +1109,9 @@ export function ReturnNotePrint({
   locale = DEFAULT_LOCALE[currency],
   authorizedSignatory = 'Authorized Signatory',
 }: ReturnNotePrintProps): ReactNode {
-  const noteStr = String(notes || '');
-  const isProforma = noteStr.includes('[PROFORMA INVOICE]') || String(invoiceNumber || '').trim().toUpperCase().startsWith('PI-');
-  const cleanDocNo = String(invoiceNumber || '0001').replace(/^#/, '').replace(/[^a-zA-Z0-9_-]+/g, '_');
-  const cleanCust = String(customer.name || 'Customer').trim().replace(/[^a-zA-Z0-9]+/g, '_').replace(/^_+|_+$/g, '');
-  const pdfFileName = `${isProforma ? 'Proforma_Invoice' : 'Invoice'}_${cleanDocNo}_${cleanCust}`;
-  const { rootRef, print } = usePrintRoot(pdfFileName);
+  const cleanNoteNo = String(noteNumber || '0001').replace(/^#/, '').replace(/[^a-zA-Z0-9_-]+/g, '_');
+  const cleanParty = String(party?.name || 'Party').replace(/[^a-zA-Z0-9]+/g, '_').replace(/^_+|_+$/g, '');
+  const { rootRef, print } = usePrintRoot(`${noteType === 'CREDIT' ? 'Credit_Note' : 'Debit_Note'}_${cleanNoteNo}_${cleanParty}`);
   const isCredit = noteType === 'CREDIT';
   const title = isCredit ? 'CREDIT NOTE (SALES RETURN)' : 'DEBIT NOTE (PURCHASE RETURN)';
 
@@ -1216,12 +1205,9 @@ export function PurchaseBillPrint({
   transportMode,
   transportRef,
 }: PurchaseBillPrintProps): ReactNode {
-  const noteStr = String(notes || '');
-  const isProforma = noteStr.includes('[PROFORMA INVOICE]') || String(invoiceNumber || '').trim().toUpperCase().startsWith('PI-');
-  const cleanDocNo = String(invoiceNumber || '0001').replace(/^#/, '').replace(/[^a-zA-Z0-9_-]+/g, '_');
-  const cleanCust = String(customer.name || 'Customer').trim().replace(/[^a-zA-Z0-9]+/g, '_').replace(/^_+|_+$/g, '');
-  const pdfFileName = `${isProforma ? 'Proforma_Invoice' : 'Invoice'}_${cleanDocNo}_${cleanCust}`;
-  const { rootRef, print } = usePrintRoot(pdfFileName);
+  const cleanBillNo = String(billNumber || '0001').replace(/^#/, '').replace(/[^a-zA-Z0-9_-]+/g, '_');
+  const cleanSupp = String(supplier?.name || 'Supplier').replace(/[^a-zA-Z0-9]+/g, '_').replace(/^_+|_+$/g, '');
+  const { rootRef, print } = usePrintRoot(`Purchase_Bill_${cleanBillNo}_${cleanSupp}`);
   const base = amount(baseAmount);
   const tax = amount(taxAmount);
   const total = amount(grandTotal);

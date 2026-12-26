@@ -1,10 +1,17 @@
 from django.contrib import admin
+from django.http import JsonResponse
 from django.urls import include, path
 from ledger import views
 from rest_framework_simplejwt.views import TokenRefreshView
 
+
+def health_check(_request):
+    return JsonResponse({"status": "ok"})
+
+
 urlpatterns = [
     path("admin/", admin.site.urls),
+    path("api/health/", health_check, name="health-check"),
     path("api/auth/login/", views.login, name="login"),
     path("api/auth/profile/", views.user_profile, name="user-profile"),
     path("api/auth/change-password/", views.change_password, name="change-password"),

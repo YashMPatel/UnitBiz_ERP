@@ -251,7 +251,7 @@ type VoucherRow = {
   created_by?: string; approved_by?: string;
   metadata?: {
     due_date?: string; tax_rate?: string; tax_type?: string; payment_mode?: string;
-    return_kind?: string; ref_voucher?: string;
+    return_kind?: string; ref_voucher?: string; doc_type?: string;
     line_items?: {
       item_id?: number; item_name?: string; sku?: string; unit?: string;
       lot_id?: number; lot_number?: string; batch_specs?: string;
@@ -659,7 +659,7 @@ export function SellingPanel(props: PanelProps) {
                               unit_price: String(ml.unit_price || '0'),
                               is_foc: Number(ml.unit_price || 0) === 0,
                               discount_percentage: String(ml.discount_percentage || '0'),
-                              selectedLots: isProforma && ml.quantity ? { 0: String(ml.quantity) } : {},
+                              selectedLots: (isProforma && ml.quantity ? { 0: String(ml.quantity) } : {}) as Record<number, string>,
                             })));
                           }
                           setShowModal(true);

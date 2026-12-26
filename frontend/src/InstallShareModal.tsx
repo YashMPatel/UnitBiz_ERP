@@ -8,7 +8,10 @@ interface Props {
 export function InstallShareModal({ onClose }: Props) {
   const [qr, setQr] = useState('');
   const [error, setError] = useState('');
-  const shareUrl = window.location.origin;
+  const [copied, setCopied] = useState(false);
+  const shareUrl = window.location.origin && window.location.origin !== 'null'
+    ? `${window.location.origin}${window.location.pathname}`
+    : 'https://yashmpatel.github.io/UnitBiz_ERP/';
 
   useEffect(() => {
     let active = true;
@@ -17,6 +20,16 @@ export function InstallShareModal({ onClose }: Props) {
       .catch(() => { if (active) setError('Could not generate the share QR code.'); });
     return () => { active = false; };
   }, [shareUrl]);
+
+  const copyLink = async () => {
+    try {
+      await navigator.clipboard.writeText(shareUrl);
+      setCopied(true);
+      setTimeout(() => setCopied(false), 2000);
+    } catch {
+      window.prompt('Copy link:', shareUrl);
+    }
+  };
 
   return (
     <div className="overlay" role="presentation" onMouseDown={(event) => {
@@ -29,7 +42,10 @@ export function InstallShareModal({ onClose }: Props) {
         </div>
         {qr ? <img className="qr-image" src={qr} alt="QR code for the UnitBiz ERP sign-in link" /> : <p>{error || 'Preparing QR code...'}</p>}
         <p className="muted center">Scan to open the UnitBiz ERP sign-in page.</p>
-        <div className="share-link"><span>{shareUrl}</span><button className="button secondary" onClick={() => void navigator.clipboard.writeText(shareUrl)}>Copy link</button></div>
+        <div className="share-link">
+          <span>{shareUrl}</span>
+          <button className="button secondary" onClick={() => void copyLink()}>{copied ? 'Copied!' : 'Copy link'}</button>
+        </div>
         <button className="button primary full" onClick={onClose}>Done</button>
       </section>
     </div>

@@ -1,0 +1,17 @@
+{
+  "name": "UnitBiz ERP — Accounting, Inventory & Maker-Checker ERP",
+  "short_name": "UnitBiz ERP",
+  "description": "Multi-company unified ledger ERP with Maker-Checker approvals, FIFO inventory, BOM, GST/HST, and payroll.",
+  "start_url": "./index.html",
+  "display": "standalone",
+  "background_color": "#0f172a",
+  "theme_color": "#0f172a",
+  "icons": [
+    {
+      "src": "./icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

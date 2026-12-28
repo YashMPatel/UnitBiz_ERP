@@ -11,7 +11,7 @@ import { InstallShareModal } from './InstallShareModal';
 import { UserGuideModal } from './UserGuideModal';
 import { request, requestBlob } from './api';
 import {
-  CompanyGovernancePanel, DirectoryPanel, InventoryPanel, LedgerPanel,
+  CompanyFeaturesPanel, CompanyGovernancePanel, DirectoryPanel, InventoryPanel, LedgerPanel,
   ReportPanel, UserAccessPanel as OperationsUserAccessPanel,
 } from './OperationsPanels';
 import {
@@ -1171,7 +1171,7 @@ function SettingsCapitalMergedWorkspace(props: {
   onRefresh: () => Promise<void>;
   refreshTrigger: number;
 }) {
-  const [tab, setTab] = useState<'capital' | 'settings'>('capital');
+  const [tab, setTab] = useState<'capital' | 'settings' | 'features'>('capital');
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
       <div style={{ display: 'flex', gap: '10px', flexWrap: 'wrap' }}>
@@ -1189,12 +1189,25 @@ function SettingsCapitalMergedWorkspace(props: {
         >
           Bank Settings
         </button>
+        <button
+          type="button"
+          className={tab === 'features' ? 'button primary' : 'button secondary'}
+          onClick={() => setTab('features')}
+        >
+          Business &amp; Sticker Features
+        </button>
       </div>
       {tab === 'settings' ? (
         <CompanyGovernancePanel
           company={props.company}
           onMessage={props.onMessage}
           refreshTrigger={props.refreshTrigger}
+          onRefreshCompany={props.onRefresh}
+        />
+      ) : tab === 'features' ? (
+        <CompanyFeaturesPanel
+          company={props.company}
+          onMessage={props.onMessage}
           onRefreshCompany={props.onRefresh}
         />
       ) : (

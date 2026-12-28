@@ -41,6 +41,9 @@ export interface InvoiceLine {
   hsnCode?: string;
   discountPct?: number;
   weightKg?: number;
+  pkgsText?: string;
+  pieceNos?: string;
+  gstRate?: number;
 }
 
 export interface SalesInvoicePrintProps {
@@ -68,6 +71,18 @@ export interface SalesInvoicePrintProps {
   approvalStatus?: string;
   onClose?: () => void;
   supplierInvoiceNo?: string;
+  deliveryNote?: string;
+  paymentTerms?: string;
+  referenceNo?: string;
+  buyerOrderNo?: string;
+  buyerOrderDate?: string;
+  dispatchDocNo?: string;
+  deliveryNoteDate?: string;
+  dispatchedThrough?: string;
+  destination?: string;
+  termsOfDelivery?: string;
+  totalParcels?: string;
+  shipTo?: { name?: string; address?: string; taxId?: string; state?: string };
   transportMode?: string;
   transportRef?: string;
 }
@@ -706,6 +721,18 @@ export function SalesInvoicePrint({
   approvalStatus: _approvalStatus = 'POSTED',
   onClose,
   transportRef,
+  deliveryNote,
+  paymentTerms,
+  referenceNo,
+  buyerOrderNo,
+  buyerOrderDate,
+  dispatchDocNo,
+  deliveryNoteDate,
+  dispatchedThrough,
+  destination,
+  termsOfDelivery,
+  totalParcels,
+  shipTo,
 }: SalesInvoicePrintProps): ReactNode {
   const noteStr = String(notes || '');
   const isProforma = noteStr.includes('[PROFORMA INVOICE]') || String(invoiceNumber || '').trim().toUpperCase().startsWith('PI-');
@@ -741,6 +768,29 @@ export function SalesInvoicePrint({
     if (['ton', 'tons', 'mt'].includes(u)) return sum + q * 1000;
     return sum;
   }, 0);
+  const hasPkgsCol = lines.some((l) => Boolean(l.pkgsText && l.pkgsText.trim()));
+  const hasCustomShipTo = Boolean(shipTo && (shipTo.name || shipTo.address || shipTo.taxId || shipTo.state));
+  const shipParty = hasCustomShipTo
+    ? {
+        name: shipTo?.name || customer.name,
+        address: shipTo?.address || customer.address,
+        taxId: shipTo?.taxId || customer.taxId,
+        state: shipTo?.state || customer.state,
+      }
+    : customer;
+  const dispatchFields = [
+    ['Delivery Note', deliveryNote],
+    ['Mode / Terms of Payment', paymentTerms],
+    ['Reference No. & Date', referenceNo],
+    ['Buyer\'s Order No.', buyerOrderNo],
+    ['Order Dated', buyerOrderDate],
+    ['Dispatch Doc No.', dispatchDocNo],
+    ['Delivery Note Date', deliveryNoteDate],
+    ['Dispatched through', dispatchedThrough],
+    ['Destination', destination],
+    ['Terms of Delivery', termsOfDelivery],
+    ['Total Parcels', totalParcels],
+  ].filter(([, v]) => Boolean(v && String(v).trim())) as [string, string][];
 
   return (
     <section ref={rootRef} className="print-suite-root print-suite-invoice">
@@ -771,29 +821,40 @@ export function SalesInvoicePrint({
             </div>
           </div>
 
-          {/* 2. BILLED TO & INVOICE META (SIDE-BY-SIDE CARDS) */}
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'stretch', gap: '12px', marginBottom: '14px' }}>
-            <div style={{ flex: 1, padding: '9px 14px', background: '#f8fafc', borderRadius: '6px', border: '1px solid #e2e8f0' }}>
-              <span style={{ fontSize: '10px', textTransform: 'uppercase', letterSpacing: '0.05em', color: '#64748b', fontWeight: 700 }}>
-                BILLED TO (CUSTOMER DETAILS)
+          {/* 2. BUYER (BILL TO), CONSIGNEE (SHIP TO) & INVOICE META */}
+          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 220px', gap: '10px', marginBottom: '12px', alignItems: 'stretch' }}>
+            <div style={{ padding: '8px 12px', background: '#f8fafc', borderRadius: '6px', border: '1px solid #e2e8f0' }}>
+              <span style={{ fontSize: '9.5px', textTransform: 'uppercase', letterSpacing: '0.05em', color: '#64748b', fontWeight: 700 }}>
+                BUYER (BILL TO)
               </span>
-              <h3 style={{ margin: '3px 0 2px 0', fontSize: '15px', color: '#0f172a' }}>{customer.name}</h3>
-              <p style={{ margin: 0, fontSize: '11px', color: '#475569', lineHeight: 1.4 }}>
+              <h3 style={{ margin: '3px 0 2px 0', fontSize: '13.5px', color: '#0f172a' }}>{customer.name}</h3>
+              <p style={{ margin: 0, fontSize: '10.5px', color: '#475569', lineHeight: 1.4 }}>
                 {customer.address ? <>{customer.address}<br /></> : <>Registered Customer Address<br /></>}
                 <strong>GSTIN / Tax ID:</strong> <span style={{ fontFamily: 'monospace', fontWeight: 700 }}>{customer.taxId || 'Unregistered'}</span><br />
-                <strong>Place of Supply:</strong> {isInterState ? 'Inter-State Supply (IGST)' : (company.state || 'Local GST')} | <strong>Reverse Charge:</strong> No
+                <strong>Place of Supply:</strong> {isInterState ? 'Inter-State (IGST)' : (customer.state || company.state || 'Local GST')} | <strong>RC:</strong> No
               </p>
             </div>
-            <div style={{ minWidth: '220px', padding: '9px 14px', background: '#f8fafc', borderRadius: '6px', border: '1px solid #e2e8f0', textAlign: 'right', display: 'flex', flexDirection: 'column', justifyContent: 'center', alignItems: 'flex-end' }}>
-              <span style={{ display: 'inline-block', background: isProforma ? '#fef3c7' : '#e0f2fe', color: isProforma ? '#b45309' : '#0369a1', padding: '4px 10px', borderRadius: '4px', fontWeight: 800, fontSize: '12px', marginBottom: '4px' }}>
+            <div style={{ padding: '8px 12px', background: '#f8fafc', borderRadius: '6px', border: '1px solid #e2e8f0' }}>
+              <span style={{ fontSize: '9.5px', textTransform: 'uppercase', letterSpacing: '0.05em', color: '#64748b', fontWeight: 700 }}>
+                CONSIGNEE (SHIP TO){!hasCustomShipTo ? ' · SAME AS BILL TO' : ''}
+              </span>
+              <h3 style={{ margin: '3px 0 2px 0', fontSize: '13.5px', color: '#0f172a' }}>{shipParty.name}</h3>
+              <p style={{ margin: 0, fontSize: '10.5px', color: '#475569', lineHeight: 1.4 }}>
+                {shipParty.address ? <>{shipParty.address}<br /></> : <>Same as Billing Address<br /></>}
+                <strong>GSTIN / Tax ID:</strong> <span style={{ fontFamily: 'monospace', fontWeight: 700 }}>{shipParty.taxId || 'Unregistered'}</span>
+                {shipParty.state ? <><br /><strong>State:</strong> {shipParty.state}</> : null}
+              </p>
+            </div>
+            <div style={{ padding: '8px 12px', background: '#f8fafc', borderRadius: '6px', border: '1px solid #e2e8f0', textAlign: 'right', display: 'flex', flexDirection: 'column', justifyContent: 'center', alignItems: 'flex-end' }}>
+              <span style={{ display: 'inline-block', background: isProforma ? '#fef3c7' : '#e0f2fe', color: isProforma ? '#b45309' : '#0369a1', padding: '4px 10px', borderRadius: '4px', fontWeight: 800, fontSize: '11.5px', marginBottom: '4px' }}>
                 {badgeTitle}
               </span>
               {!isProforma && (
-                <div style={{ fontSize: '10.5px', color: '#334155', fontWeight: 600, fontStyle: 'italic', marginBottom: '4px' }}>
+                <div style={{ fontSize: '10px', color: '#334155', fontWeight: 600, fontStyle: 'italic', marginBottom: '4px' }}>
                   (Original for Recipient)
                 </div>
               )}
-              <p style={{ margin: 0, fontSize: '11px', color: '#334155', lineHeight: 1.45 }}>
+              <p style={{ margin: 0, fontSize: '10.5px', color: '#334155', lineHeight: 1.45 }}>
                 <strong>{isProforma ? 'Proforma No:' : 'Invoice No:'}</strong> {invoiceNumber}<br />
                 <strong>Date:</strong> {printDate(invoiceDate, locale)}
                 {dueDate && <><br /><strong>Due Date:</strong> {printDate(dueDate, locale)}</>}
@@ -802,17 +863,30 @@ export function SalesInvoicePrint({
             </div>
           </div>
 
+          {/* 2B. OPTIONAL ORDER / DISPATCH METADATA GRID (Matches Tally / GST Invoice format) */}
+          {dispatchFields.length > 0 && (
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, minmax(0, 1fr))', border: '1px solid #cbd5e1', borderRadius: '6px', overflow: 'hidden', marginBottom: '12px', fontSize: '10px', background: '#f8fafc' }}>
+              {dispatchFields.map(([lbl, val]) => (
+                <div key={lbl} style={{ padding: '5px 8px', borderRight: '1px solid #e2e8f0', borderBottom: '1px solid #e2e8f0' }}>
+                  <div style={{ fontSize: '8.5px', textTransform: 'uppercase', color: '#64748b', fontWeight: 700 }}>{lbl}</div>
+                  <div style={{ color: '#0f172a', fontWeight: 700 }}>{val}</div>
+                </div>
+              ))}
+            </div>
+          )}
+
           {/* 3. CLEAN ITEMS TABLE */}
-          <div style={{ minHeight: '210px', marginBottom: '14px' }}>
+          <div style={{ minHeight: '190px', marginBottom: '12px' }}>
             <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '11.5px' }}>
               <thead>
                 <tr style={{ background: '#f1f5f9', borderTop: '1px solid #cbd5e1', borderBottom: '2px solid #cbd5e1' }}>
                   <th style={{ padding: '8px', textAlign: 'left', width: '32px', color: '#334155' }}>#</th>
-                  <th style={{ padding: '8px', textAlign: 'left', color: '#334155' }}>Item Description</th>
-                  <th style={{ padding: '8px', textAlign: 'right', width: '110px', color: '#334155' }}>Qty</th>
-                  <th style={{ padding: '8px', textAlign: 'right', width: '95px', color: '#334155' }}>Rate</th>
-                  <th style={{ padding: '8px', textAlign: 'center', width: '58px', color: '#334155' }}>Disc %</th>
-                  <th style={{ padding: '8px', textAlign: 'right', width: '115px', color: '#334155' }}>Amount</th>
+                  {hasPkgsCol && <th style={{ padding: '8px', textAlign: 'center', width: '92px', color: '#334155' }}>No. &amp; Kind of Pkgs.</th>}
+                  <th style={{ padding: '8px', textAlign: 'left', color: '#334155' }}>Description of Goods</th>
+                  <th style={{ padding: '8px', textAlign: 'right', width: '104px', color: '#334155' }}>Qty</th>
+                  <th style={{ padding: '8px', textAlign: 'right', width: '92px', color: '#334155' }}>Rate</th>
+                  <th style={{ padding: '8px', textAlign: 'center', width: '54px', color: '#334155' }}>Disc %</th>
+                  <th style={{ padding: '8px', textAlign: 'right', width: '110px', color: '#334155' }}>Amount</th>
                 </tr>
               </thead>
               <tbody>
@@ -820,8 +894,13 @@ export function SalesInvoicePrint({
                   const lineBase = amount(line.lineTotal ?? line.grossAmount ?? line.quantity * line.unitPrice);
                   return (
                     <tr key={`${line.description}-${index}`} style={{ borderBottom: '1px solid #e2e8f0' }}>
-                      <td style={{ padding: '10px 8px', verticalAlign: 'top' }}>{index + 1}</td>
-                      <td style={{ padding: '10px 8px', verticalAlign: 'top' }}>
+                      <td style={{ padding: '9px 8px', verticalAlign: 'top' }}>{index + 1}</td>
+                      {hasPkgsCol && (
+                        <td style={{ padding: '9px 6px', textAlign: 'center', verticalAlign: 'top', fontSize: '10.5px', fontWeight: 600, color: '#334155' }}>
+                          {line.pkgsText || '—'}
+                        </td>
+                      )}
+                      <td style={{ padding: '9px 8px', verticalAlign: 'top' }}>
                         <strong style={{ fontSize: '12px', color: '#0f172a' }}>{line.description}</strong>
                         {line.unitPrice === 0 && (
                           <span style={{ marginLeft: '6px', background: '#fef3c7', color: '#b45309', padding: '1px 6px', borderRadius: '4px', fontSize: '10px', fontWeight: 700 }}>FOC</span>
@@ -829,32 +908,45 @@ export function SalesInvoicePrint({
                         <div style={{ fontSize: '10px', color: '#64748b', marginTop: '2px' }}>
                           HSN/SAC: {line.hsnCode || '-'} | Unit: {line.unit || 'Nos'}
                           {line.weightKg && line.weightKg > 0 ? ` | Net Weight: ${Number(line.weightKg.toFixed(3))} Kg` : ''}
+                          {line.pieceNos ? ` | Pcs: ${line.pieceNos}` : ''}
                         </div>
                       </td>
-                      <td style={{ padding: '10px 8px', textAlign: 'right', verticalAlign: 'top', fontWeight: 600 }}>
+                      <td style={{ padding: '9px 8px', textAlign: 'right', verticalAlign: 'top', fontWeight: 600 }}>
                         {line.quantity} {line.unit || ''}
                       </td>
-                      <td style={{ padding: '10px 8px', textAlign: 'right', verticalAlign: 'top' }}>
+                      <td style={{ padding: '9px 8px', textAlign: 'right', verticalAlign: 'top' }}>
                         {formatPrintCurrency(line.unitPrice, currency, locale)}
                       </td>
-                      <td style={{ padding: '10px 8px', textAlign: 'center', verticalAlign: 'top' }}>
+                      <td style={{ padding: '9px 8px', textAlign: 'center', verticalAlign: 'top' }}>
                         {line.discountPct && line.discountPct > 0 ? `${line.discountPct}%` : '-'}
                       </td>
-                      <td style={{ padding: '10px 8px', textAlign: 'right', fontWeight: 700, verticalAlign: 'top', color: '#0f172a' }}>
+                      <td style={{ padding: '9px 8px', textAlign: 'right', fontWeight: 700, verticalAlign: 'top', color: '#0f172a' }}>
                         {formatPrintCurrency(lineBase, currency, locale)}
                       </td>
                     </tr>
                   );
-                }) : <tr><td className="ps-empty" colSpan={6}>No invoice lines supplied.</td></tr>}
+                }) : <tr><td className="ps-empty" colSpan={hasPkgsCol ? 7 : 6}>No invoice lines supplied.</td></tr>}
               </tbody>
-              {totalWeightKg > 0 && (
+              {(totalWeightKg > 0 || (totalParcels && totalParcels.trim())) && (
                 <tfoot>
-                  <tr style={{ background: '#f8fafc', borderTop: '1.5px solid #cbd5e1', borderBottom: '1px solid #cbd5e1', fontSize: '11.5px' }}>
-                    <td colSpan={6} style={{ padding: '8px 10px', textAlign: 'left', fontWeight: 700, color: '#0f172a' }}>
-                      Total Net Weight:{' '}
-                      <span style={{ color: '#0369a1', background: '#e0f2fe', border: '1px solid #bae6fd', padding: '2px 8px', borderRadius: '4px', marginLeft: '4px' }}>
-                        {Number(totalWeightKg.toFixed(3))} Kg
-                      </span>
+                  <tr style={{ background: '#f8fafc', borderTop: '1.5px solid #cbd5e1', borderBottom: '1px solid #cbd5e1', fontSize: '11px' }}>
+                    <td colSpan={hasPkgsCol ? 7 : 6} style={{ padding: '7px 10px', textAlign: 'left', fontWeight: 700, color: '#0f172a' }}>
+                      {totalParcels && totalParcels.trim() && (
+                        <span style={{ marginRight: '14px' }}>
+                          Total Packages:{' '}
+                          <span style={{ color: '#92400e', background: '#fef3c7', border: '1px solid #fcd34d', padding: '1px 8px', borderRadius: '4px' }}>
+                            {totalParcels}
+                          </span>
+                        </span>
+                      )}
+                      {totalWeightKg > 0 && (
+                        <span>
+                          Total Net Weight:{' '}
+                          <span style={{ color: '#0369a1', background: '#e0f2fe', border: '1px solid #bae6fd', padding: '1px 8px', borderRadius: '4px' }}>
+                            {Number(totalWeightKg.toFixed(3))} Kg
+                          </span>
+                        </span>
+                      )}
                     </td>
                   </tr>
                 </tfoot>

@@ -455,7 +455,13 @@ def post_voucher(*, voucher_id, actor):
     else:
         serial = _next_serial_for_prefix(voucher.company, [f"#{voucher.voucher_type}-"], posted_only=True)
         voucher.number = f"#{voucher.voucher_type}-{serial:04d}"
+    # Release any pieces previously dispatched by this voucher (if edited & re-approved)
+    from .models import LotPiece
+    LotPiece.objects.select_for_update().filter(dispatched_voucher=voucher).update(
+        status=LotPiece.Status.IN_STOCK, dispatched_voucher=None, dispatched_date=None
+    )
     allocations = list(voucher.lot_allocations.select_related("lot").order_by("lot__received_date", "lot__lot_number"))
+    selected_pieces_map = (voucher.metadata or {}).get("selected_pieces") if isinstance(voucher.metadata, dict) else None
     for allocation in allocations:
         lot = InventoryLot.objects.select_for_update().get(pk=allocation.lot_id, company=voucher.company)
         if allocation.direction == VoucherLotAllocation.Direction.OUT:
@@ -463,6 +469,28 @@ def post_voucher(*, voucher_id, actor):
                 raise ValidationError(
                     f"Insufficient quantity in lot {lot.lot_number}; available {lot.available_quantity}."
                 )
+            if isinstance(selected_pieces_map, dict):
+                raw_pnos = selected_pieces_map.get(str(lot.id)) or selected_pieces_map.get(lot.id)
+                if isinstance(raw_pnos, list) and raw_pnos:
+                    piece_nos = [int(p) for p in raw_pnos]
+                    pieces_qs = list(LotPiece.objects.select_for_update().filter(lot=lot, piece_no__in=piece_nos))
+                    if len(pieces_qs) != len(set(piece_nos)):
+                        raise ValidationError(f"Some selected piece numbers do not exist in lot {lot.lot_number}.")
+                    already_out = [p.piece_no for p in pieces_qs if p.status != LotPiece.Status.IN_STOCK]
+                    if already_out:
+                        raise ValidationError(
+                            f"Pieces {already_out} in lot {lot.lot_number} are already dispatched or void."
+                        )
+                    piece_qty_sum = sum((p.quantity for p in pieces_qs), Decimal("0.000"))
+                    if piece_qty_sum != allocation.quantity:
+                        raise ValidationError(
+                            f"Selected piece total ({piece_qty_sum}) in lot {lot.lot_number} must equal allocated qty ({allocation.quantity})."
+                        )
+                    LotPiece.objects.filter(pk__in=[p.pk for p in pieces_qs]).update(
+                        status=LotPiece.Status.DISPATCHED,
+                        dispatched_voucher=voucher,
+                        dispatched_date=voucher.voucher_date,
+                    )
             lot.available_quantity -= allocation.quantity
             quantity_in, quantity_out = Decimal("0.000"), allocation.quantity
         else:

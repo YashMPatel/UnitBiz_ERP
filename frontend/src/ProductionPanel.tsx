@@ -4,20 +4,10 @@ import {
   AlertTriangle, CheckCircle2, Edit2, Eye, Factory, Layers, Plus, Printer, RefreshCw, Trash2, X,
 } from 'lucide-react';
 import { request } from './api';
-import type { CompanyDetails, StockItemRecord } from './types';
+import { StickerPrinterModal } from './StickerPrinterModal';
+import type { CompanyDetails, InventoryLotRecord, StockItemRecord } from './types';
 
-type LotRecord = {
-  id: number;
-  item_id: number;
-  sku: string;
-  item: string;
-  unit: string;
-  unit_cost: string;
-  lot_number: string;
-  received_date: string;
-  available_quantity: string;
-  batch_specs: string;
-};
+type LotRecord = InventoryLotRecord;
 
 export type BomLineRecord = {
   item_id: number;
@@ -80,7 +70,7 @@ type ProductionOrderRecord = {
   bom_alt_output_quantity: string;
   output_lot: string;
   output_quantity: string;
-  order_type: 'OWN' | 'JOB_WORK';
+  order_type: 'OWN' | 'JOB_WORK' | 'FABRICATION' | 'ASSEMBLY';
   party_name: string;
   party_challan_no: string;
   posting_date: string;
@@ -153,7 +143,7 @@ export function ProductionPanel(props: {
 
   // Production Order Modal state
   const [showOrderModal, setShowOrderModal] = useState(false);
-  const [orderType, setOrderType] = useState<'OWN' | 'JOB_WORK'>('OWN');
+  const [orderType, setOrderType] = useState<'OWN' | 'JOB_WORK' | 'FABRICATION' | 'ASSEMBLY'>('OWN');
   const [selectedBomId, setSelectedBomId] = useState('');
   const [orderNumber, setOrderNumber] = useState('');
   const [outputLot, setOutputLot] = useState('');
@@ -168,6 +158,10 @@ export function ProductionPanel(props: {
   const [orderRemarks, setOrderRemarks] = useState('');
   const [picked, setPicked] = useState<Record<number, string>>({});
   const [viewOrder, setViewOrder] = useState<ProductionOrderRecord | null>(null);
+  const [stickerLot, setStickerLot] = useState<LotRecord | null>(null);
+  const findOutputLot = (order: ProductionOrderRecord): LotRecord | null => (
+    lots.find((lt) => lt.lot_number === order.output_lot) || null
+  );
   const [dispatches, setDispatches] = useState<any[]>([]);
   const [dispatchRefs, setDispatchRefs] = useState<Record<number, string>>({});
 
@@ -937,6 +931,16 @@ export function ProductionPanel(props: {
                         <button type="button" className="button secondary small-button" onClick={() => setViewOrder(order)}>
                           <Eye size={13} /> View
                         </button>
+                        {props.company.features?.a4_stickers !== false && findOutputLot(order) && (
+                          <button
+                            type="button"
+                            className="button secondary small-button"
+                            title="Print FG Lot Sticker (6–18/page)"
+                            onClick={() => setStickerLot(findOutputLot(order))}
+                          >
+                            <Printer size={13} /> Sticker
+                          </button>
+                        )}
                         {order.status !== 'COMPLETED' && canApprove && order.voucher_id && (
                           <button
                             type="button"
@@ -1522,9 +1526,11 @@ export function ProductionPanel(props: {
                 <div style={{ display: 'grid', gridTemplateColumns: orderType === 'JOB_WORK' ? '1fr 1.2fr 1fr' : '1fr', gap: '10px' }}>
                   <label>
                     Production Mode *
-                    <select value={orderType} onChange={(e) => setOrderType(e.target.value as 'OWN' | 'JOB_WORK')}>
-                      <option value="OWN">Own Production (Company FIFO Stock)</option>
+                    <select value={orderType} onChange={(e) => setOrderType(e.target.value as 'OWN' | 'JOB_WORK' | 'FABRICATION' | 'ASSEMBLY')}>
+                      <option value="OWN">Own Production / Manufacturing (MFG)</option>
                       <option value="JOB_WORK">Job Work (Party Material — Labour Only)</option>
+                      <option value="FABRICATION">Fabrication (FAB — Company FIFO Stock)</option>
+                      <option value="ASSEMBLY">Assembly (ASM — Company FIFO Stock)</option>
                     </select>
                   </label>
                   {orderType === 'JOB_WORK' && (
@@ -1647,6 +1653,11 @@ export function ProductionPanel(props: {
                                             <span style={{ fontSize: '10.5px', background: '#fef3c7', color: '#92400e', padding: '1px 6px', borderRadius: '999px', fontWeight: 800 }}>
                                               OLDEST (1st)
                                             </span>
+                                          )}
+                                          {(lt.pieces_in_stock || 0) > 0 && (
+                                            <div style={{ fontSize: '10.5px', color: '#b45309', fontWeight: 600, marginTop: '2px' }}>
+                                              ⚠ Piece-tracked ({lt.pieces_in_stock}/{lt.pieces_total}) — update pieces after issue if needed
+                                            </div>
                                           )}
                                         </td>
                                         <td>{lt.received_date}</td>
@@ -1792,6 +1803,11 @@ export function ProductionPanel(props: {
               <button type="button" className="button secondary" onClick={() => printBatchJobCard(viewOrder)}>
                 <Printer size={14} /> Print / PDF Job Card
               </button>
+              {props.company.features?.a4_stickers !== false && findOutputLot(viewOrder) && (
+                <button type="button" className="button secondary" onClick={() => { const found = findOutputLot(viewOrder); setViewOrder(null); setStickerLot(found); }}>
+                  <Printer size={14} /> Print FG Sticker
+                </button>
+              )}
               {viewOrder.status !== 'COMPLETED' && canApprove && viewOrder.voucher_id && (
                 <button
                   type="button"
@@ -1810,6 +1826,14 @@ export function ProductionPanel(props: {
             </div>
           </section>
         </div>
+      )}
+      {stickerLot && (
+        <StickerPrinterModal
+          company={props.company}
+          lots={lots}
+          initialLot={stickerLot}
+          onClose={() => setStickerLot(null)}
+        />
       )}
     </section>
   );

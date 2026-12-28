@@ -14,6 +14,16 @@ def default_approval_limits():
     }
 
 
+def default_company_features():
+    return {
+        "packing_details": True,
+        "qc_and_month_color": True,
+        "sub_lot_pieces": False,
+        "a4_stickers": True,
+        "default_stickers_per_page": 6,
+    }
+
+
 class Company(models.Model):
     class Currency(models.TextChoices):
         INR = "INR", "INR - Indian Rupee"
@@ -38,6 +48,7 @@ class Company(models.Model):
         default=4, validators=[MinValueValidator(1), MaxValueValidator(12)]
     )
     approval_limits = models.JSONField(default=default_approval_limits, blank=True)
+    features = models.JSONField(default=default_company_features, blank=True)
     bank_name = models.CharField(max_length=120, blank=True, default="")
     bank_branch = models.CharField(max_length=120, blank=True, default="")
     bank_account_name = models.CharField(max_length=180, blank=True, default="")
@@ -345,6 +356,25 @@ class InventoryItem(models.Model):
 
 
 class InventoryLot(models.Model):
+    class WorkType(models.TextChoices):
+        MFG = "MFG", "Manufacturing"
+        JOB = "JOB", "Jobwork"
+        TD = "TD", "Trading"
+        FAB = "FAB", "Fabrication"
+        ASM = "ASM", "Assembly"
+
+    class LotCategory(models.TextChoices):
+        TDR = "TDR", "Trading / Direct Stock"
+        RM = "RM", "Raw Material"
+        WIP = "WIP", "Work in Progress"
+        FG = "FG", "Finished Goods"
+
+    class QCStatus(models.TextChoices):
+        OK = "OK", "QC OK (Ready to Use)"
+        HOLD = "HOLD", "QC Hold"
+        PENDING = "PENDING", "QC Pending"
+        REJECT = "REJECT", "Rejected"
+
     company = models.ForeignKey(Company, on_delete=models.CASCADE, related_name="inventory_lots")
     item = models.ForeignKey(InventoryItem, on_delete=models.PROTECT, related_name="lots")
     created_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True)
@@ -353,10 +383,45 @@ class InventoryLot(models.Model):
     available_quantity = models.DecimalField(max_digits=16, decimal_places=3, default=Decimal("0.000"))
     unit_cost = models.DecimalField(max_digits=16, decimal_places=4, default=Decimal("0.0000"))
     batch_specs = models.CharField(max_length=240, blank=True)
+    # Optional warehouse, packing, workflow & QC fields (enabled per company via Company.features)
+    work_type = models.CharField(max_length=8, choices=WorkType.choices, blank=True, default="")
+    lot_category = models.CharField(max_length=8, choices=LotCategory.choices, blank=True, default="")
+    qc_status = models.CharField(max_length=12, choices=QCStatus.choices, blank=True, default="OK")
+    pack_type = models.CharField(max_length=24, blank=True, default="")
+    qty_per_pack = models.DecimalField(max_digits=16, decimal_places=3, null=True, blank=True)
+    pack_count = models.PositiveIntegerField(null=True, blank=True)
+    loose_qty = models.DecimalField(max_digits=16, decimal_places=3, null=True, blank=True)
+    packing_text = models.CharField(max_length=160, blank=True, default="")
+    rack_location = models.CharField(max_length=60, blank=True, default="")
+    supplier_name = models.CharField(max_length=160, blank=True, default="")
+    bill_ref = models.CharField(max_length=80, blank=True, default="")
+    notes = models.TextField(blank=True, default="")
 
     class Meta:
         constraints = [models.UniqueConstraint(fields=["company", "lot_number"], name="unique_company_lot_number")]
         ordering = ["received_date", "lot_number"]
+
+
+class LotPiece(models.Model):
+    class Status(models.TextChoices):
+        IN_STOCK = "IN_STOCK", "In Stock"
+        DISPATCHED = "DISPATCHED", "Dispatched"
+        VOID = "VOID", "Void"
+
+    company = models.ForeignKey(Company, on_delete=models.CASCADE, related_name="lot_pieces")
+    lot = models.ForeignKey(InventoryLot, on_delete=models.CASCADE, related_name="pieces")
+    piece_no = models.PositiveIntegerField()
+    quantity = models.DecimalField(max_digits=16, decimal_places=3, validators=[MinValueValidator(Decimal("0.001"))])
+    status = models.CharField(max_length=16, choices=Status.choices, default=Status.IN_STOCK)
+    dispatched_voucher = models.ForeignKey(
+        Voucher, on_delete=models.SET_NULL, null=True, blank=True, related_name="dispatched_pieces"
+    )
+    dispatched_date = models.DateField(null=True, blank=True)
+    notes = models.CharField(max_length=160, blank=True, default="")
+
+    class Meta:
+        constraints = [models.UniqueConstraint(fields=["lot", "piece_no"], name="unique_lot_piece_no")]
+        ordering = ["piece_no"]
 
 
 class VoucherLotAllocation(models.Model):
@@ -436,8 +501,10 @@ class ProductionOrder(models.Model):
         COMPLETED = "COMPLETED", "Completed"
 
     class OrderType(models.TextChoices):
-        OWN = "OWN", "Own Production"
+        OWN = "OWN", "Own Production (Manufacturing)"
         JOB_WORK = "JOB_WORK", "Job Work (Party Material)"
+        FABRICATION = "FABRICATION", "Fabrication"
+        ASSEMBLY = "ASSEMBLY", "Assembly"
 
     company = models.ForeignKey(Company, on_delete=models.CASCADE, related_name="production_orders")
     order_number = models.CharField(max_length=40)

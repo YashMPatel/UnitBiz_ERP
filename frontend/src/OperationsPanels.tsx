@@ -8,7 +8,12 @@ import {
 import { ProductionPanel } from './ProductionPanel';
 import { LocalQrImage } from './LocalQrImage';
 import type { LedgerPrintEntry, PayslipPrintData } from './PrintSuite';
-import type { Company, CompanyDetails, ModuleKey, PartyRecord, StockItemRecord } from './types';
+import {
+  LOT_CATEGORY_OPTIONS, PACK_TYPE_OPTIONS, QC_STATUS_OPTIONS, STICKER_LAYOUTS,
+  StickerPrinterModal, WORK_TYPE_OPTIONS, buildPackSummary, getLotCategoryMeta, getMonthFifoColor,
+} from './StickerPrinterModal';
+import type { StickersPerPage } from './StickerPrinterModal';
+import type { Company, CompanyDetails, CompanyFeatures, InventoryLotRecord, LotPieceRecord, ModuleKey, PartyRecord, StockItemRecord } from './types';
 
 const newIdemKey = () => (typeof crypto !== 'undefined' && crypto.randomUUID
   ? crypto.randomUUID()
@@ -26,10 +31,7 @@ type PanelProps = {
 
 type Party = PartyRecord;
 type Item = StockItemRecord;
-type Lot = {
-  id: number; item_id: number; sku: string; item: string; unit: string; unit_cost: string;
-  lot_number: string; received_date: string; available_quantity: string; batch_specs: string;
-};
+type Lot = InventoryLotRecord;
 type Voucher = {
   id: number; number: string; type: string; date: string; status: 'DRAFT' | 'POSTED' | 'REJECTED';
   narration: string; cost_centre: string; party: string; gross: string;
@@ -1031,7 +1033,32 @@ export function InventoryPanel(props: PanelProps & { module: 'stock' | 'stock_le
     date: today(),
     narration: '',
   });
-  const [lotForm, setLotForm] = useState({ item_id: '', lot_number: '', received_date: today(), quantity: '', unit_cost: '', batch_specs: '' });
+  const features: CompanyFeatures = props.company.features || {
+    packing_details: true,
+    qc_and_month_color: true,
+    sub_lot_pieces: false,
+    a4_stickers: true,
+    default_stickers_per_page: 6,
+  };
+  const [stickerModalLot, setStickerModalLot] = useState<Lot | null | 'OPEN'>(null);
+  const [piecesModalLot, setPiecesModalLot] = useState<Lot | null>(null);
+  const [lotPieces, setLotPieces] = useState<LotPieceRecord[]>([]);
+  const [piecesLoading, setPiecesLoading] = useState(false);
+  const [genPackCount, setGenPackCount] = useState('');
+  const [genQtyPerPack, setGenQtyPerPack] = useState('');
+  const [genLooseQty, setGenLooseQty] = useState('');
+  const [editingLot, setEditingLot] = useState<Lot | null>(null);
+  const [editLotForm, setEditLotForm] = useState({
+    work_type: '', lot_category: '', qc_status: 'OK',
+    pack_type: '', qty_per_pack: '', pack_count: '', loose_qty: '', packing_text: '',
+    rack_location: '', supplier_name: '', bill_ref: '', batch_specs: '', notes: '',
+  });
+  const [lotForm, setLotForm] = useState({
+    item_id: '', lot_number: '', received_date: today(), quantity: '', unit_cost: '', batch_specs: '',
+    work_type: 'TD', lot_category: 'TDR', qc_status: 'OK',
+    pack_type: '', qty_per_pack: '', pack_count: '', loose_qty: '', packing_text: '',
+    rack_location: '', supplier_name: '', bill_ref: '', notes: '',
+  });
   const [selectedItemFilter, setSelectedItemFilter] = useState('');
   const [selectedLotFilter, setSelectedLotFilter] = useState('');
   const [searchItem, setSearchItem] = useState('');
@@ -1153,6 +1180,98 @@ export function InventoryPanel(props: PanelProps & { module: 'stock' | 'stock_le
       setBusy(false);
     }
   };
+  const openPiecesModal = async (lot: Lot) => {
+    setPiecesModalLot(lot);
+    setModalError('');
+    setGenPackCount(lot.pack_count !== undefined && lot.pack_count !== '' ? String(lot.pack_count) : '');
+    setGenQtyPerPack(lot.qty_per_pack ? String(lot.qty_per_pack) : '');
+    setGenLooseQty(lot.loose_qty ? String(lot.loose_qty) : '');
+    setPiecesLoading(true);
+    try {
+      const rows = await request<LotPieceRecord[]>(`/companies/${props.company.id}/lots/${lot.id}/pieces/`);
+      setLotPieces(rows);
+    } catch (r) {
+      setModalError(r instanceof Error ? r.message : 'Could not load sub-lot pieces.');
+    } finally {
+      setPiecesLoading(false);
+    }
+  };
+  const generateLotPieces = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!piecesModalLot) return;
+    setBusy(true);
+    setModalError('');
+    try {
+      const res = await request<{ created: number; total: number }>(`/companies/${props.company.id}/lots/${piecesModalLot.id}/pieces/`, {
+        method: 'POST',
+        body: JSON.stringify({
+          mode: 'generate',
+          pack_count: genPackCount || undefined,
+          qty_per_pack: genQtyPerPack || undefined,
+          loose_qty: genLooseQty || undefined,
+        }),
+      });
+      const rows = await request<LotPieceRecord[]>(`/companies/${props.company.id}/lots/${piecesModalLot.id}/pieces/`);
+      setLotPieces(rows);
+      await refresh();
+      props.onMessage(`Generated ${res.created} sub-lot piece(s) for ${piecesModalLot.lot_number} (total ${res.total}).`);
+    } catch (r) {
+      setModalError(r instanceof Error ? r.message : 'Could not generate pieces.');
+    } finally {
+      setBusy(false);
+    }
+  };
+  const openEditLotModal = (lot: Lot) => {
+    setModalError('');
+    setEditingLot(lot);
+    setEditLotForm({
+      work_type: lot.work_type || '',
+      lot_category: lot.lot_category || '',
+      qc_status: lot.qc_status || 'OK',
+      pack_type: lot.pack_type || '',
+      qty_per_pack: lot.qty_per_pack || '',
+      pack_count: lot.pack_count !== undefined && lot.pack_count !== '' ? String(lot.pack_count) : '',
+      loose_qty: lot.loose_qty || '',
+      packing_text: lot.packing_text || '',
+      rack_location: lot.rack_location || '',
+      supplier_name: lot.supplier_name || '',
+      bill_ref: lot.bill_ref || '',
+      batch_specs: lot.batch_specs || '',
+      notes: lot.notes || '',
+    });
+  };
+  const submitEditLot = async (event: FormEvent) => {
+    event.preventDefault();
+    if (!editingLot) return;
+    setBusy(true);
+    setModalError('');
+    try {
+      await request(`/companies/${props.company.id}/lots/${editingLot.id}/`, {
+        method: 'PATCH',
+        body: JSON.stringify(editLotForm),
+      });
+      setEditingLot(null);
+      await refresh();
+      props.onMessage(`Lot ${editingLot.lot_number} warehouse/packing details updated.`);
+    } catch (reason) {
+      setModalError(reason instanceof Error ? reason.message : 'Could not update lot details.');
+    } finally {
+      setBusy(false);
+    }
+  };
+  const updateLotPackCalc = (patch: Partial<typeof lotForm>) => {
+    setLotForm((prev) => {
+      const next = { ...prev, ...patch };
+      const qpp = Number(next.qty_per_pack || 0);
+      const cnt = Number(next.pack_count || 0);
+      const loose = Number(next.loose_qty || 0);
+      if ((qpp > 0 && cnt > 0) || loose > 0) {
+        const calc = qpp * cnt + loose;
+        if (calc > 0) next.quantity = Number(calc.toFixed(3)).toString();
+      }
+      return next;
+    });
+  };
   const submitLot = async (event: FormEvent) => {
     event.preventDefault();
     setBusy(true);
@@ -1166,7 +1285,12 @@ export function InventoryPanel(props: PanelProps & { module: 'stock' | 'stock_le
         }),
       });
       setIdemKey(newIdemKey());
-      setLotForm({ item_id: '', lot_number: '', received_date: today(), quantity: '', unit_cost: '', batch_specs: '' });
+      setLotForm({
+        item_id: '', lot_number: '', received_date: today(), quantity: '', unit_cost: '', batch_specs: '',
+        work_type: lotForm.work_type, lot_category: lotForm.lot_category, qc_status: 'OK',
+        pack_type: '', qty_per_pack: '', pack_count: '', loose_qty: '', packing_text: '',
+        rack_location: '', supplier_name: '', bill_ref: '', notes: '',
+      });
       await refresh();
       await props.onRefresh();
       props.onMessage(`Stock receipt saved as ${result.number}; quantity becomes available after approval.`);
@@ -1212,6 +1336,15 @@ export function InventoryPanel(props: PanelProps & { module: 'stock' | 'stock_le
           >
             <Layers size={15} /> FIFO Lots ({lots.length})
           </button>
+          {features.a4_stickers && lots.length > 0 && (
+            <button
+              type="button"
+              className="button secondary"
+              onClick={() => setStickerModalLot('OPEN')}
+            >
+              <Printer size={15} /> A4 Stickers
+            </button>
+          )}
           {props.costCentres.length > 1 && (
             <button
               type="button"
@@ -1246,33 +1379,89 @@ export function InventoryPanel(props: PanelProps & { module: 'stock' | 'stock_le
     {props.module === 'stock' && showReceiveLot && (
       <form className="form-grid" style={{ marginBottom: '16px', padding: '14px', border: '1px solid #cbd5e1', borderRadius: '10px', background: '#f8fafc' }} onSubmit={(event) => void submitLot(event)}>
         <h4 className="form-wide" style={{ margin: 0 }}>Receive a New, Distinct FIFO Lot (Opening / Manual Stock)</h4>
-        <label>Item<select required value={lotForm.item_id} onChange={(event) => setLotForm({ ...lotForm, item_id: event.target.value })}><option value="">Select item</option>{items.map((item) => <option key={item.id} value={item.id}>{item.sku} · {item.name}</option>)}</select></label>
+        <label>Item<select required value={lotForm.item_id} onChange={(event) => setLotForm({ ...lotForm, item_id: event.target.value })}><option value="">Select item</option>{items.map((item) => <option key={item.id} value={item.id}>{item.sku} · {item.name} ({item.unit})</option>)}</select></label>
+        <label>Work Type<select value={lotForm.work_type} onChange={(event) => setLotForm({ ...lotForm, work_type: event.target.value })}>{WORK_TYPE_OPTIONS.map((w) => <option key={w.value} value={w.value}>{w.label}</option>)}</select></label>
+        <label>Lot Category<select value={lotForm.lot_category} onChange={(event) => setLotForm({ ...lotForm, lot_category: event.target.value })}>{LOT_CATEGORY_OPTIONS.map((c) => <option key={c.value} value={c.value}>{c.label}</option>)}</select></label>
         <label>Lot number<input required value={lotForm.lot_number} onChange={(event) => setLotForm({ ...lotForm, lot_number: event.target.value })} /></label>
         <label>Received date<input type="date" required value={lotForm.received_date} onChange={(event) => setLotForm({ ...lotForm, received_date: event.target.value })} /></label>
-        <label>Quantity<input type="number" min="0.001" step="0.001" required value={lotForm.quantity} onChange={(event) => setLotForm({ ...lotForm, quantity: event.target.value })} /></label>
+        {features.packing_details && <>
+          <label>Pack Type<select value={lotForm.pack_type} onChange={(event) => updateLotPackCalc({ pack_type: event.target.value })}><option value="">— Optional —</option>{PACK_TYPE_OPTIONS.map((p) => <option key={p} value={p}>{p}</option>)}</select></label>
+          <label>Qty per 1 Pack<input type="number" min="0" step="0.001" placeholder="e.g. 100 or 5000" value={lotForm.qty_per_pack} onChange={(event) => updateLotPackCalc({ qty_per_pack: event.target.value })} /></label>
+          <label>Full Packs<input type="number" min="0" step="1" placeholder="e.g. 10" value={lotForm.pack_count} onChange={(event) => updateLotPackCalc({ pack_count: event.target.value })} /></label>
+          <label>Loose Qty<input type="number" min="0" step="0.001" placeholder="e.g. 25" value={lotForm.loose_qty} onChange={(event) => updateLotPackCalc({ loose_qty: event.target.value })} /></label>
+        </>}
+        <label>Total Quantity<input type="number" min="0.001" step="0.001" required placeholder="Auto-calculates or type" value={lotForm.quantity} onChange={(event) => setLotForm({ ...lotForm, quantity: event.target.value })} /></label>
         <label>Unit cost ({props.company.currency})<input type="number" min="0.0001" step="0.0001" required value={lotForm.unit_cost} onChange={(event) => setLotForm({ ...lotForm, unit_cost: event.target.value })} /></label>
-        <label>Batch specs<input value={lotForm.batch_specs} onChange={(event) => setLotForm({ ...lotForm, batch_specs: event.target.value })} /></label>
-        <div className="form-actions form-wide"><span>Creates balanced inventory / payable draft</span><button className="button primary" disabled={busy}>Create receipt draft</button></div>
+        {features.packing_details && <>
+          <label>Rack / Bin Location<input placeholder="e.g. A-01" value={lotForm.rack_location} onChange={(event) => setLotForm({ ...lotForm, rack_location: event.target.value })} /></label>
+          <label>Sticker Packing Text (auto if blank)<input placeholder="e.g. 1 Roll = 100 Mtr | 10 Roll" value={lotForm.packing_text} onChange={(event) => setLotForm({ ...lotForm, packing_text: event.target.value })} /></label>
+        </>}
+        <label>Supplier / Source<input placeholder="Optional supplier name" value={lotForm.supplier_name} onChange={(event) => setLotForm({ ...lotForm, supplier_name: event.target.value })} /></label>
+        <label>Bill / Challan #<input placeholder="e.g. INV-1042" value={lotForm.bill_ref} onChange={(event) => setLotForm({ ...lotForm, bill_ref: event.target.value })} /></label>
+        {features.qc_and_month_color && (
+          <label>QC Status<select value={lotForm.qc_status} onChange={(event) => setLotForm({ ...lotForm, qc_status: event.target.value })}>{QC_STATUS_OPTIONS.map((q) => <option key={q.value} value={q.value}>{q.label}</option>)}</select></label>
+        )}
+        <label>Grade / Batch specs<input value={lotForm.batch_specs} onChange={(event) => setLotForm({ ...lotForm, batch_specs: event.target.value })} /></label>
+        <label>Remarks / Notes<input placeholder="Optional godown note" value={lotForm.notes} onChange={(event) => setLotForm({ ...lotForm, notes: event.target.value })} /></label>
+        <div className="form-actions form-wide"><span>Creates balanced inventory / payable draft · zero GL impact for packing fields</span><button className="button primary" disabled={busy}>Create receipt draft</button></div>
       </form>
     )}
     {props.module === 'stock' && showLotsRegister && lots.length > 0 && (
       <div style={{ marginBottom: '16px', padding: '14px', border: '1px solid #cbd5e1', borderRadius: '10px', background: '#f8fafc' }}>
-        <h4 style={{ margin: '0 0 10px 0' }}>FIFO Lots Register ({lots.length})</h4>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '10px', flexWrap: 'wrap', gap: '8px' }}>
+          <h4 style={{ margin: 0 }}>FIFO Lots Register ({lots.length})</h4>
+          {features.a4_stickers && (
+            <button type="button" className="button primary small-button" onClick={() => setStickerModalLot('OPEN')}>
+              <Printer size={14} /> Print A4 Stickers (6–18/pg)
+            </button>
+          )}
+        </div>
         <div className="table-scroll">
           <table>
-            <thead><tr><th>Item</th><th>Lot No.</th><th>Date</th><th>Available Qty</th><th>Unit Cost</th><th>Lot Value</th><th>Batch Specs</th></tr></thead>
+            <thead><tr><th>Item</th><th>Lot No.</th><th>Type</th>{features.packing_details && <th>Packing / Rack</th>}<th>Date</th><th>Available Qty</th><th>Unit Cost</th><th>Lot Value</th><th>Actions</th></tr></thead>
             <tbody>
-              {lots.map((lt) => (
-                <tr key={lt.id}>
-                  <td>{lt.item} ({lt.sku})</td>
-                  <td className="mono">{lt.lot_number}</td>
-                  <td>{lt.received_date}</td>
-                  <td>{lt.available_quantity} {lt.unit}</td>
-                  <td>{lt.unit_cost}</td>
-                  <td><strong>{fmt.format(Number(lt.available_quantity) * Number(lt.unit_cost))}</strong></td>
-                  <td>{lt.batch_specs || '—'}</td>
-                </tr>
-              ))}
+              {lots.map((lt) => {
+                const mColor = features.qc_and_month_color ? getMonthFifoColor(lt.received_date) : null;
+                const catMeta = getLotCategoryMeta(lt.lot_category);
+                const packStr = features.packing_details ? buildPackSummary(lt) : '';
+                return (
+                  <tr key={lt.id}>
+                    <td><strong>{lt.item}</strong><div style={{ fontSize: '11px', color: '#64748b' }}>{lt.sku}{lt.batch_specs ? ` · ${lt.batch_specs}` : ''}</div></td>
+                    <td className="mono">
+                      {mColor && <span title={`${mColor.name} FIFO Month`} style={{ display: 'inline-block', width: '8px', height: '8px', borderRadius: '2px', background: mColor.hex, marginRight: '6px' }} />}
+                      {lt.lot_number}
+                    </td>
+                    <td>
+                      {lt.work_type && <span style={{ fontSize: '11px', fontWeight: 700, marginRight: '4px' }}>{lt.work_type}</span>}
+                      {catMeta && <span style={{ fontSize: '10px', fontWeight: 800, padding: '1px 5px', borderRadius: '4px', color: catMeta.color, background: catMeta.bg }}>{catMeta.badge}</span>}
+                      {!lt.work_type && !catMeta && '—'}
+                    </td>
+                    {features.packing_details && (
+                      <td style={{ fontSize: '11.5px' }}>
+                        {packStr || '—'}
+                        {lt.rack_location && <div style={{ color: '#0369a1', fontWeight: 600 }}>Rack: {lt.rack_location}</div>}
+                      </td>
+                    )}
+                    <td>{lt.received_date}</td>
+                    <td>{lt.available_quantity} {lt.unit}</td>
+                    <td>{lt.unit_cost}</td>
+                    <td><strong>{fmt.format(Number(lt.available_quantity) * Number(lt.unit_cost))}</strong></td>
+                    <td>
+                      <div style={{ display: 'flex', gap: '4px', flexWrap: 'wrap' }}>
+                        {features.sub_lot_pieces && (
+                          <button type="button" className="button secondary small-button" onClick={() => void openPiecesModal(lt)} title="Sub-Lot Pieces (/1, /2, /3)">
+                            Pcs{(lt.pieces_total || 0) > 0 ? ` (${lt.pieces_in_stock || 0}/${lt.pieces_total})` : ''}
+                          </button>
+                        )}
+                        <button type="button" className="button secondary small-button" onClick={() => openEditLotModal(lt)} title="Edit packing, rack, QC"><Edit2 size={12} /></button>
+                        {features.a4_stickers && (
+                          <button type="button" className="button secondary small-button" onClick={() => setStickerModalLot(lt)} title="Queue A4 Sticker"><Printer size={12} /></button>
+                        )}
+                      </div>
+                    </td>
+                  </tr>
+                );
+              })}
             </tbody>
           </table>
         </div>
@@ -1821,16 +2010,29 @@ export function InventoryPanel(props: PanelProps & { module: 'stock' | 'stock_le
           ) : (
             <div className="table-scroll">
               <table>
-                <thead><tr><th>Lot No.</th><th>Received</th><th>Available</th><th>Unit Cost</th><th>Lot Value</th><th>Specs</th></tr></thead>
+                <thead><tr><th>Lot No.</th><th>Received</th>{features.packing_details && <th>Packing / Rack</th>}<th>Available</th><th>Unit Cost</th><th>Lot Value</th><th>Actions</th></tr></thead>
                 <tbody>
                   {lots.filter((l) => l.item_id === lotsModalItem.id).map((lot) => (
                     <tr key={lot.id}>
                       <td className="mono">{lot.lot_number}</td>
                       <td>{lot.received_date}</td>
+                      {features.packing_details && (
+                        <td style={{ fontSize: '11.5px' }}>
+                          {buildPackSummary(lot) || lot.batch_specs || '—'}
+                          {lot.rack_location && <div style={{ color: '#0369a1', fontWeight: 600 }}>Rack: {lot.rack_location}</div>}
+                        </td>
+                      )}
                       <td><strong>{lot.available_quantity} {lot.unit}</strong></td>
                       <td>{fmt.format(Number(lot.unit_cost || 0))}</td>
                       <td><strong>{fmt.format(Number(lot.available_quantity || 0) * Number(lot.unit_cost || 0))}</strong></td>
-                      <td>{lot.batch_specs || '—'}</td>
+                      <td>
+                        <div style={{ display: 'flex', gap: '4px' }}>
+                          <button type="button" className="button secondary small-button" onClick={() => openEditLotModal(lot)} title="Edit details"><Edit2 size={12} /></button>
+                          {features.a4_stickers && (
+                            <button type="button" className="button secondary small-button" onClick={() => setStickerModalLot(lot)} title="Print Sticker"><Printer size={12} /></button>
+                          )}
+                        </div>
+                      </td>
                     </tr>
                   ))}
                 </tbody>
@@ -1842,6 +2044,114 @@ export function InventoryPanel(props: PanelProps & { module: 'stock' | 'stock_le
           </div>
         </section>
       </div>
+    )}
+
+    {editingLot && (
+      <div
+        className="modal-backdrop"
+        style={{ position: 'fixed', inset: 0, background: 'rgba(15,23,42,0.58)', zIndex: 75, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '16px', overflowY: 'auto' }}
+        onClick={() => setEditingLot(null)}
+      >
+        <section className="modal-card" role="dialog" aria-modal="true" style={{ width: 'min(760px, 96vw)' }} onClick={(e) => e.stopPropagation()}>
+          <div className="dialog-heading">
+            <div>
+              <p className="eyebrow">LOT METADATA (NO GL CHANGE) · {editingLot.lot_number}</p>
+              <h2 style={{ margin: 0 }}>{editingLot.item}</h2>
+            </div>
+            <button type="button" className="icon-button" aria-label="Close edit lot" onClick={() => setEditingLot(null)}>
+              <X size={16} />
+            </button>
+          </div>
+          {modalError && <div className="error-box">{modalError}</div>}
+          <form className="form-grid" onSubmit={(e) => void submitEditLot(e)}>
+            <label>Work Type<select value={editLotForm.work_type} onChange={(e) => setEditLotForm({ ...editLotForm, work_type: e.target.value })}><option value="">— Optional —</option>{WORK_TYPE_OPTIONS.map((w) => <option key={w.value} value={w.value}>{w.label}</option>)}</select></label>
+            <label>Lot Category<select value={editLotForm.lot_category} onChange={(e) => setEditLotForm({ ...editLotForm, lot_category: e.target.value })}><option value="">— Optional —</option>{LOT_CATEGORY_OPTIONS.map((c) => <option key={c.value} value={c.value}>{c.label}</option>)}</select></label>
+            <label>QC Status<select value={editLotForm.qc_status} onChange={(e) => setEditLotForm({ ...editLotForm, qc_status: e.target.value })}>{QC_STATUS_OPTIONS.map((q) => <option key={q.value} value={q.value}>{q.label}</option>)}</select></label>
+            <label>Pack Type<select value={editLotForm.pack_type} onChange={(e) => setEditLotForm({ ...editLotForm, pack_type: e.target.value })}><option value="">— Optional —</option>{PACK_TYPE_OPTIONS.map((p) => <option key={p} value={p}>{p}</option>)}</select></label>
+            <label>Qty per 1 Pack<input type="number" min="0" step="0.001" value={editLotForm.qty_per_pack} onChange={(e) => setEditLotForm({ ...editLotForm, qty_per_pack: e.target.value })} /></label>
+            <label>Full Packs<input type="number" min="0" step="1" value={editLotForm.pack_count} onChange={(e) => setEditLotForm({ ...editLotForm, pack_count: e.target.value })} /></label>
+            <label>Loose Qty<input type="number" min="0" step="0.001" value={editLotForm.loose_qty} onChange={(e) => setEditLotForm({ ...editLotForm, loose_qty: e.target.value })} /></label>
+            <label>Rack / Bin Location<input value={editLotForm.rack_location} onChange={(e) => setEditLotForm({ ...editLotForm, rack_location: e.target.value })} /></label>
+            <label className="form-wide">Sticker Packing Text (leave blank to auto-build)<input value={editLotForm.packing_text} onChange={(e) => setEditLotForm({ ...editLotForm, packing_text: e.target.value })} /></label>
+            <label>Supplier / Source<input value={editLotForm.supplier_name} onChange={(e) => setEditLotForm({ ...editLotForm, supplier_name: e.target.value })} /></label>
+            <label>Bill / Challan #<input value={editLotForm.bill_ref} onChange={(e) => setEditLotForm({ ...editLotForm, bill_ref: e.target.value })} /></label>
+            <label className="form-wide">Grade / Batch Specs<input value={editLotForm.batch_specs} onChange={(e) => setEditLotForm({ ...editLotForm, batch_specs: e.target.value })} /></label>
+            <label className="form-wide">Remarks / Notes<input value={editLotForm.notes} onChange={(e) => setEditLotForm({ ...editLotForm, notes: e.target.value })} /></label>
+            <div className="dialog-actions form-wide">
+              <button type="button" className="button secondary" onClick={() => setEditingLot(null)}>Cancel</button>
+              <button type="submit" className="button primary" disabled={busy}>{busy ? 'Saving…' : 'Save Lot Details'}</button>
+            </div>
+          </form>
+        </section>
+      </div>
+    )}
+
+    {piecesModalLot && (
+      <div
+        className="modal-backdrop"
+        style={{ position: 'fixed', inset: 0, background: 'rgba(15,23,42,0.58)', zIndex: 76, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '16px', overflowY: 'auto' }}
+        onClick={() => setPiecesModalLot(null)}
+      >
+        <section className="modal-card" role="dialog" aria-modal="true" style={{ width: 'min(760px, 96vw)', maxHeight: '90vh', overflowY: 'auto' }} onClick={(e) => e.stopPropagation()}>
+          <div className="dialog-heading">
+            <div>
+              <p className="eyebrow">SUB-LOT PIECE TRACKING (/1, /2, /3…) · {piecesModalLot.lot_number}</p>
+              <h2 style={{ margin: 0 }}>{piecesModalLot.item}</h2>
+            </div>
+            <button type="button" className="icon-button" aria-label="Close pieces modal" onClick={() => setPiecesModalLot(null)}>
+              <X size={16} />
+            </button>
+          </div>
+          {modalError && <div className="error-box">{modalError}</div>}
+          <form className="form-grid" onSubmit={(e) => void generateLotPieces(e)} style={{ marginBottom: '12px', padding: '12px', border: '1px solid #cbd5e1', borderRadius: '8px', background: '#f8fafc' }}>
+            <label>Full Packs<input type="number" min="0" step="1" value={genPackCount} onChange={(e) => setGenPackCount(e.target.value)} placeholder="e.g. 10" /></label>
+            <label>Qty per 1 Pack ({piecesModalLot.unit})<input type="number" min="0" step="0.001" value={genQtyPerPack} onChange={(e) => setGenQtyPerPack(e.target.value)} placeholder="e.g. 100" /></label>
+            <label>Loose / Cut Qty<input type="number" min="0" step="0.001" value={genLooseQty} onChange={(e) => setGenLooseQty(e.target.value)} placeholder="e.g. 50" /></label>
+            <div style={{ display: 'flex', alignItems: 'end' }}>
+              <button type="submit" className="button primary" disabled={busy}>{busy ? 'Generating…' : '+ Generate Pieces'}</button>
+            </div>
+          </form>
+          {piecesLoading ? <p>Loading pieces…</p> : lotPieces.length === 0 ? (
+            <PanelEmpty text="No sub-lot pieces yet. Enter pack count & qty per pack above to generate /1, /2, /3…" />
+          ) : (
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px' }}>
+              {lotPieces.map((p) => {
+                const isOut = p.status !== 'IN_STOCK';
+                return (
+                  <span
+                    key={p.id}
+                    title={isOut ? `${p.status}${p.dispatched_voucher ? ` · ${p.dispatched_voucher}` : ''}${p.dispatched_date ? ` (${p.dispatched_date})` : ''}` : 'In Stock'}
+                    style={{
+                      padding: '5px 8px',
+                      borderRadius: '6px',
+                      fontSize: '12px',
+                      fontWeight: 700,
+                      border: `1px solid ${isOut ? '#cbd5e1' : '#86efac'}`,
+                      background: isOut ? '#f1f5f9' : '#dcfce7',
+                      color: isOut ? '#64748b' : '#166534',
+                      textDecoration: isOut ? 'line-through' : 'none',
+                    }}
+                  >
+                    /{p.piece_no} ({Number(p.quantity)})
+                  </span>
+                );
+              })}
+            </div>
+          )}
+          <div className="dialog-actions" style={{ marginTop: '14px' }}>
+            <button type="button" className="button secondary" onClick={() => setPiecesModalLot(null)}>Close</button>
+          </div>
+        </section>
+      </div>
+    )}
+
+    {stickerModalLot && (
+      <StickerPrinterModal
+        company={props.company}
+        lots={lots}
+        initialLot={stickerModalLot === 'OPEN' ? null : stickerModalLot}
+        onClose={() => setStickerModalLot(null)}
+      />
     )}
 
     {showTransferModal && (
@@ -3680,6 +3990,102 @@ type BankAccountRow = {
   active: boolean;
   balance: string;
 };
+
+export function CompanyFeaturesPanel({
+  company,
+  onMessage,
+  onRefreshCompany,
+}: {
+  company: CompanyDetails;
+  onMessage: (value: string) => void;
+  onRefreshCompany?: () => Promise<void>;
+}) {
+  const canConfigure = ['ADMIN', 'OWNER'].includes(company.role || '');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const [featuresForm, setFeaturesForm] = useState<CompanyFeatures>(() => ({
+    packing_details: company.features?.packing_details ?? true,
+    qc_and_month_color: company.features?.qc_and_month_color ?? true,
+    sub_lot_pieces: company.features?.sub_lot_pieces ?? false,
+    a4_stickers: company.features?.a4_stickers ?? true,
+    default_stickers_per_page: (company.features?.default_stickers_per_page ?? 6) as StickersPerPage,
+  }));
+  useEffect(() => {
+    setFeaturesForm({
+      packing_details: company.features?.packing_details ?? true,
+      qc_and_month_color: company.features?.qc_and_month_color ?? true,
+      sub_lot_pieces: company.features?.sub_lot_pieces ?? false,
+      a4_stickers: company.features?.a4_stickers ?? true,
+      default_stickers_per_page: (company.features?.default_stickers_per_page ?? 6) as StickersPerPage,
+    });
+  }, [company.id, company.features]);
+  const saveCompanyFeatures = async (event: FormEvent) => {
+    event.preventDefault();
+    setBusy(true);
+    setError('');
+    try {
+      await request(`/companies/${company.id}/`, {
+        method: 'PATCH',
+        body: JSON.stringify({ features: featuresForm }),
+      });
+      if (onRefreshCompany) await onRefreshCompany();
+      onMessage('Business features & A4 sticker settings saved.');
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : 'Could not save business features.');
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <section className="panel">
+      <div className="panel-heading">
+        <div>
+          <h3>Business-Wise Feature Toggles (All Business Types)</h3>
+          <p>Turn warehouse features ON for Manufacturing / Trading / Godown businesses, or OFF for Service / Simple Shops.</p>
+        </div>
+        <span className="draft-badge">OPTIONAL</span>
+      </div>
+      {error && <div className="error-box">{error}</div>}
+      <form onSubmit={(e) => void saveCompanyFeatures(e)} style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
+        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(240px, 1fr))', gap: '10px' }}>
+          <label style={{ display: 'flex', alignItems: 'center', gap: '8px', padding: '12px', border: '1px solid #cbd5e1', borderRadius: '8px', cursor: 'pointer', background: '#f8fafc' }}>
+            <input type="checkbox" disabled={!canConfigure} checked={featuresForm.packing_details} onChange={(e) => setFeaturesForm({ ...featuresForm, packing_details: e.target.checked })} />
+            <span><strong>Packing &amp; Rack Details</strong><br /><small className="muted">Pack Type, Qty/Pack, Packs, Loose, Rack/Bin</small></span>
+          </label>
+          <label style={{ display: 'flex', alignItems: 'center', gap: '8px', padding: '12px', border: '1px solid #cbd5e1', borderRadius: '8px', cursor: 'pointer', background: '#f8fafc' }}>
+            <input type="checkbox" disabled={!canConfigure} checked={featuresForm.qc_and_month_color} onChange={(e) => setFeaturesForm({ ...featuresForm, qc_and_month_color: e.target.checked })} />
+            <span><strong>QC Status &amp; Month Color Tag</strong><br /><small className="muted">Jan–Dec FIFO color swatch &amp; QC OK/Hold</small></span>
+          </label>
+          <label style={{ display: 'flex', alignItems: 'center', gap: '8px', padding: '12px', border: '1px solid #cbd5e1', borderRadius: '8px', cursor: 'pointer', background: '#f8fafc' }}>
+            <input type="checkbox" disabled={!canConfigure} checked={featuresForm.sub_lot_pieces} onChange={(e) => setFeaturesForm({ ...featuresForm, sub_lot_pieces: e.target.checked })} />
+            <span><strong>Sub-Lot Piece Tracking (/1, /2, /3)</strong><br /><small className="muted">Individual roll/box tracking &amp; dispatch picker</small></span>
+          </label>
+          <label style={{ display: 'flex', alignItems: 'center', gap: '8px', padding: '12px', border: '1px solid #cbd5e1', borderRadius: '8px', cursor: 'pointer', background: '#f8fafc' }}>
+            <input type="checkbox" disabled={!canConfigure} checked={featuresForm.a4_stickers} onChange={(e) => setFeaturesForm({ ...featuresForm, a4_stickers: e.target.checked })} />
+            <span><strong>A4 Sticker Printing (6–18 / page)</strong><br /><small className="muted">Barcode, packing bar &amp; dotted cut lines</small></span>
+          </label>
+        </div>
+        <label style={{ maxWidth: '300px', fontSize: '12px', fontWeight: 600 }}>
+          Default Stickers per A4 Page
+          <select
+            disabled={!canConfigure || !featuresForm.a4_stickers}
+            value={featuresForm.default_stickers_per_page}
+            onChange={(e) => setFeaturesForm({ ...featuresForm, default_stickers_per_page: Number(e.target.value) as StickersPerPage })}
+          >
+            {(Object.keys(STICKER_LAYOUTS) as unknown as StickersPerPage[]).map((n) => (
+              <option key={n} value={n}>{STICKER_LAYOUTS[n].label}</option>
+            ))}
+          </select>
+        </label>
+        {canConfigure && (
+          <div>
+            <button type="submit" className="button primary" disabled={busy}>{busy ? 'Saving…' : 'Save Business Features'}</button>
+          </div>
+        )}
+      </form>
+    </section>
+  );
+}
 
 export function CompanyGovernancePanel({
   company,

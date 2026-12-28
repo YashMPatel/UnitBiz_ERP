@@ -12,7 +12,7 @@ from django.utils.crypto import get_random_string
 from django.utils import timezone
 from django.core.exceptions import PermissionDenied, ValidationError
 from django.db import transaction
-from django.db.models import DecimalField, ExpressionWrapper, F, Q, Sum
+from django.db.models import Count, DecimalField, ExpressionWrapper, F, Max, Q, Sum
 from django.apps import apps
 from django.db.utils import IntegrityError
 from django.http import HttpResponse, JsonResponse
@@ -26,11 +26,130 @@ from rest_framework_simplejwt.tokens import RefreshToken
 
 from .models import (
     Account, AuditLog, BankReconciliation, BillOfMaterials, BOMLine, CapitalContribution,
-    Company, CompanyPartner, CostCentre, FinancialYear, FixedAsset, GLEntry, InventoryItem, InventoryLot, Membership,
+    Company, CompanyPartner, CostCentre, FinancialYear, FixedAsset, GLEntry, InventoryItem, InventoryLot, LotPiece, Membership,
     Party, PayrollLine, PayrollRun, PendingSignup, ProductionMaterial,
     ProductionOrder, StockMovement, Voucher,
-    ProformaInvoice, VoucherLine, VoucherLotAllocation,
+    ProformaInvoice, VoucherLine, VoucherLotAllocation, default_company_features,
 )
+
+ALLOWED_STICKERS_PER_PAGE = (6, 8, 10, 12, 14, 15, 16, 18)
+
+
+def _normalize_company_features(raw):
+    defaults = default_company_features()
+    if not isinstance(raw, dict):
+        return defaults
+    out = dict(defaults)
+    for key in ("packing_details", "qc_and_month_color", "sub_lot_pieces", "a4_stickers"):
+        if key in raw:
+            out[key] = bool(raw[key])
+    if "default_stickers_per_page" in raw:
+        try:
+            spp = int(raw["default_stickers_per_page"])
+        except (ValueError, TypeError):
+            spp = defaults["default_stickers_per_page"]
+        out["default_stickers_per_page"] = spp if spp in ALLOWED_STICKERS_PER_PAGE else defaults["default_stickers_per_page"]
+    return out
+
+
+def _build_packing_text(pack_type, qty_per_pack, pack_count, loose_qty, unit=""):
+    parts = []
+    unit_label = f" {unit}" if unit else ""
+    if pack_type and qty_per_pack is not None and qty_per_pack > 0:
+        qpp_str = f"{qty_per_pack.normalize():f}"
+        parts.append(f"1 {pack_type} = {qpp_str}{unit_label}")
+    breakdown = []
+    if pack_type and pack_count is not None and pack_count > 0:
+        breakdown.append(f"{pack_count} {pack_type}")
+    if loose_qty is not None and loose_qty > 0:
+        lq_str = f"{loose_qty.normalize():f}"
+        breakdown.append(f"{lq_str} loose")
+    if breakdown:
+        parts.append(" + ".join(breakdown))
+    return " | ".join(parts)[:160]
+
+
+def _opt_nonneg_decimal(val, label):
+    if val is None or str(val).strip() == "":
+        return None
+    dec = Decimal(str(val).strip())
+    if not dec.is_finite() or dec < 0:
+        raise ValidationError(f"{label} must be a non-negative number.")
+    return dec.quantize(Decimal("0.001"))
+
+
+def _opt_nonneg_int(val, label):
+    if val is None or str(val).strip() == "":
+        return None
+    raw = str(val).strip()
+    dec = Decimal(raw)
+    if not dec.is_finite() or dec < 0 or dec != int(dec):
+        raise ValidationError(f"{label} must be a non-negative whole number.")
+    return int(dec)
+
+
+def _extract_lot_extras(payload, *, default_supplier="", default_bill_ref="", unit=""):
+    work_type = str(payload.get("work_type") or "").strip().upper()
+    if work_type and work_type not in InventoryLot.WorkType.values:
+        raise ValidationError("Invalid work type. Choose MFG, JOB, TD, FAB, or ASM.")
+    lot_category = str(payload.get("lot_category") or "").strip().upper()
+    if lot_category and lot_category not in InventoryLot.LotCategory.values:
+        raise ValidationError("Invalid lot category. Choose TDR, RM, WIP, or FG.")
+    qc_status = str(payload.get("qc_status") or "OK").strip().upper() or "OK"
+    if qc_status not in InventoryLot.QCStatus.values:
+        raise ValidationError("Invalid QC status. Choose OK, HOLD, PENDING, or REJECT.")
+    pack_type = str(payload.get("pack_type") or "").strip()[:24]
+    qty_per_pack = _opt_nonneg_decimal(payload.get("qty_per_pack"), "Qty per pack")
+    pack_count = _opt_nonneg_int(payload.get("pack_count"), "Full packs count")
+    loose_qty = _opt_nonneg_decimal(payload.get("loose_qty"), "Loose qty")
+    packing_text = str(payload.get("packing_text") or "").strip()[:160]
+    if not packing_text:
+        packing_text = _build_packing_text(pack_type, qty_per_pack, pack_count, loose_qty, unit=unit)
+    rack_location = str(payload.get("rack_location") or "").strip()[:60]
+    supplier_name = str(payload.get("supplier_name") or default_supplier or "").strip()[:160]
+    bill_ref = str(payload.get("bill_ref") or default_bill_ref or "").strip()[:80]
+    notes = str(payload.get("notes") or "").strip()
+    return {
+        "work_type": work_type,
+        "lot_category": lot_category,
+        "qc_status": qc_status,
+        "pack_type": pack_type,
+        "qty_per_pack": qty_per_pack,
+        "pack_count": pack_count,
+        "loose_qty": loose_qty,
+        "packing_text": packing_text,
+        "rack_location": rack_location,
+        "supplier_name": supplier_name,
+        "bill_ref": bill_ref,
+        "notes": notes,
+    }
+
+
+def _lot_to_dict(lot, reserved=Decimal("0.000"), pieces_total=0, pieces_in_stock=0):
+    effective_avail = max(Decimal("0.000"), (lot.available_quantity - reserved).quantize(Decimal("0.001")))
+    return {
+        "id": lot.id, "sku": lot.item.sku, "item": lot.item.name,
+        "item_id": lot.item_id, "unit": lot.item.unit, "unit_cost": str(lot.unit_cost),
+        "lot_number": lot.lot_number, "received_date": lot.received_date.isoformat(),
+        "available_quantity": str(effective_avail),
+        "raw_available_quantity": str(lot.available_quantity),
+        "reserved_quantity": str(reserved),
+        "batch_specs": lot.batch_specs or lot.item.batch_specs,
+        "work_type": lot.work_type or "",
+        "lot_category": lot.lot_category or "",
+        "qc_status": lot.qc_status or "OK",
+        "pack_type": lot.pack_type or "",
+        "qty_per_pack": str(lot.qty_per_pack) if lot.qty_per_pack is not None else "",
+        "pack_count": lot.pack_count if lot.pack_count is not None else "",
+        "loose_qty": str(lot.loose_qty) if lot.loose_qty is not None else "",
+        "packing_text": lot.packing_text or "",
+        "rack_location": lot.rack_location or "",
+        "supplier_name": lot.supplier_name or "",
+        "bill_ref": lot.bill_ref or "",
+        "notes": lot.notes or "",
+        "pieces_total": int(pieces_total or 0),
+        "pieces_in_stock": int(pieces_in_stock or 0),
+    }
 from .services import (
     _check_fiscal_year, can_view_restricted_banks, create_draft, update_draft,
     decrypt_login_secret, encrypt_login_secret, ledger_totals, post_voucher, reject_voucher,
@@ -483,24 +602,49 @@ def company_detail(request, company_id):
         membership = _membership(request.user, company_id)
         if request.method == "PATCH":
             if membership.role not in {Membership.Role.ADMIN, Membership.Role.OWNER}:
-                return _error(PermissionDenied("Only company administrators can update company bank details."))
+                return _error(PermissionDenied("Only company administrators can update company settings."))
             payload = _json(request)
             comp = membership.company
-            comp.bank_name = str(payload.get("bank_name", comp.bank_name)).strip()[:120]
-            comp.bank_branch = str(payload.get("bank_branch", comp.bank_branch)).strip()[:120]
-            comp.bank_account_name = str(payload.get("bank_account_name", comp.bank_account_name)).strip()[:180]
-            comp.bank_account_no = str(payload.get("bank_account_no", comp.bank_account_no)).strip()[:60]
-            comp.bank_ifsc = str(payload.get("bank_ifsc", comp.bank_ifsc)).strip().upper()[:24]
-            comp.upi_id = str(payload.get("upi_id", comp.upi_id)).strip()[:120]
-            comp.save(update_fields=[
-                "bank_name", "bank_branch", "bank_account_name",
-                "bank_account_no", "bank_ifsc", "upi_id",
-            ])
-            AuditLog.objects.create(
-                company=comp, actor=request.user, action="COMPANY_BANK_DETAILS_UPDATED",
-                entity_type="Company", entity_id=str(comp.id),
-                details={"bank_name": comp.bank_name, "upi_id": comp.upi_id},
+            update_fields = []
+            bank_keys = (
+                ("bank_name", 120, False),
+                ("bank_branch", 120, False),
+                ("bank_account_name", 180, False),
+                ("bank_account_no", 60, False),
+                ("bank_ifsc", 24, True),
+                ("upi_id", 120, False),
             )
+            bank_changed = False
+            for key, max_len, upper in bank_keys:
+                if key in payload:
+                    val = str(payload.get(key) or "").strip()
+                    if upper:
+                        val = val.upper()
+                    setattr(comp, key, val[:max_len])
+                    update_fields.append(key)
+                    bank_changed = True
+            features_changed = False
+            if "features" in payload:
+                if not isinstance(payload["features"], dict):
+                    return _error(ValidationError("features must be an object."))
+                merged = _normalize_company_features({**_normalize_company_features(comp.features), **payload["features"]})
+                comp.features = merged
+                update_fields.append("features")
+                features_changed = True
+            if update_fields:
+                comp.save(update_fields=update_fields)
+            if bank_changed:
+                AuditLog.objects.create(
+                    company=comp, actor=request.user, action="COMPANY_BANK_DETAILS_UPDATED",
+                    entity_type="Company", entity_id=str(comp.id),
+                    details={"bank_name": comp.bank_name, "upi_id": comp.upi_id},
+                )
+            if features_changed:
+                AuditLog.objects.create(
+                    company=comp, actor=request.user, action="COMPANY_FEATURES_UPDATED",
+                    entity_type="Company", entity_id=str(comp.id),
+                    details=comp.features,
+                )
             return JsonResponse({
                 "bank_name": comp.bank_name,
                 "bank_branch": comp.bank_branch,
@@ -508,6 +652,7 @@ def company_detail(request, company_id):
                 "bank_account_no": comp.bank_account_no,
                 "bank_ifsc": comp.bank_ifsc,
                 "upi_id": comp.upi_id,
+                "features": _normalize_company_features(comp.features),
             })
         if membership.role == Membership.Role.STAFF:
             totals = GLEntry.objects.filter(
@@ -554,6 +699,7 @@ def company_detail(request, company_id):
             "id": membership.company_id, "code": membership.company.code, "name": membership.company.name,
             "currency": membership.company.currency, "tax_regime": membership.company.tax_regime,
             "fy_start_month": membership.company.fy_start_month,
+            "features": _normalize_company_features(membership.company.features),
             "bank_name": invoice_bank.name if use_acc_bank else membership.company.bank_name,
             "bank_branch": invoice_bank.bank_branch if use_acc_bank else membership.company.bank_branch,
             "bank_account_name": (invoice_bank.bank_account_name or membership.company.name) if use_acc_bank else membership.company.bank_account_name,
@@ -2013,11 +2159,18 @@ def inventory_lots(request, company_id):
                     else:
                         line_total = (quantity * unit_cost * (Decimal("100") - discount_pct) / Decimal("100")).quantize(Decimal("0.01"))
                         effective_lot_cost = (line_total / quantity).quantize(Decimal("0.0001")) if quantity > 0 else unit_cost
+                    row_extras = _extract_lot_extras(
+                        row,
+                        default_supplier=party.name if party else str(payload.get("supplier_name") or ""),
+                        default_bill_ref=str(payload.get("supplier_bill_no") or payload.get("bill_ref") or ""),
+                        unit=item.unit,
+                    )
                     lot = InventoryLot.objects.create(
                         company=membership.company, item=item, lot_number=lot_number,
                         received_date=rec_date, available_quantity=Decimal("0.000"),
                         unit_cost=effective_lot_cost, batch_specs=str(row.get("batch_specs", "")),
                         created_by=request.user,
+                        **row_extras,
                     )
                     total_base += line_total
                     total_qty += quantity
@@ -2093,12 +2246,25 @@ def inventory_lots(request, company_id):
                 raise ValidationError("Enter a unique lot number and positive received quantity and unit cost.")
             if InventoryLot.objects.filter(company=membership.company, lot_number=lot_number).exists():
                 raise ValidationError("Lot numbers are unique; receive a different lot instead of pooling stock.")
+            lot_party_obj = None
+            if payload.get("party_id"):
+                lot_party_obj = Party.objects.filter(
+                    company=membership.company, pk=payload["party_id"],
+                    party_type=Party.PartyType.SUPPLIER, active=True,
+                ).first()
+            single_extras = _extract_lot_extras(
+                payload,
+                default_supplier=lot_party_obj.name if lot_party_obj else "",
+                default_bill_ref=str(payload.get("supplier_bill_no") or payload.get("bill_ref") or ""),
+                unit=item.unit,
+            )
             lot = InventoryLot.objects.create(
                 company=membership.company, item=item, lot_number=lot_number,
                 received_date=date.fromisoformat(payload["received_date"]),
                 available_quantity=Decimal("0.000"), unit_cost=unit_cost,
                 batch_specs=str(payload.get("batch_specs", "")),
                 created_by=request.user,
+                **single_extras,
             )
             total = (quantity * unit_cost).quantize(Decimal("0.01"))
             party = None
@@ -2159,19 +2325,24 @@ def inventory_lots(request, company_id):
             .annotate(total=Sum("quantity"))
         )
         reserved_map = {row["lot_id"]: row["total"] or Decimal("0.000") for row in reserved_rows}
-        data = []
-        for lot in lots.order_by("received_date", "lot_number"):
-            reserved = reserved_map.get(lot.id, Decimal("0.000"))
-            effective_avail = max(Decimal("0.000"), (lot.available_quantity - reserved).quantize(Decimal("0.001")))
-            data.append({
-                "id": lot.id, "sku": lot.item.sku, "item": lot.item.name,
-                "item_id": lot.item_id, "unit": lot.item.unit, "unit_cost": str(lot.unit_cost),
-                "lot_number": lot.lot_number, "received_date": lot.received_date.isoformat(),
-                "available_quantity": str(effective_avail),
-                "raw_available_quantity": str(lot.available_quantity),
-                "reserved_quantity": str(reserved),
-                "batch_specs": lot.batch_specs or lot.item.batch_specs,
-            })
+        piece_stats = (
+            LotPiece.objects.filter(company=membership.company)
+            .values("lot_id")
+            .annotate(
+                total=Count("id"),
+                in_stock=Count("id", filter=Q(status=LotPiece.Status.IN_STOCK)),
+            )
+        )
+        piece_map = {row["lot_id"]: (row["total"], row["in_stock"]) for row in piece_stats}
+        data = [
+            _lot_to_dict(
+                lot,
+                reserved_map.get(lot.id, Decimal("0.000")),
+                piece_map.get(lot.id, (0, 0))[0],
+                piece_map.get(lot.id, (0, 0))[1],
+            )
+            for lot in lots.order_by("received_date", "lot_number")
+        ]
         return JsonResponse(data, safe=False)
     except Membership.DoesNotExist as exc:
         return _error(PermissionDenied("You do not have access to this company."))
@@ -2179,8 +2350,135 @@ def inventory_lots(request, company_id):
         return _error(exc if isinstance(exc, (ValidationError, PermissionDenied)) else ValidationError(str(exc)))
 
 
+@api_view(["GET", "PATCH"])
+@permission_classes([IsAuthenticated])
+def inventory_lot_detail(request, company_id, lot_id):
+    """View or update optional warehouse/packing/QC/sticker metadata on a lot without changing accounting qty or cost."""
+    try:
+        membership = _membership(request.user, company_id)
+        lot = InventoryLot.objects.select_related("item").get(company=membership.company, pk=lot_id)
+        if request.method == "GET":
+            if not any(_has_module_access(membership, module) for module in ("stock", "stock_ledger", "selling", "returns", "buying", "production")):
+                return _error(PermissionDenied("Your role does not have inventory access."))
+            return JsonResponse(_lot_to_dict(lot))
+        if not any(_has_module_access(membership, module) for module in ("stock", "buying", "production")):
+            return _error(PermissionDenied("Your role cannot update lot details."))
+        payload = _json(request)
+        merged = {
+            "work_type": payload.get("work_type", lot.work_type),
+            "lot_category": payload.get("lot_category", lot.lot_category),
+            "qc_status": payload.get("qc_status", lot.qc_status),
+            "pack_type": payload.get("pack_type", lot.pack_type),
+            "qty_per_pack": payload.get("qty_per_pack", lot.qty_per_pack),
+            "pack_count": payload.get("pack_count", lot.pack_count),
+            "loose_qty": payload.get("loose_qty", lot.loose_qty),
+            "packing_text": payload.get("packing_text", ""),
+            "rack_location": payload.get("rack_location", lot.rack_location),
+            "supplier_name": payload.get("supplier_name", lot.supplier_name),
+            "bill_ref": payload.get("bill_ref", lot.bill_ref),
+            "notes": payload.get("notes", lot.notes),
+        }
+        extras = _extract_lot_extras(merged, unit=lot.item.unit)
+        for k, v in extras.items():
+            setattr(lot, k, v)
+        if "batch_specs" in payload:
+            lot.batch_specs = str(payload.get("batch_specs") or "").strip()[:240]
+        lot.save()
+        AuditLog.objects.create(
+            company=membership.company, actor=request.user, action="LOT_METADATA_UPDATED",
+            entity_type="InventoryLot", entity_id=str(lot.id),
+            details={"lot_number": lot.lot_number, "rack_location": lot.rack_location, "qc_status": lot.qc_status},
+        )
+        return JsonResponse(_lot_to_dict(lot))
+    except Membership.DoesNotExist:
+        return _error(PermissionDenied("You do not have access to this company."))
+    except InventoryLot.DoesNotExist:
+        return _error(ValidationError("Inventory lot not found."))
+    except (ValueError, InvalidOperation, ValidationError, PermissionDenied) as exc:
+        return _error(exc if isinstance(exc, (ValidationError, PermissionDenied)) else ValidationError(str(exc)))
+
+
+@api_view(["GET", "POST"])
+@permission_classes([IsAuthenticated])
+def inventory_lot_pieces(request, company_id, lot_id):
+    """List or generate sub-lot pieces (/1, /2, /3…) for a lot."""
+    try:
+        membership = _membership(request.user, company_id)
+        lot = InventoryLot.objects.select_related("item").get(company=membership.company, pk=lot_id)
+        if request.method == "GET":
+            if not any(_has_module_access(membership, module) for module in ("stock", "stock_ledger", "selling", "returns", "buying", "production")):
+                return _error(PermissionDenied("Your role does not have inventory access."))
+            pieces = LotPiece.objects.filter(lot=lot).select_related("dispatched_voucher").order_by("piece_no")
+            return JsonResponse([
+                {
+                    "id": p.id,
+                    "piece_no": p.piece_no,
+                    "label": f"{lot.lot_number}/{p.piece_no}",
+                    "quantity": str(p.quantity),
+                    "status": p.status,
+                    "dispatched_voucher": p.dispatched_voucher.number if p.dispatched_voucher else "",
+                    "dispatched_date": p.dispatched_date.isoformat() if p.dispatched_date else "",
+                    "notes": p.notes or "",
+                }
+                for p in pieces
+            ], safe=False)
+
+        if not any(_has_module_access(membership, module) for module in ("stock", "buying", "production")):
+            return _error(PermissionDenied("Your role cannot manage sub-lot pieces."))
+        payload = _json(request)
+        mode = str(payload.get("mode") or "generate").strip().lower()
+        with transaction.atomic():
+            if mode == "custom" and isinstance(payload.get("pieces"), list):
+                existing_nos = set(LotPiece.objects.filter(lot=lot).values_list("piece_no", flat=True))
+                created = 0
+                for row in payload["pieces"]:
+                    pno = _opt_nonneg_int(row.get("piece_no"), "Piece number")
+                    qty = _opt_nonneg_decimal(row.get("quantity"), "Piece quantity")
+                    if not pno or pno <= 0 or not qty or qty <= 0:
+                        raise ValidationError("Each piece needs positive piece_no and quantity.")
+                    if pno in existing_nos:
+                        continue
+                    LotPiece.objects.create(
+                        company=membership.company, lot=lot, piece_no=pno, quantity=qty,
+                        notes=str(row.get("notes") or "")[:160],
+                    )
+                    existing_nos.add(pno)
+                    created += 1
+                return JsonResponse({"created": created, "total": LotPiece.objects.filter(lot=lot).count()}, status=201)
+
+            pack_count = _opt_nonneg_int(payload.get("pack_count", lot.pack_count), "Full packs count") or 0
+            qty_per_pack = _opt_nonneg_decimal(payload.get("qty_per_pack", lot.qty_per_pack), "Qty per pack") or Decimal("0.000")
+            loose_qty = _opt_nonneg_decimal(payload.get("loose_qty", lot.loose_qty), "Loose qty") or Decimal("0.000")
+            if pack_count <= 0 and loose_qty <= 0:
+                raise ValidationError("Enter Full Packs + Qty per Pack (or Loose Qty) before generating pieces.")
+            if pack_count > 0 and qty_per_pack <= 0:
+                raise ValidationError("Qty per Pack must be greater than 0.")
+            if pack_count > 500:
+                raise ValidationError("Cannot generate more than 500 pieces in one batch.")
+            existing_max = LotPiece.objects.filter(lot=lot).aggregate(m=Max("piece_no"))["m"] or 0
+            start_no = existing_max + 1
+            objs = []
+            for i in range(pack_count):
+                objs.append(LotPiece(company=membership.company, lot=lot, piece_no=start_no + i, quantity=qty_per_pack))
+            if loose_qty > 0:
+                objs.append(LotPiece(company=membership.company, lot=lot, piece_no=start_no + pack_count, quantity=loose_qty, notes="Loose/Cut"))
+            LotPiece.objects.bulk_create(objs)
+            AuditLog.objects.create(
+                company=membership.company, actor=request.user, action="LOT_PIECES_GENERATED",
+                entity_type="InventoryLot", entity_id=str(lot.id),
+                details={"lot_number": lot.lot_number, "created": len(objs)},
+            )
+            return JsonResponse({"created": len(objs), "total": LotPiece.objects.filter(lot=lot).count()}, status=201)
+    except Membership.DoesNotExist:
+        return _error(PermissionDenied("You do not have access to this company."))
+    except InventoryLot.DoesNotExist:
+        return _error(ValidationError("Inventory lot not found."))
+    except (ValueError, InvalidOperation, ValidationError, PermissionDenied) as exc:
+        return _error(exc if isinstance(exc, (ValidationError, PermissionDenied)) else ValidationError(str(exc)))
+
+
 BACKUP_MODELS = [
-    CostCentre, Account, FinancialYear, Membership, Party, InventoryItem, InventoryLot,
+    CostCentre, Account, FinancialYear, Membership, Party, InventoryItem, InventoryLot, LotPiece,
     CompanyPartner, BillOfMaterials, BOMLine, Voucher, ProformaInvoice, CapitalContribution, FixedAsset,
     VoucherLine, GLEntry, VoucherLotAllocation,
     StockMovement, ProductionOrder, ProductionMaterial, PayrollRun, PayrollLine,
@@ -2332,6 +2630,7 @@ def company_restore(request, company_id):
                 VoucherLine.objects.filter(voucher__company=company).delete()
                 ProformaInvoice.objects.filter(company=company).delete()
                 Voucher.objects.filter(company=company).delete()
+                LotPiece.objects.filter(company=company).delete()
                 InventoryLot.objects.filter(company=company).delete()
                 InventoryItem.objects.filter(company=company).delete()
                 Party.objects.filter(company=company).delete()
@@ -2347,6 +2646,7 @@ def company_restore(request, company_id):
                 company.tax_regime = company_data["tax_regime"]
                 company.fy_start_month = company_data["fy_start_month"]
                 company.approval_limits = company_data.get("approval_limits", company.approval_limits)
+                company.features = _normalize_company_features(company_data.get("features", company.features))
                 for bank_field in ("bank_name", "bank_branch", "bank_account_name", "bank_account_no", "bank_ifsc", "upi_id"):
                     if bank_field in company_data:
                         setattr(company, bank_field, company_data[bank_field] or "")
@@ -3564,7 +3864,7 @@ def production_orders(request, company_id):
         selected = {}
         selected_lots = []
         total_raw_cost = Decimal("0.00")
-        if order_type == ProductionOrder.OrderType.OWN:
+        if order_type != ProductionOrder.OrderType.JOB_WORK:
             if not materials and required:
                 raise ValidationError("Select exact component quantities from distinct FIFO lots.")
             for material in materials:
@@ -3630,12 +3930,22 @@ def production_orders(request, company_id):
             )
             for lot, quantity in selected_lots:
                 ProductionMaterial.objects.create(order=order, lot=lot, quantity=quantity)
+            prod_wt_map = {
+                ProductionOrder.OrderType.OWN: InventoryLot.WorkType.MFG,
+                ProductionOrder.OrderType.JOB_WORK: InventoryLot.WorkType.JOB,
+                ProductionOrder.OrderType.FABRICATION: InventoryLot.WorkType.FAB,
+                ProductionOrder.OrderType.ASSEMBLY: InventoryLot.WorkType.ASM,
+            }
             output_lot, created = InventoryLot.objects.get_or_create(
                 company=membership.company, lot_number=order.output_lot,
                 defaults={
                     "item": bom.output_item, "created_by": request.user,
                     "received_date": post_date, "available_quantity": Decimal("0.000"),
                     "unit_cost": unit_cost_val,
+                    "work_type": prod_wt_map.get(order_type, InventoryLot.WorkType.MFG),
+                    "lot_category": InventoryLot.LotCategory.FG,
+                    "supplier_name": party_name if order_type == ProductionOrder.OrderType.JOB_WORK else "",
+                    "bill_ref": party_challan_no if party_challan_no else order.order_number,
                     "batch_specs": (
                         f"Job Work {order.order_number} · {party_name}" if order_type == ProductionOrder.OrderType.JOB_WORK
                         else f"Production {order.order_number} ({bom.code})"

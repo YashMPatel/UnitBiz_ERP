@@ -7,7 +7,10 @@ import { request } from './api';
 import {
   PaymentVoucherPrint, PurchaseBillPrint, ReturnNotePrint, SalesInvoicePrint,
 } from './PrintSuite';
-import type { CompanyDetails } from './types';
+import {
+  LOT_CATEGORY_OPTIONS, PACK_TYPE_OPTIONS, QC_STATUS_OPTIONS, WORK_TYPE_OPTIONS,
+} from './StickerPrinterModal';
+import type { CompanyDetails, InventoryLotRecord, LotPieceRecord } from './types';
 
 const newIdemKey = () => (typeof crypto !== 'undefined' && crypto.randomUUID
   ? crypto.randomUUID()
@@ -58,10 +61,7 @@ type Item = {
   hsn_code?: string; gst_rate?: string; purchase_rate?: string; selling_rate?: string;
   batch_specs: string; available_stock?: string;
 };
-type Lot = {
-  id: number; item_id: number; sku: string; item: string; unit: string; unit_cost: string;
-  lot_number: string; received_date: string; available_quantity: string; batch_specs: string;
-};
+type Lot = InventoryLotRecord;
 
 const snapGstSlab = (rate?: string | number): string => {
   const num = Number(rate ?? 18);
@@ -306,7 +306,41 @@ const buildTaxLines = (
    1. FULL MULTI-LINE SELLING PANEL (FIFO Lot Picker + GST/HST + A4 Print)
    ============================================================================ */
 type SaleLineDraft = {
-  item_id: string; unit_price: string; is_foc?: boolean; discount_percentage?: string; selectedLots: Record<number, string>;
+  item_id: string; unit_price: string; is_foc?: boolean; discount_percentage?: string;
+  pkgs_text?: string;
+  selectedLots: Record<number, string>;
+  selectedPieces?: Record<number, number[]>;
+};
+
+const parsePieceRange = (raw: string): number[] => {
+  const out = new Set<number>();
+  String(raw || '').split(/[,;\s]+/).forEach((tok) => {
+    const t = tok.trim().replace(/^\//, '');
+    if (!t) return;
+    if (t.includes('-')) {
+      const [a, b] = t.split('-').map((x) => parseInt(x.trim(), 10));
+      if (!Number.isNaN(a) && !Number.isNaN(b) && a > 0 && b >= a && b - a <= 500) {
+        for (let i = a; i <= b; i += 1) out.add(i);
+      }
+    } else {
+      const n = parseInt(t, 10);
+      if (!Number.isNaN(n) && n > 0) out.add(n);
+    }
+  });
+  return Array.from(out).sort((x, y) => x - y);
+};
+
+const formatPieceRanges = (nums: number[]): string => {
+  if (!nums.length) return '';
+  const sorted = [...new Set(nums)].sort((a, b) => a - b);
+  const parts: string[] = [];
+  let start = sorted[0], end = sorted[0];
+  for (let i = 1; i < sorted.length; i += 1) {
+    if (sorted[i] === end + 1) end = sorted[i];
+    else { parts.push(start === end ? `/${start}` : `/${start}-${end}`); start = end = sorted[i]; }
+  }
+  parts.push(start === end ? `/${start}` : `/${start}-${end}`);
+  return parts.join(', ');
 };
 
 export function SellingPanel(props: PanelProps) {
@@ -335,8 +369,40 @@ export function SellingPanel(props: PanelProps) {
     date: today(), due_date: addDays(today(), 30), cost_centre: defaultCC,
     party_id: '', payment_mode: 'CREDIT' as 'CREDIT' | 'CASH' | 'BANK',
     tax_rate: '18', tax_type: 'CGST_SGST', narration: '',
+    delivery_note: '', payment_terms: '', reference_no: '', buyer_order_no: '', buyer_order_date: '',
+    dispatch_doc_no: '', delivery_note_date: '', dispatched_through: '', destination: '',
+    terms_of_delivery: '', total_parcels: '',
+    ship_to_name: '', ship_to_address: '', ship_to_tax_id: '', ship_to_state: '',
   });
-  const [lines, setLines] = useState<SaleLineDraft[]>([{ item_id: '', unit_price: '', is_foc: false, discount_percentage: '0', selectedLots: {} }]);
+  const [showDispatchMeta, setShowDispatchMeta] = useState(false);
+  const [lotPiecesCache, setLotPiecesCache] = useState<Record<number, LotPieceRecord[]>>({});
+  const [openPiecePicker, setOpenPiecePicker] = useState<{ lineIdx: number; lotId: number } | null>(null);
+  const [pieceQuickText, setPieceQuickText] = useState('');
+  const [lines, setLines] = useState<SaleLineDraft[]>([{ item_id: '', unit_price: '', is_foc: false, discount_percentage: '0', pkgs_text: '', selectedLots: {}, selectedPieces: {} }]);
+
+  const loadPiecesForLot = async (lineIdx: number, lotId: number) => {
+    setOpenPiecePicker({ lineIdx, lotId });
+    setPieceQuickText('');
+    if (!lotPiecesCache[lotId]) {
+      try {
+        const rows = await request<LotPieceRecord[]>(`/companies/${props.company.id}/lots/${lotId}/pieces/`);
+        setLotPiecesCache((prev) => ({ ...prev, [lotId]: rows }));
+      } catch (r) {
+        setError(r instanceof Error ? r.message : 'Could not load pieces.');
+      }
+    }
+  };
+  const applyPiecesSelection = (lineIdx: number, lot: Lot, nextPieceNos: number[]) => {
+    const pieces = (lotPiecesCache[lot.id] || []).filter((p) => p.status === 'IN_STOCK' && nextPieceNos.includes(p.piece_no));
+    const sumQty = pieces.reduce((s, p) => s + Number(p.quantity || 0), 0);
+    setLines((prev) => prev.map((row, idx) => {
+      if (idx !== lineIdx) return row;
+      const nextPiecesMap = { ...(row.selectedPieces || {}), [lot.id]: pieces.map((p) => p.piece_no) };
+      const nextLotsMap = { ...row.selectedLots, [lot.id]: sumQty > 0 ? sumQty.toFixed(3) : '' };
+      const pkgLabel = pieces.length > 0 ? `${pieces.length} ${lot.pack_type || 'Pcs'}` : (row.pkgs_text || '');
+      return { ...row, selectedPieces: nextPiecesMap, selectedLots: nextLotsMap, pkgs_text: pkgLabel };
+    }));
+  };
 
   const refresh = async () => {
     const [partyRows, itemRows, lotRows, vRows] = await Promise.all([
@@ -456,15 +522,34 @@ export function SellingPanel(props: PanelProps) {
       const lotAllocations = Array.from(lotMap.entries()).map(([lot_id, qty]) => ({
         lot_id, quantity: qty.toFixed(3), direction: 'OUT',
       }));
-      const lineItemsMeta = computedLines.map((l) => ({
-        item_id: l.itemObj!.id,
-        item_name: l.itemObj!.name,
-        sku: l.itemObj!.sku,
-        unit: l.itemObj!.unit,
-        quantity: l.qty.toFixed(3),
-        unit_price: Number(l.unit_price).toFixed(2),
-        line_total: l.lineBase.toFixed(2),
-      }));
+      const selectedPiecesMeta: Record<string, number[]> = {};
+      for (const l of computedLines) {
+        if (l.selectedPieces) {
+          Object.entries(l.selectedPieces).forEach(([lid, arr]) => {
+            if (arr && arr.length > 0) {
+              selectedPiecesMeta[lid] = [...new Set([...(selectedPiecesMeta[lid] || []), ...arr])];
+            }
+          });
+        }
+      }
+      const lineItemsMeta = computedLines.map((l) => {
+        const pieceNosList = l.selectedPieces
+          ? Object.values(l.selectedPieces).flat().sort((a, b) => a - b)
+          : [];
+        return {
+          item_id: l.itemObj!.id,
+          item_name: l.itemObj!.name,
+          sku: l.itemObj!.sku,
+          unit: l.itemObj!.unit,
+          hsn_code: l.itemObj!.hsn_code || '',
+          quantity: l.qty.toFixed(3),
+          unit_price: Number(l.unit_price).toFixed(2),
+          discount_percentage: l.discount_percentage || '0',
+          line_total: l.lineBase.toFixed(2),
+          pkgs_text: (l.pkgs_text || '').trim(),
+          piece_nos: pieceNosList.length > 0 ? formatPieceRanges(pieceNosList) : '',
+        };
+      });
 
       const res = isProforma
         ? await request<{ id: number; number: string }>(
@@ -512,6 +597,22 @@ export function SellingPanel(props: PanelProps) {
             tax_type: form.tax_type,
             doc_type: form.doc_type,
             transport_ref: form.transport_ref,
+            delivery_note: form.delivery_note.trim(),
+            payment_terms: form.payment_terms.trim(),
+            reference_no: form.reference_no.trim(),
+            buyer_order_no: form.buyer_order_no.trim(),
+            buyer_order_date: form.buyer_order_date.trim(),
+            dispatch_doc_no: form.dispatch_doc_no.trim(),
+            delivery_note_date: form.delivery_note_date.trim(),
+            dispatched_through: form.dispatched_through.trim(),
+            destination: form.destination.trim(),
+            terms_of_delivery: form.terms_of_delivery.trim(),
+            total_parcels: form.total_parcels.trim(),
+            ship_to_name: form.ship_to_name.trim(),
+            ship_to_address: form.ship_to_address.trim(),
+            ship_to_tax_id: form.ship_to_tax_id.trim(),
+            ship_to_state: form.ship_to_state.trim(),
+            ...(Object.keys(selectedPiecesMeta).length > 0 ? { selected_pieces: selectedPiecesMeta } : {}),
             line_items: lineItemsMeta,
           },
         }),
@@ -650,6 +751,21 @@ export function SellingPanel(props: PanelProps) {
                             tax_rate: String(meta.tax_rate || '18'),
                             tax_type: String(meta.tax_type || 'CGST_SGST'),
                             narration: v.narration || '',
+                            delivery_note: String(meta.delivery_note || ''),
+                            payment_terms: String(meta.payment_terms || ''),
+                            reference_no: String(meta.reference_no || ''),
+                            buyer_order_no: String(meta.buyer_order_no || ''),
+                            buyer_order_date: String(meta.buyer_order_date || ''),
+                            dispatch_doc_no: String(meta.dispatch_doc_no || ''),
+                            delivery_note_date: String(meta.delivery_note_date || ''),
+                            dispatched_through: String(meta.dispatched_through || ''),
+                            destination: String(meta.destination || ''),
+                            terms_of_delivery: String(meta.terms_of_delivery || ''),
+                            total_parcels: String(meta.total_parcels || ''),
+                            ship_to_name: String(meta.ship_to_name || ''),
+                            ship_to_address: String(meta.ship_to_address || ''),
+                            ship_to_tax_id: String(meta.ship_to_tax_id || ''),
+                            ship_to_state: String(meta.ship_to_state || ''),
                           });
                           const mLines = Array.isArray(meta.line_items) ? meta.line_items : [];
                           if (mLines.length > 0) {
@@ -659,7 +775,9 @@ export function SellingPanel(props: PanelProps) {
                               unit_price: String(ml.unit_price || '0'),
                               is_foc: Number(ml.unit_price || 0) === 0,
                               discount_percentage: String(ml.discount_percentage || '0'),
+                              pkgs_text: String(ml.pkgs_text || ''),
                               selectedLots: (isProforma && ml.quantity ? { 0: String(ml.quantity) } : {}) as Record<number, string>,
+                              selectedPieces: {},
                             })));
                           }
                           setShowModal(true);
@@ -694,6 +812,21 @@ export function SellingPanel(props: PanelProps) {
                               tax_rate: String(meta.tax_rate || '18'),
                               tax_type: String(meta.tax_type || 'CGST_SGST'),
                               narration: `Converted from Proforma ${v.number}`,
+                              delivery_note: String(meta.delivery_note || ''),
+                              payment_terms: String(meta.payment_terms || ''),
+                              reference_no: String(meta.reference_no || ''),
+                              buyer_order_no: String(meta.buyer_order_no || ''),
+                              buyer_order_date: String(meta.buyer_order_date || ''),
+                              dispatch_doc_no: String(meta.dispatch_doc_no || ''),
+                              delivery_note_date: String(meta.delivery_note_date || ''),
+                              dispatched_through: String(meta.dispatched_through || ''),
+                              destination: String(meta.destination || ''),
+                              terms_of_delivery: String(meta.terms_of_delivery || ''),
+                              total_parcels: String(meta.total_parcels || ''),
+                              ship_to_name: String(meta.ship_to_name || ''),
+                              ship_to_address: String(meta.ship_to_address || ''),
+                              ship_to_tax_id: String(meta.ship_to_tax_id || ''),
+                              ship_to_state: String(meta.ship_to_state || ''),
                             });
                             if (metaLines.length > 0) {
                               setLines(metaLines.map((ml: any) => ({
@@ -880,6 +1013,31 @@ export function SellingPanel(props: PanelProps) {
                 )}
               </div>
 
+              <div style={{ margin: '6px 0 8px' }}>
+                <button type="button" className="button secondary small-button" onClick={() => setShowDispatchMeta((v) => !v)}>
+                  {showDispatchMeta ? '▾ Hide Order, Dispatch & Parcel Details' : '▸ Order, Dispatch & Parcel Details (Optional · Tally/GST Format)'}
+                </button>
+              </div>
+              {showDispatchMeta && (
+                <div className="form-grid" style={{ padding: '10px', border: '1px solid #cbd5e1', borderRadius: '8px', background: '#f8fafc', marginBottom: '10px' }}>
+                  <label>Delivery Note<input placeholder="Optional" value={form.delivery_note} onChange={(e) => setForm({ ...form, delivery_note: e.target.value })} /></label>
+                  <label>Mode / Terms of Payment<input placeholder="e.g. 100% ADVANCE" value={form.payment_terms} onChange={(e) => setForm({ ...form, payment_terms: e.target.value })} /></label>
+                  <label>Reference No. &amp; Date<input placeholder="Optional" value={form.reference_no} onChange={(e) => setForm({ ...form, reference_no: e.target.value })} /></label>
+                  <label>Buyer&apos;s Order No.<input placeholder="Optional" value={form.buyer_order_no} onChange={(e) => setForm({ ...form, buyer_order_no: e.target.value })} /></label>
+                  <label>Order Date<input type="date" value={form.buyer_order_date} onChange={(e) => setForm({ ...form, buyer_order_date: e.target.value })} /></label>
+                  <label>Dispatch Doc No.<input placeholder="LR / Docket #" value={form.dispatch_doc_no} onChange={(e) => setForm({ ...form, dispatch_doc_no: e.target.value })} /></label>
+                  <label>Delivery Note Date<input type="date" value={form.delivery_note_date} onChange={(e) => setForm({ ...form, delivery_note_date: e.target.value })} /></label>
+                  <label>Dispatched through<input placeholder="e.g. VRL Logistics" value={form.dispatched_through} onChange={(e) => setForm({ ...form, dispatched_through: e.target.value })} /></label>
+                  <label>Destination<input placeholder="e.g. Santej / Surat" value={form.destination} onChange={(e) => setForm({ ...form, destination: e.target.value })} /></label>
+                  <label>Terms of Delivery<input placeholder="e.g. TO PAY / FOR" value={form.terms_of_delivery} onChange={(e) => setForm({ ...form, terms_of_delivery: e.target.value })} /></label>
+                  <label>Total Parcels / Pkgs<input placeholder="e.g. 45 Parcel" value={form.total_parcels} onChange={(e) => setForm({ ...form, total_parcels: e.target.value })} /></label>
+                  <label>Ship To Name (leave blank = Bill To)<input placeholder="Consignee Name" value={form.ship_to_name} onChange={(e) => setForm({ ...form, ship_to_name: e.target.value })} /></label>
+                  <label>Ship To GSTIN / Tax ID<input placeholder="Optional" value={form.ship_to_tax_id} onChange={(e) => setForm({ ...form, ship_to_tax_id: e.target.value })} /></label>
+                  <label>Ship To State<input placeholder="e.g. Gujarat (24)" value={form.ship_to_state} onChange={(e) => setForm({ ...form, ship_to_state: e.target.value })} /></label>
+                  <label className="form-wide">Ship To Address (leave blank = Bill To Address)<input placeholder="Delivery / Site / Godown Address" value={form.ship_to_address} onChange={(e) => setForm({ ...form, ship_to_address: e.target.value })} /></label>
+                </div>
+              )}
+
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
                 <strong>Invoice Line Items ({lines.length})</strong>
                 <div className="button-row">
@@ -942,6 +1100,17 @@ export function SellingPanel(props: PanelProps) {
                       <button type="button" className="button danger small-button" onClick={() => setLines(lines.filter((_, i) => i !== idx))}><XCircle size={14} /></button>
                     )}
                   </div>
+                  {props.company.features?.packing_details !== false && (
+                    <div style={{ display: 'flex', gap: '8px', alignItems: 'center', marginBottom: '8px', fontSize: '12px' }}>
+                      <strong style={{ color: '#475569', whiteSpace: 'nowrap' }}>No. &amp; Kind of Pkgs.:</strong>
+                      <input
+                        placeholder="e.g. 10 Box / 3 Roll + 1 loose"
+                        value={ln.pkgs_text || ''}
+                        onChange={(e) => { const n = [...lines]; n[idx] = { ...ln, pkgs_text: e.target.value }; setLines(n); }}
+                        style={{ maxWidth: '260px', padding: '4px 8px', fontSize: '12px' }}
+                      />
+                    </div>
+                  )}
 
                   {ln.itemObj && form.doc_type === 'PROFORMA' && (
                     <div style={{ display: 'flex', gap: '10px', alignItems: 'center', background: '#eff6ff', padding: '8px 12px', borderRadius: '6px', border: '1px solid #bae6fd' }}>
@@ -972,16 +1141,74 @@ export function SellingPanel(props: PanelProps) {
                               <td>{lt.unit_cost}</td>
                               <td>{lt.batch_specs || '—'}</td>
                               <td>
-                                <input
-                                  aria-label={`Qty from ${lt.lot_number}`}
-                                  type="number" min="0" step="0.001" max={lt.available_quantity}
-                                  value={ln.selectedLots[lt.id] || ''}
-                                  onChange={(e) => {
-                                    const n = [...lines];
-                                    n[idx] = { ...ln, selectedLots: { ...ln.selectedLots, [lt.id]: e.target.value } };
-                                    setLines(n);
-                                  }}
-                                />
+                                <div style={{ display: 'flex', gap: '6px', alignItems: 'center', flexWrap: 'wrap' }}>
+                                  <input
+                                    aria-label={`Qty from ${lt.lot_number}`}
+                                    type="number" min="0" step="0.001" max={lt.available_quantity}
+                                    value={ln.selectedLots[lt.id] || ''}
+                                    readOnly={Boolean(ln.selectedPieces?.[lt.id]?.length)}
+                                    onChange={(e) => {
+                                      const n = [...lines];
+                                      n[idx] = { ...ln, selectedLots: { ...ln.selectedLots, [lt.id]: e.target.value } };
+                                      setLines(n);
+                                    }}
+                                    style={{ maxWidth: '120px' }}
+                                  />
+                                  {props.company.features?.sub_lot_pieces && (lt.pieces_in_stock || 0) > 0 && (
+                                    <button
+                                      type="button"
+                                      className="button secondary small-button"
+                                      onClick={() => void loadPiecesForLot(idx, lt.id)}
+                                    >
+                                      Pcs ({ln.selectedPieces?.[lt.id]?.length ? `${ln.selectedPieces[lt.id].length} picked` : `${lt.pieces_in_stock} avail`})
+                                    </button>
+                                  )}
+                                </div>
+                                {openPiecePicker?.lineIdx === idx && openPiecePicker.lotId === lt.id && (
+                                  <div style={{ marginTop: '6px', padding: '8px', border: '1px solid #0284c7', borderRadius: '6px', background: '#f0f9ff' }}>
+                                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', marginBottom: '6px', flexWrap: 'wrap' }}>
+                                      <strong style={{ fontSize: '11px', color: '#0369a1' }}>Pick Pieces for {lt.lot_number}</strong>
+                                      <div style={{ display: 'flex', gap: '4px' }}>
+                                        <input
+                                          placeholder="e.g. 1,2,7-9"
+                                          value={pieceQuickText}
+                                          onChange={(e) => setPieceQuickText(e.target.value)}
+                                          style={{ width: '110px', padding: '2px 6px', fontSize: '11px', background: '#fff' }}
+                                        />
+                                        <button type="button" className="button primary small-button" onClick={() => applyPiecesSelection(idx, lt, parsePieceRange(pieceQuickText))}>Apply</button>
+                                        <button type="button" className="button secondary small-button" onClick={() => applyPiecesSelection(idx, lt, [])}>Clear</button>
+                                        <button type="button" className="button secondary small-button" onClick={() => setOpenPiecePicker(null)}>Done</button>
+                                      </div>
+                                    </div>
+                                    <div style={{ display: 'flex', flexWrap: 'wrap', gap: '4px', maxHeight: '110px', overflowY: 'auto' }}>
+                                      {(lotPiecesCache[lt.id] || []).map((p) => {
+                                        const pickedArr = ln.selectedPieces?.[lt.id] || [];
+                                        const active = pickedArr.includes(p.piece_no);
+                                        const disabled = p.status !== 'IN_STOCK';
+                                        return (
+                                          <button
+                                            key={p.id}
+                                            type="button"
+                                            disabled={disabled}
+                                            onClick={() => {
+                                              const next = active ? pickedArr.filter((n) => n !== p.piece_no) : [...pickedArr, p.piece_no];
+                                              applyPiecesSelection(idx, lt, next);
+                                            }}
+                                            style={{
+                                              padding: '3px 6px', borderRadius: '4px', fontSize: '11px', fontWeight: 700, cursor: disabled ? 'not-allowed' : 'pointer',
+                                              border: `1px solid ${active ? '#0284c7' : disabled ? '#cbd5e1' : '#86efac'}`,
+                                              background: active ? '#0284c7' : disabled ? '#f1f5f9' : '#dcfce7',
+                                              color: active ? '#fff' : disabled ? '#94a3b8' : '#166534',
+                                              textDecoration: disabled ? 'line-through' : 'none',
+                                            }}
+                                          >
+                                            /{p.piece_no} ({Number(p.quantity)})
+                                          </button>
+                                        );
+                                      })}
+                                    </div>
+                                  </div>
+                                )}
                               </td>
                             </tr>
                           ))}
@@ -1041,6 +1268,23 @@ export function SellingPanel(props: PanelProps) {
           <SalesInvoicePrint
             onClose={() => setPrintVoucher(null)}
             transportRef={String((printVoucher.metadata as any)?.transport_ref || '')}
+            deliveryNote={String((printVoucher.metadata as any)?.delivery_note || '')}
+            paymentTerms={String((printVoucher.metadata as any)?.payment_terms || '')}
+            referenceNo={String((printVoucher.metadata as any)?.reference_no || '')}
+            buyerOrderNo={String((printVoucher.metadata as any)?.buyer_order_no || '')}
+            buyerOrderDate={String((printVoucher.metadata as any)?.buyer_order_date || '')}
+            dispatchDocNo={String((printVoucher.metadata as any)?.dispatch_doc_no || '')}
+            deliveryNoteDate={String((printVoucher.metadata as any)?.delivery_note_date || '')}
+            dispatchedThrough={String((printVoucher.metadata as any)?.dispatched_through || '')}
+            destination={String((printVoucher.metadata as any)?.destination || '')}
+            termsOfDelivery={String((printVoucher.metadata as any)?.terms_of_delivery || '')}
+            totalParcels={String((printVoucher.metadata as any)?.total_parcels || '')}
+            shipTo={{
+              name: String((printVoucher.metadata as any)?.ship_to_name || ''),
+              address: String((printVoucher.metadata as any)?.ship_to_address || ''),
+              taxId: String((printVoucher.metadata as any)?.ship_to_tax_id || ''),
+              state: String((printVoucher.metadata as any)?.ship_to_state || ''),
+            }}
             company={{
               name: props.company.name,
               address: (props.company as any).address || 'Plot 42, GIDC Industrial Estate, Odhav, Ahmedabad, Gujarat - 382415',
@@ -1080,6 +1324,9 @@ export function SellingPanel(props: PanelProps) {
                 discountPct: Number(li.discount_percentage || 0),
                 taxAmount: 0,
                 lineTotal: Number(li.line_total || printVoucher.base || 0),
+                pkgsText: li.pkgs_text || '',
+                pieceNos: li.piece_nos || '',
+                gstRate: Number(li.gst_rate ?? printVoucher.metadata?.tax_rate ?? 18),
               };
             })}
             grossAmount={Number(printVoucher.gross || 0)}
@@ -1107,6 +1354,14 @@ type BuyLineDraft = {
   discount_percentage: string;
   is_foc: boolean;
   batch_specs: string;
+  work_type?: string;
+  lot_category?: string;
+  qc_status?: string;
+  pack_type?: string;
+  qty_per_pack?: string;
+  pack_count?: string;
+  loose_qty?: string;
+  rack_location?: string;
 };
 
 export function BuyingPanel(props: PanelProps) {
@@ -1148,6 +1403,14 @@ export function BuyingPanel(props: PanelProps) {
     discount_percentage: '0',
     is_foc: false,
     batch_specs: '',
+    work_type: 'TD',
+    lot_category: 'TDR',
+    qc_status: 'OK',
+    pack_type: '',
+    qty_per_pack: '',
+    pack_count: '',
+    loose_qty: '',
+    rack_location: '',
   });
   const [lines, setLines] = useState<BuyLineDraft[]>([makeBlankLine(today(), [], [])]);
 
@@ -1366,6 +1629,14 @@ export function BuyingPanel(props: PanelProps) {
               discount_percentage: l.is_foc ? '0' : (l.discount_percentage || '0'),
               is_foc: l.is_foc,
               batch_specs: l.batch_specs.trim(),
+              work_type: l.work_type || '',
+              lot_category: l.lot_category || '',
+              qc_status: l.qc_status || 'OK',
+              pack_type: l.pack_type || '',
+              qty_per_pack: l.qty_per_pack || '',
+              pack_count: l.pack_count || '',
+              loose_qty: l.loose_qty || '',
+              rack_location: l.rack_location || '',
             })),
           }),
         });
@@ -1693,6 +1964,105 @@ export function BuyingPanel(props: PanelProps) {
                                   style={{ padding: '4px 7px', fontSize: '11.5px', flex: '1 1 100px' }}
                                 />
                               </div>
+                              {(props.company.features?.packing_details !== false || props.company.features?.qc_and_month_color !== false) && (
+                                <div style={{ display: 'flex', gap: '4px', marginTop: '5px', flexWrap: 'wrap', alignItems: 'center' }}>
+                                  <select
+                                    value={ln.work_type || 'TD'}
+                                    onChange={(e) => setLines((prev) => prev.map((r, i) => (i === idx ? { ...r, work_type: e.target.value } : r)))}
+                                    style={{ padding: '3px 4px', fontSize: '10.5px', maxWidth: '82px' }}
+                                    title="Work Type (MFG/JOB/TD/FAB/ASM)"
+                                  >
+                                    {WORK_TYPE_OPTIONS.map((w) => <option key={w.value} value={w.value}>{w.value}</option>)}
+                                  </select>
+                                  <select
+                                    value={ln.lot_category || 'TDR'}
+                                    onChange={(e) => setLines((prev) => prev.map((r, i) => (i === idx ? { ...r, lot_category: e.target.value } : r)))}
+                                    style={{ padding: '3px 4px', fontSize: '10.5px', maxWidth: '72px' }}
+                                    title="Lot Category (TDR/RM/WIP/FG)"
+                                  >
+                                    {LOT_CATEGORY_OPTIONS.map((c) => <option key={c.value} value={c.value}>{c.value}</option>)}
+                                  </select>
+                                  {props.company.features?.packing_details !== false && <>
+                                    <select
+                                      value={ln.pack_type || ''}
+                                      onChange={(e) => setLines((prev) => prev.map((r, i) => (i === idx ? { ...r, pack_type: e.target.value } : r)))}
+                                      style={{ padding: '3px 4px', fontSize: '10.5px', maxWidth: '78px' }}
+                                      title="Pack Type"
+                                    >
+                                      <option value="">Pack</option>
+                                      {PACK_TYPE_OPTIONS.map((p) => <option key={p} value={p}>{p}</option>)}
+                                    </select>
+                                    <input
+                                      type="number"
+                                      min="0"
+                                      step="0.001"
+                                      placeholder="Qty/Pk"
+                                      value={ln.qty_per_pack || ''}
+                                      onChange={(e) => {
+                                        const val = e.target.value;
+                                        setLines((prev) => prev.map((r, i) => {
+                                          if (i !== idx) return r;
+                                          const calc = Number(val || 0) * Number(r.pack_count || 0) + Number(r.loose_qty || 0);
+                                          return { ...r, qty_per_pack: val, ...(calc > 0 ? { quantity: Number(calc.toFixed(3)).toString() } : {}) };
+                                        }));
+                                      }}
+                                      style={{ padding: '3px 5px', fontSize: '10.5px', width: '62px' }}
+                                      title="Quantity per 1 Pack"
+                                    />
+                                    <input
+                                      type="number"
+                                      min="0"
+                                      step="1"
+                                      placeholder="Pks"
+                                      value={ln.pack_count || ''}
+                                      onChange={(e) => {
+                                        const val = e.target.value;
+                                        setLines((prev) => prev.map((r, i) => {
+                                          if (i !== idx) return r;
+                                          const calc = Number(r.qty_per_pack || 0) * Number(val || 0) + Number(r.loose_qty || 0);
+                                          return { ...r, pack_count: val, ...(calc > 0 ? { quantity: Number(calc.toFixed(3)).toString() } : {}) };
+                                        }));
+                                      }}
+                                      style={{ padding: '3px 5px', fontSize: '10.5px', width: '50px' }}
+                                      title="Full Packs Count"
+                                    />
+                                    <input
+                                      type="number"
+                                      min="0"
+                                      step="0.001"
+                                      placeholder="Loose"
+                                      value={ln.loose_qty || ''}
+                                      onChange={(e) => {
+                                        const val = e.target.value;
+                                        setLines((prev) => prev.map((r, i) => {
+                                          if (i !== idx) return r;
+                                          const calc = Number(r.qty_per_pack || 0) * Number(r.pack_count || 0) + Number(val || 0);
+                                          return { ...r, loose_qty: val, ...(calc > 0 ? { quantity: Number(calc.toFixed(3)).toString() } : {}) };
+                                        }));
+                                      }}
+                                      style={{ padding: '3px 5px', fontSize: '10.5px', width: '52px' }}
+                                      title="Loose Qty"
+                                    />
+                                    <input
+                                      placeholder="Rack"
+                                      value={ln.rack_location || ''}
+                                      onChange={(e) => setLines((prev) => prev.map((r, i) => (i === idx ? { ...r, rack_location: e.target.value } : r)))}
+                                      style={{ padding: '3px 5px', fontSize: '10.5px', width: '56px' }}
+                                      title="Rack / Bin Location"
+                                    />
+                                  </>}
+                                  {props.company.features?.qc_and_month_color !== false && (
+                                    <select
+                                      value={ln.qc_status || 'OK'}
+                                      onChange={(e) => setLines((prev) => prev.map((r, i) => (i === idx ? { ...r, qc_status: e.target.value } : r)))}
+                                      style={{ padding: '3px 4px', fontSize: '10.5px', maxWidth: '82px' }}
+                                      title="QC Status"
+                                    >
+                                      {QC_STATUS_OPTIONS.map((q) => <option key={q.value} value={q.value}>QC {q.value}</option>)}
+                                    </select>
+                                  )}
+                                </div>
+                              )}
                             </td>
                             <td style={{ padding: '8px 6px', textAlign: 'center', verticalAlign: 'top' }}>
                               <span style={{ display: 'inline-block', padding: '5px 8px', borderRadius: '6px', border: '1px solid #cbd5e1', background: '#f8fafc', color: '#0369a1', fontWeight: 700, fontSize: '12px', minWidth: '58px' }}>

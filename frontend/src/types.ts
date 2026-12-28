@@ -14,8 +14,57 @@ export interface Company {
   permissions?: string[];
 }
 
+export interface CompanyFeatures {
+  packing_details: boolean;
+  qc_and_month_color: boolean;
+  sub_lot_pieces: boolean;
+  a4_stickers: boolean;
+  default_stickers_per_page: 6 | 8 | 10 | 12 | 14 | 15 | 16 | 18;
+}
+
+export interface InventoryLotRecord {
+  id: number;
+  item_id: number;
+  sku: string;
+  item: string;
+  unit: string;
+  unit_cost: string;
+  lot_number: string;
+  received_date: string;
+  available_quantity: string;
+  raw_available_quantity?: string;
+  reserved_quantity?: string;
+  batch_specs: string;
+  work_type?: 'MFG' | 'JOB' | 'TD' | 'FAB' | 'ASM' | '' | string;
+  lot_category?: 'TDR' | 'RM' | 'WIP' | 'FG' | '' | string;
+  qc_status?: 'OK' | 'HOLD' | 'PENDING' | 'REJECT' | string;
+  pack_type?: string;
+  qty_per_pack?: string;
+  pack_count?: number | string;
+  loose_qty?: string;
+  packing_text?: string;
+  rack_location?: string;
+  supplier_name?: string;
+  bill_ref?: string;
+  notes?: string;
+  pieces_total?: number;
+  pieces_in_stock?: number;
+}
+
+export interface LotPieceRecord {
+  id: number;
+  piece_no: number;
+  label: string;
+  quantity: string;
+  status: 'IN_STOCK' | 'DISPATCHED' | 'VOID';
+  dispatched_voucher?: string;
+  dispatched_date?: string;
+  notes?: string;
+}
+
 export interface CompanyDetails extends Company {
   fy_start_month: number;
+  features?: CompanyFeatures;
   bank_name?: string;
   bank_branch?: string;
   bank_account_name?: string;

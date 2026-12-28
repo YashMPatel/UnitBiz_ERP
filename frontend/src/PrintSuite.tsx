@@ -68,6 +68,7 @@ export interface SalesInvoicePrintProps {
   taxAmount?: number;
   otherCuts?: number;
   otherCutsLabel?: string;
+  roundOff?: number;
   grandTotal?: number;
   amountPaid?: number;
   balanceDue?: number;
@@ -384,9 +385,9 @@ const PRINT_STYLES = `
   .ps-sheet {
     width: 100%;
     max-width: 210mm;
-    min-height: 250mm;
+    min-height: 274mm;
     margin: 0 auto 14px;
-    padding: 9mm 10mm;
+    padding: 8mm;
     background: #fff;
     box-shadow: 0 3px 16px #1720331a;
   }
@@ -547,10 +548,11 @@ const PRINT_STYLES = `
     .ps-sheet, .ps-payslip-page {
       width: 100% !important;
       max-width: 100% !important;
-      min-height: 0 !important;
+      min-height: 272mm !important;
       height: auto !important;
       margin: 0 auto !important;
-      padding: 4mm 6mm !important;
+      padding: 6mm !important;
+      border: 0.35mm solid #cbd5e1 !important;
       box-shadow: none !important;
       -webkit-print-color-adjust: exact;
       print-color-adjust: exact;
@@ -717,6 +719,7 @@ export function SalesInvoicePrint({
   taxAmount,
   otherCuts = 0,
   otherCutsLabel = 'Other deductions',
+  roundOff = 0,
   grandTotal,
   amountPaid = 0,
   balanceDue: _balanceDue,
@@ -853,7 +856,7 @@ export function SalesInvoicePrint({
       <PrintStyles />
       <PrintToolbar title={`${badgeTitle} · ${invoiceNumber}`} onPrint={print} onClose={onClose} controls={toolbarControls} />
       {copyLabels.map((copyLabel, copyIdx) => (
-      <article key={copyLabel} className="ps-sheet" style={{ display: 'flex', flexDirection: 'column', gap: '8px', pageBreakAfter: copyIdx < copyLabels.length - 1 ? 'always' : 'auto' }}>
+      <article key={copyLabel} className="ps-sheet" style={{ display: 'flex', flexDirection: 'column', justifyContent: 'space-between', pageBreakAfter: copyIdx < copyLabels.length - 1 ? 'always' : 'auto' }}>
         <div>
           {/* 1. TOP COMPANY HEADER */}
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '14px', paddingBottom: '8px', borderBottom: '2px solid #0284c7', marginBottom: '10px' }}>
@@ -1086,7 +1089,7 @@ export function SalesInvoicePrint({
           <table style={{ width: '100%', borderCollapse: 'collapse', tableLayout: 'fixed', borderTop: '1px solid #cbd5e1' }}>
             <tbody>
               <tr>
-                <td style={{ verticalAlign: 'top', width: '52%', paddingRight: '18px', paddingTop: '10px' }}>
+                <td style={{ verticalAlign: 'top', width: '52%', padding: '10px 14px 0 0' }}>
                   <div style={{ background: '#f8fafc', padding: '10px 12px', borderRadius: '6px', border: '1px solid #e2e8f0', marginBottom: '10px', display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: '10px' }}>
                     <div style={{ flex: 1 }}>
                       <p style={{ margin: '0 0 4px 0', fontWeight: 700, color: '#334155', fontSize: '11px' }}>
@@ -1134,7 +1137,7 @@ export function SalesInvoicePrint({
                     </div>
                   )}
                 </td>
-                <td style={{ verticalAlign: 'top', width: '48%', paddingTop: '10px' }}>
+                <td style={{ verticalAlign: 'top', width: '48%', padding: '10px 0 0 0' }}>
                   <table style={{ width: '100%', fontSize: '11px', borderCollapse: 'collapse' }}>
                     <tbody>
                       <tr>
@@ -1168,6 +1171,14 @@ export function SalesInvoicePrint({
                           <td style={{ padding: '4px 0', textAlign: 'right' }}>−{formatPrintCurrency(cuts, currency, locale)}</td>
                         </tr>
                       )}
+                      {Math.abs(roundOff) >= 0.005 && (
+                        <tr>
+                          <td style={{ padding: '4px 0', color: '#475569' }}>Round-Off / Adj:</td>
+                          <td style={{ padding: '4px 0', textAlign: 'right', fontWeight: 600 }}>
+                            {roundOff > 0 ? '+' : '−'}{formatPrintCurrency(Math.abs(roundOff), currency, locale)}
+                          </td>
+                        </tr>
+                      )}
                       <tr>
                         <td colSpan={2} style={{ borderTop: '2px solid #0284c7', paddingTop: '6px' }}></td>
                       </tr>
@@ -1186,9 +1197,9 @@ export function SalesInvoicePrint({
             </tbody>
           </table>
 
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-end', marginTop: '12px' }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-end', marginTop: '16px', width: '100%' }}>
             <div style={{ fontSize: '9.5px', color: '#94a3b8' }}>This is a computer-generated invoice.</div>
-            <div style={{ textAlign: 'center', width: '215px', border: '1px solid #cbd5e1', borderRadius: '6px', padding: '7px 12px' }}>
+            <div style={{ textAlign: 'center', width: '215px', border: '1px solid #cbd5e1', borderRadius: '6px', padding: '7px 12px', marginRight: 0 }}>
               <div style={{ fontSize: '10.5px', fontWeight: 700, color: '#0f172a', marginBottom: '26px' }}>For, {company.name}</div>
               <div style={{ borderTop: '1px dashed #64748b', paddingTop: '4px', fontSize: '10.5px', fontWeight: 700, color: '#334155' }}>
                 {authorizedSignatory || 'Authorised Signatory & Stamp'}

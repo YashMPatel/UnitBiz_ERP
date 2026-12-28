@@ -368,7 +368,7 @@ export function SellingPanel(props: PanelProps) {
     doc_type: 'TAX_INVOICE' as 'TAX_INVOICE' | 'PROFORMA' | 'CHALLAN' | 'JOB_WORK', transport_ref: '',
     date: today(), due_date: addDays(today(), 30), cost_centre: defaultCC,
     party_id: '', payment_mode: 'CREDIT' as 'CREDIT' | 'CASH' | 'BANK',
-    tax_rate: '18', tax_type: 'CGST_SGST', narration: '',
+    tax_rate: '18', tax_type: 'CGST_SGST', narration: '', round_off: '0.00',
     delivery_note: '', payment_terms: '', reference_no: '', buyer_order_no: '', buyer_order_date: '',
     dispatch_doc_no: '', delivery_note_date: '', dispatched_through: '', destination: '',
     terms_of_delivery: '', total_parcels: '',
@@ -402,7 +402,7 @@ export function SellingPanel(props: PanelProps) {
     doc_type: 'TAX_INVOICE' as 'TAX_INVOICE' | 'PROFORMA' | 'CHALLAN' | 'JOB_WORK', transport_ref: '',
     date: today(), due_date: addDays(today(), 30), cost_centre: defaultCC,
     party_id: '', payment_mode: 'CREDIT' as 'CREDIT' | 'CASH' | 'BANK',
-    tax_rate: '18', tax_type: 'CGST_SGST', narration: '',
+    tax_rate: '18', tax_type: 'CGST_SGST', narration: '', round_off: '0.00',
     delivery_note: '', payment_terms: '', reference_no: '', buyer_order_no: '', buyer_order_date: '',
     dispatch_doc_no: '', delivery_note_date: '', dispatched_through: '', destination: '',
     terms_of_delivery: '', total_parcels: '',
@@ -512,7 +512,9 @@ export function SellingPanel(props: PanelProps) {
   });
   const totalBase = Math.round(computedLines.reduce((s, l) => s + l.lineBase, 0) * 100) / 100;
   const totalTax = Math.round(totalBase * Number(form.tax_rate || 0)) / 100;
-  const totalGross = Math.round((totalBase + totalTax) * 100) / 100;
+  const roundOffNum = Math.round((Number(form.round_off || 0) || 0) * 100) / 100;
+  const rawGross = Math.round((totalBase + totalTax) * 100) / 100;
+  const totalGross = Math.round((rawGross + roundOffNum) * 100) / 100;
   const totalQty = computedLines.reduce((s, l) => s + l.qty, 0);
   const totalCogs = Math.round(computedLines.reduce((s, l) => s + l.cogs, 0) * 100) / 100;
 
@@ -548,6 +550,11 @@ export function SellingPanel(props: PanelProps) {
         { account_code: '4000', debit: '0', credit: totalBase.toFixed(2), description: 'Sales' },
         ...buildTaxLines(props.company, form.tax_type, totalTax, false, false),
       ];
+      if (roundOffNum > 0) {
+        glLines.push({ account_code: '5100', debit: '0', credit: roundOffNum.toFixed(2), description: 'Round-off / Adjustment' });
+      } else if (roundOffNum < 0) {
+        glLines.push({ account_code: '5100', debit: Math.abs(roundOffNum).toFixed(2), credit: '0', description: 'Round-off / Adjustment' });
+      }
       if (totalCogs > 0) {
         glLines.push(
           { account_code: '5300', debit: totalCogs.toFixed(2), credit: '0', description: 'Cost of goods sold' },
@@ -630,6 +637,7 @@ export function SellingPanel(props: PanelProps) {
             due_date: form.due_date,
             tax_rate: form.tax_rate,
             tax_type: form.tax_type,
+            round_off: roundOffNum.toFixed(2),
             doc_type: form.doc_type,
             transport_ref: form.transport_ref,
             delivery_note: form.delivery_note.trim(),
@@ -805,6 +813,7 @@ export function SellingPanel(props: PanelProps) {
                             tax_rate: String(meta.tax_rate || '18'),
                             tax_type: String(meta.tax_type || 'CGST_SGST'),
                             narration: v.narration || '',
+                            round_off: String(meta.round_off || '0.00'),
                             delivery_note: String(meta.delivery_note || ''),
                             payment_terms: String(meta.payment_terms || ''),
                             reference_no: String(meta.reference_no || ''),
@@ -894,6 +903,7 @@ export function SellingPanel(props: PanelProps) {
                               tax_rate: String(meta.tax_rate || '18'),
                               tax_type: String(meta.tax_type || 'CGST_SGST'),
                               narration: `Converted from Proforma ${v.number}`,
+                              round_off: String(meta.round_off || '0.00'),
                               delivery_note: String(meta.delivery_note || ''),
                               payment_terms: String(meta.payment_terms || ''),
                               reference_no: String(meta.reference_no || ''),
@@ -1320,9 +1330,31 @@ export function SellingPanel(props: PanelProps) {
 
               <label className="form-wide">Narration / Remarks<input value={form.narration} onChange={(e) => setForm({ ...form, narration: e.target.value })} /></label>
 
-              <div style={{ background: '#f1f5f9', padding: '12px 16px', borderRadius: '8px', display: 'flex', justifyContent: 'space-between', flexWrap: 'wrap', gap: '10px', fontSize: '13px' }}>
+              <div style={{ background: '#f1f5f9', padding: '12px 16px', borderRadius: '8px', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '10px', fontSize: '13px' }}>
                 <span>Taxable Base: <strong>{fmt.format(totalBase)}</strong></span>
                 <span>Tax ({form.tax_rate}%): <strong>{fmt.format(totalTax)}</strong></span>
+                <label style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', margin: 0, fontWeight: 600 }}>
+                  Round-Off / Adj (+/-):
+                  <input
+                    type="number"
+                    step="0.01"
+                    value={form.round_off}
+                    onChange={(e) => setForm({ ...form, round_off: e.target.value })}
+                    style={{ width: '82px', padding: '4px 6px', fontSize: '12.5px', textAlign: 'right', background: '#fff' }}
+                    title="Positive (+0.24) or negative (-0.24) rounding adjustment"
+                  />
+                  <button
+                    type="button"
+                    className="button secondary small-button"
+                    onClick={() => {
+                      const diff = Math.round((Math.round(rawGross) - rawGross) * 100) / 100;
+                      setForm({ ...form, round_off: diff.toFixed(2) });
+                    }}
+                    title="Auto-round Grand Total to nearest whole rupee"
+                  >
+                    Auto
+                  </button>
+                </label>
                 <span>FIFO COGS: <strong>{fmt.format(totalCogs)}</strong></span>
                 <span style={{ fontSize: '15px' }}>Grand Total: <strong style={{ color: '#0284c7' }}>{fmt.format(totalGross)}</strong></span>
               </div>
@@ -1448,6 +1480,7 @@ export function SellingPanel(props: PanelProps) {
             grossAmount={Number(printVoucher.gross || 0)}
             baseAmount={Number(printVoucher.base || 0)}
             taxAmount={Number(printVoucher.tax || 0)}
+            roundOff={Number((printVoucher.metadata as any)?.round_off || 0)}
             grandTotal={Number(printVoucher.gross || 0)}
             status={printVoucher.payment_status === 'PAID' ? 'PAID' : 'UNPAID'}
           />

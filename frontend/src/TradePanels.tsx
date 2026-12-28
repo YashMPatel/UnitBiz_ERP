@@ -663,7 +663,9 @@ export function SellingPanel(props: PanelProps) {
       props.onMessage(
         wasEditing
           ? `Sales invoice ${savedNo} updated successfully.`
-          : `Sales draft ${savedNo} saved (0 GL impact until approved). Click Print in the table for A4 preview.`
+          : isProforma
+            ? `Proforma ${savedNo} saved under Selling → "Proforma (PI)" tab (not in Approvals). Click "Send to Factory" or "Convert → Tax Invoice" when ready.`
+            : `Sales draft ${savedNo} saved (0 GL impact until approved). Click Print in the table for A4 preview.`
       );
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : 'Could not save sales draft.');
@@ -932,7 +934,9 @@ export function SellingPanel(props: PanelProps) {
                               const paymentMode = (meta.payment_mode && meta.payment_mode !== 'NONE' ? meta.payment_mode : 'CREDIT') as string;
                               let totalBase = 0;
                               let totalCogs = 0;
-                              const lotAllocations: { lot_id: number; quantity: string; direction: string }[] = [];
+                              const allocMap = new Map<number, number>();
+                              const simAvail = new Map<number, number>();
+                              lots.forEach((l: any) => simAvail.set(l.id, Number(l.available_quantity || 0)));
                               const lineItemsMeta: any[] = [];
 
                               for (const ml of metaLines) {
@@ -940,22 +944,36 @@ export function SellingPanel(props: PanelProps) {
                                 const unitPrice = Number(ml.unit_price || 0);
                                 const lineBase = Number(ml.line_total ?? (qty * unitPrice));
                                 totalBase += lineBase;
-                                const availLot = lots.find((l: any) => String(l.item_id) === String(ml.item_id) && Number(l.available_quantity) >= qty)
-                                  || lots.find((l: any) => String(l.item_id) === String(ml.item_id) && Number(l.available_quantity) > 0);
-                                if (availLot && qty > 0) {
-                                  lotAllocations.push({ lot_id: availLot.id, quantity: qty.toFixed(3), direction: 'OUT' });
-                                  totalCogs += qty * Number(availLot.unit_cost || 0);
+                                let remaining = qty;
+                                const itemLots = lots.filter((l: any) => String(l.item_id) === String(ml.item_id) && (simAvail.get(l.id) || 0) > 0);
+                                for (const lt of itemLots) {
+                                  if (remaining <= 0) break;
+                                  const avail = simAvail.get(lt.id) || 0;
+                                  const take = Math.min(avail, remaining);
+                                  if (take > 0) {
+                                    allocMap.set(lt.id, (allocMap.get(lt.id) || 0) + take);
+                                    simAvail.set(lt.id, avail - take);
+                                    totalCogs += take * Number(lt.unit_cost || 0);
+                                    remaining = Number((remaining - take).toFixed(3));
+                                  }
                                 }
                                 lineItemsMeta.push({
                                   item_id: Number(ml.item_id),
                                   item_name: ml.item_name || '',
                                   sku: ml.sku || '',
                                   unit: ml.unit || '',
+                                  hsn_code: ml.hsn_code || '',
+                                  discount_percentage: String(ml.discount_percentage || '0'),
+                                  pkgs_text: ml.pkgs_text || '',
+                                  piece_nos: ml.piece_nos || '',
                                   quantity: qty.toFixed(3),
                                   unit_price: unitPrice.toFixed(2),
                                   line_total: lineBase.toFixed(2),
                                 });
                               }
+                              const lotAllocations = Array.from(allocMap.entries()).map(([lot_id, qty]) => ({
+                                lot_id, quantity: qty.toFixed(3), direction: 'OUT',
+                              }));
 
                               const totalTax = Number(((totalBase * taxRate) / 100).toFixed(2));
                               const totalGross = Number((totalBase + totalTax).toFixed(2));
@@ -999,6 +1017,7 @@ export function SellingPanel(props: PanelProps) {
                                 }),
                               });
                               alert(`Sent to Factory! Challan ${res.number} created in Dispatch Queue.`);
+                              await refresh();
                               await props.onRefresh();
                             } catch (err: any) {
                               setError(err?.message || 'Failed to send to Factory.');

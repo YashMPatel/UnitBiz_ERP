@@ -105,6 +105,26 @@ def _next_serial_for_prefix(company, prefixes, *, posted_only=False):
     return max_num + 1
 
 
+def _merge_lot_allocations(company, lot_allocations):
+    """Validate and aggregate duplicate (lot_id, direction) allocations to prevent unique-constraint 500 errors."""
+    merged = {}
+    for allocation in lot_allocations:
+        try:
+            lot = InventoryLot.objects.get(company=company, pk=allocation["lot_id"])
+            quantity = Decimal(str(allocation["quantity"]))
+            direction = allocation["direction"]
+        except (InventoryLot.DoesNotExist, KeyError, ValueError, TypeError, ArithmeticError) as exc:
+            raise ValidationError("Select valid stock lots and positive quantities.") from exc
+        if not quantity.is_finite() or quantity <= 0 or direction not in VoucherLotAllocation.Direction.values:
+            raise ValidationError("Stock allocation quantity and direction are invalid.")
+        key = (lot.id, direction)
+        if key in merged:
+            merged[key] = (lot, merged[key][1] + quantity, direction)
+        else:
+            merged[key] = (lot, quantity, direction)
+    return list(merged.values())
+
+
 @transaction.atomic
 def create_draft(
     *, company, actor, voucher_type, voucher_date, cost_centre, narration, lines,
@@ -227,15 +247,7 @@ def create_draft(
             voucher=voucher, account=account, debit=debit, credit=credit,
             description=row.get("description", ""),
         )
-    for allocation in lot_allocations:
-        try:
-            lot = InventoryLot.objects.get(company=company, pk=allocation["lot_id"])
-            quantity = Decimal(str(allocation["quantity"]))
-            direction = allocation["direction"]
-        except (InventoryLot.DoesNotExist, KeyError, ValueError, TypeError, ArithmeticError) as exc:
-            raise ValidationError("Select valid stock lots and positive quantities.") from exc
-        if not quantity.is_finite() or quantity <= 0 or direction not in VoucherLotAllocation.Direction.values:
-            raise ValidationError("Stock allocation quantity and direction are invalid.")
+    for lot, quantity, direction in _merge_lot_allocations(company, lot_allocations):
         VoucherLotAllocation.objects.create(
             voucher=voucher, lot=lot, quantity=quantity, direction=direction
         )
@@ -355,15 +367,7 @@ def update_draft(
             description=row.get("description", ""),
         )
     voucher.lot_allocations.all().delete()
-    for allocation in lot_allocations:
-        try:
-            lot = InventoryLot.objects.get(company=company, pk=allocation["lot_id"])
-            quantity = Decimal(str(allocation["quantity"]))
-            direction = allocation["direction"]
-        except (InventoryLot.DoesNotExist, KeyError, ValueError, TypeError, ArithmeticError) as exc:
-            raise ValidationError("Select valid stock lots and positive quantities.") from exc
-        if not quantity.is_finite() or quantity <= 0 or direction not in VoucherLotAllocation.Direction.values:
-            raise ValidationError("Stock allocation quantity and direction are invalid.")
+    for lot, quantity, direction in _merge_lot_allocations(company, lot_allocations):
         VoucherLotAllocation.objects.create(
             voucher=voucher, lot=lot, quantity=quantity, direction=direction
         )

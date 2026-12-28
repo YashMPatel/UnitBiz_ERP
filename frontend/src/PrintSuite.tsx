@@ -48,6 +48,8 @@ export interface InvoiceLine {
   hsnCode?: string;
   discountPct?: number;
   weightKg?: number;
+  altUnit?: string;
+  altUnitFactor?: number;
   pkgsText?: string;
   pieceNos?: string;
   gstRate?: number;
@@ -346,8 +348,8 @@ export function formatPrintCurrency(
 }
 
 const PRINT_STYLES = `
-  @page { size: A4 portrait; margin: 0; }
-  @page ledger-sheet { size: A4 landscape; margin: 0; }
+  @page { size: A4 portrait; margin: 6mm; }
+  @page ledger-sheet { size: A4 landscape; margin: 6mm; }
   .print-suite-root, .print-suite-root * { box-sizing: border-box; }
   .print-suite-root {
     color: #172033;
@@ -380,10 +382,11 @@ const PRINT_STYLES = `
     cursor: pointer;
   }
   .ps-sheet {
-    width: 210mm;
-    min-height: 297mm;
-    margin: 0 auto 18px;
-    padding: 12mm;
+    width: 100%;
+    max-width: 210mm;
+    min-height: 250mm;
+    margin: 0 auto 14px;
+    padding: 9mm 10mm;
     background: #fff;
     box-shadow: 0 3px 16px #1720331a;
   }
@@ -542,7 +545,12 @@ const PRINT_STYLES = `
       background: #fff !important;
     }
     .ps-sheet, .ps-payslip-page {
-      margin: 0 !important;
+      width: 100% !important;
+      max-width: 100% !important;
+      min-height: 0 !important;
+      height: auto !important;
+      margin: 0 auto !important;
+      padding: 4mm 6mm !important;
       box-shadow: none !important;
       -webkit-print-color-adjust: exact;
       print-color-adjust: exact;
@@ -595,14 +603,7 @@ function PrintToolbar({ title, onPrint, onClose, controls }: { title: string; on
       <span className="ps-toolbar-title">{title}</span>
       <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
         {controls}
-        <button className="ps-print-button" type="button" onClick={onPrint}>Print</button>
-        <button
-          type="button"
-          onClick={onPrint}
-          style={{ background: '#0284c7', color: '#ffffff', border: 'none', borderRadius: '5px', padding: '8px 14px', fontWeight: 700, fontSize: '12px', cursor: 'pointer' }}
-        >
-          Download PDF
-        </button>
+        <button className="ps-print-button" type="button" onClick={onPrint}>Print / Save as PDF</button>
         {onClose && (
           <button
             type="button"
@@ -772,15 +773,23 @@ export function SalesInvoicePrint({
       : noteStr.includes('[JOB WORK INVOICE')
         ? 'JOB WORK INVOICE (SAC 9988)'
         : 'TAX INVOICE';
-  const totalWeightKg = lines.reduce((sum, l) => {
-    if (l.weightKg && l.weightKg > 0) return sum + l.weightKg;
+  const getLineWeightKg = (l: InvoiceLine): number => {
+    if (l.weightKg && l.weightKg > 0) return l.weightKg;
     const u = String(l.unit || '').trim().toLowerCase();
     const q = Number(l.quantity || 0);
-    if (['kg', 'kgs', 'kilogram', 'kilograms'].includes(u)) return sum + q;
-    if (['g', 'gm', 'gms', 'gram', 'grams'].includes(u)) return sum + q * 0.001;
-    if (['ton', 'tons', 'mt'].includes(u)) return sum + q * 1000;
-    return sum;
-  }, 0);
+    if (['kg', 'kgs', 'kilogram', 'kilograms'].includes(u)) return q;
+    if (['g', 'gm', 'gms', 'gram', 'grams'].includes(u)) return q * 0.001;
+    if (['ton', 'tons', 'mt'].includes(u)) return q * 1000;
+    const au = String(l.altUnit || '').trim().toLowerCase();
+    const factor = Number(l.altUnitFactor || 0);
+    if (factor > 0) {
+      if (['kg', 'kgs', 'kilogram', 'kilograms'].includes(au)) return q * factor;
+      if (['g', 'gm', 'gms', 'gram', 'grams'].includes(au)) return q * factor * 0.001;
+      if (['ton', 'tons', 'mt'].includes(au)) return q * factor * 1000;
+    }
+    return 0;
+  };
+  const totalWeightKg = lines.reduce((sum, l) => sum + getLineWeightKg(l), 0);
   const hasPkgsCol = lines.some((l) => Boolean(l.pkgsText && l.pkgsText.trim()));
   const hasCustomShipTo = Boolean(shipTo && (shipTo.name || shipTo.address || shipTo.taxId || shipTo.state));
   const shipParty = hasCustomShipTo
@@ -844,19 +853,19 @@ export function SalesInvoicePrint({
       <PrintStyles />
       <PrintToolbar title={`${badgeTitle} · ${invoiceNumber}`} onPrint={print} onClose={onClose} controls={toolbarControls} />
       {copyLabels.map((copyLabel, copyIdx) => (
-      <article key={copyLabel} className="ps-sheet" style={{ display: 'flex', flexDirection: 'column', justifyContent: 'space-between', pageBreakAfter: copyIdx < copyLabels.length - 1 ? 'always' : 'auto' }}>
+      <article key={copyLabel} className="ps-sheet" style={{ display: 'flex', flexDirection: 'column', gap: '8px', pageBreakAfter: copyIdx < copyLabels.length - 1 ? 'always' : 'auto' }}>
         <div>
           {/* 1. TOP COMPANY HEADER */}
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '16px', paddingBottom: '12px', borderBottom: '2px solid #0284c7', marginBottom: '12px' }}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: '14px', width: '100%' }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '14px', paddingBottom: '8px', borderBottom: '2px solid #0284c7', marginBottom: '10px' }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '12px', width: '100%' }}>
               {company.logoDataUrl ? (
                 <img
                   src={company.logoDataUrl}
                   alt={company.name}
-                  style={{ width: '124px', height: '124px', objectFit: 'contain', borderRadius: '8px', background: '#fff', flexShrink: 0 }}
+                  style={{ width: '92px', height: '92px', objectFit: 'contain', borderRadius: '6px', background: '#fff', flexShrink: 0 }}
                 />
               ) : String(company.name || '').toLowerCase().includes('unitbiz') ? (
-                <svg xmlns="http://www.w3.org/2000/svg" viewBox="24 22 192 204" width="118" height="122" style={{ flexShrink: 0, display: 'block' }} aria-label="UnitBiz Logo">
+                <svg xmlns="http://www.w3.org/2000/svg" viewBox="24 22 192 204" width="88" height="92" style={{ flexShrink: 0, display: 'block' }} aria-label="UnitBiz Logo">
                   <defs>
                     <linearGradient id={`ubNavy-${copyIdx}`} x1="0" y1="0" x2="1" y2="1">
                       <stop offset="0%" stopColor="#1e3a8a" />
@@ -985,51 +994,59 @@ export function SalesInvoicePrint({
           )}
 
           {/* 3. CLEAN ITEMS TABLE */}
-          <div style={{ minHeight: '190px', marginBottom: '12px' }}>
-            <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '11.5px' }}>
+          <div style={{ marginBottom: '8px' }}>
+            <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '11px' }}>
               <thead>
                 <tr style={{ background: '#f1f5f9', borderTop: '1px solid #cbd5e1', borderBottom: '2px solid #cbd5e1' }}>
-                  <th style={{ padding: '8px', textAlign: 'left', width: '32px', color: '#334155' }}>#</th>
-                  {hasPkgsCol && <th style={{ padding: '8px', textAlign: 'center', width: '92px', color: '#334155' }}>No. &amp; Kind of Pkgs.</th>}
-                  <th style={{ padding: '8px', textAlign: 'left', color: '#334155' }}>Description of Goods</th>
-                  <th style={{ padding: '8px', textAlign: 'right', width: '104px', color: '#334155' }}>Qty</th>
-                  <th style={{ padding: '8px', textAlign: 'right', width: '92px', color: '#334155' }}>Rate</th>
-                  <th style={{ padding: '8px', textAlign: 'center', width: '54px', color: '#334155' }}>Disc %</th>
-                  <th style={{ padding: '8px', textAlign: 'right', width: '110px', color: '#334155' }}>Amount</th>
+                  <th style={{ padding: '6px 7px', textAlign: 'left', width: '30px', color: '#334155' }}>#</th>
+                  {hasPkgsCol && <th style={{ padding: '6px 6px', textAlign: 'center', width: '88px', color: '#334155' }}>No. &amp; Kind of Pkgs.</th>}
+                  <th style={{ padding: '6px 7px', textAlign: 'left', color: '#334155' }}>Description of Goods</th>
+                  <th style={{ padding: '6px 7px', textAlign: 'right', width: '102px', color: '#334155' }}>Qty</th>
+                  <th style={{ padding: '6px 7px', textAlign: 'right', width: '88px', color: '#334155' }}>Rate</th>
+                  <th style={{ padding: '6px 6px', textAlign: 'center', width: '50px', color: '#334155' }}>Disc %</th>
+                  <th style={{ padding: '6px 7px', textAlign: 'right', width: '106px', color: '#334155' }}>Amount</th>
                 </tr>
               </thead>
               <tbody>
                 {lines.length ? lines.map((line, index) => {
                   const lineBase = amount(line.lineTotal ?? line.grossAmount ?? line.quantity * line.unitPrice);
+                  const lineKg = getLineWeightKg(line);
+                  const isDirectKg = ['kg', 'kgs', 'kilogram', 'kilograms', 'g', 'gm', 'gms', 'gram', 'grams', 'ton', 'tons', 'mt'].includes(String(line.unit || '').trim().toLowerCase());
+                  const hasAltKgConv = !isDirectKg && line.altUnit && Number(line.altUnitFactor || 0) > 0 && ['kg', 'kgs', 'kilogram', 'kilograms', 'g', 'gm', 'gms', 'gram', 'grams'].includes(String(line.altUnit).trim().toLowerCase());
                   return (
                     <tr key={`${line.description}-${index}`} style={{ borderBottom: '1px solid #e2e8f0' }}>
-                      <td style={{ padding: '9px 8px', verticalAlign: 'top' }}>{index + 1}</td>
+                      <td style={{ padding: '6px 7px', verticalAlign: 'top' }}>{index + 1}</td>
                       {hasPkgsCol && (
-                        <td style={{ padding: '9px 6px', textAlign: 'center', verticalAlign: 'top', fontSize: '10.5px', fontWeight: 600, color: '#334155' }}>
+                        <td style={{ padding: '6px 5px', textAlign: 'center', verticalAlign: 'top', fontSize: '10px', fontWeight: 600, color: '#334155' }}>
                           {line.pkgsText || '—'}
                         </td>
                       )}
-                      <td style={{ padding: '9px 8px', verticalAlign: 'top' }}>
-                        <strong style={{ fontSize: '12px', color: '#0f172a' }}>{line.description}</strong>
+                      <td style={{ padding: '6px 7px', verticalAlign: 'top' }}>
+                        <strong style={{ fontSize: '11.5px', color: '#0f172a' }}>{line.description}</strong>
                         {line.unitPrice === 0 && (
-                          <span style={{ marginLeft: '6px', background: '#fef3c7', color: '#b45309', padding: '1px 6px', borderRadius: '4px', fontSize: '10px', fontWeight: 700 }}>FOC</span>
+                          <span style={{ marginLeft: '6px', background: '#fef3c7', color: '#b45309', padding: '1px 6px', borderRadius: '4px', fontSize: '9.5px', fontWeight: 700 }}>FOC</span>
                         )}
-                        <div style={{ fontSize: '10px', color: '#64748b', marginTop: '2px' }}>
+                        <div style={{ fontSize: '9.6px', color: '#64748b', marginTop: '1px' }}>
                           HSN/SAC: {line.hsnCode || '-'} | Unit: {line.unit || 'Nos'}
-                          {line.weightKg && line.weightKg > 0 ? ` | Net Weight: ${Number(line.weightKg.toFixed(3))} Kg` : ''}
+                          {hasAltKgConv ? ` | 1 ${line.unit} = ${Number(line.altUnitFactor)} ${line.altUnit}` : ''}
                           {line.pieceNos ? ` | Pcs: ${line.pieceNos}` : ''}
                         </div>
                       </td>
-                      <td style={{ padding: '9px 8px', textAlign: 'right', verticalAlign: 'top', fontWeight: 600 }}>
+                      <td style={{ padding: '6px 7px', textAlign: 'right', verticalAlign: 'top', fontWeight: 600 }}>
                         {line.quantity} {line.unit || ''}
+                        {!isDirectKg && lineKg > 0 && (
+                          <div style={{ fontSize: '9.5px', color: '#0369a1', fontWeight: 700 }}>
+                            ({Number(lineKg.toFixed(2))} Kg)
+                          </div>
+                        )}
                       </td>
-                      <td style={{ padding: '9px 8px', textAlign: 'right', verticalAlign: 'top' }}>
+                      <td style={{ padding: '6px 7px', textAlign: 'right', verticalAlign: 'top' }}>
                         {formatPrintCurrency(line.unitPrice, currency, locale)}
                       </td>
-                      <td style={{ padding: '9px 8px', textAlign: 'center', verticalAlign: 'top' }}>
+                      <td style={{ padding: '6px 6px', textAlign: 'center', verticalAlign: 'top' }}>
                         {line.discountPct && line.discountPct > 0 ? `${line.discountPct}%` : '-'}
                       </td>
-                      <td style={{ padding: '9px 8px', textAlign: 'right', fontWeight: 700, verticalAlign: 'top', color: '#0f172a' }}>
+                      <td style={{ padding: '6px 7px', textAlign: 'right', fontWeight: 700, verticalAlign: 'top', color: '#0f172a' }}>
                         {formatPrintCurrency(lineBase, currency, locale)}
                       </td>
                     </tr>
@@ -1169,10 +1186,10 @@ export function SalesInvoicePrint({
             </tbody>
           </table>
 
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-end', marginTop: '24px' }}>
-            <div style={{ fontSize: '10px', color: '#94a3b8' }}>This is a computer-generated invoice.</div>
-            <div style={{ textAlign: 'center', width: '230px', border: '1px solid #cbd5e1', borderRadius: '6px', padding: '10px 14px' }}>
-              <div style={{ fontSize: '11px', fontWeight: 700, color: '#0f172a', marginBottom: '34px' }}>For, {company.name}</div>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-end', marginTop: '12px' }}>
+            <div style={{ fontSize: '9.5px', color: '#94a3b8' }}>This is a computer-generated invoice.</div>
+            <div style={{ textAlign: 'center', width: '215px', border: '1px solid #cbd5e1', borderRadius: '6px', padding: '7px 12px' }}>
+              <div style={{ fontSize: '10.5px', fontWeight: 700, color: '#0f172a', marginBottom: '26px' }}>For, {company.name}</div>
               <div style={{ borderTop: '1px dashed #64748b', paddingTop: '4px', fontSize: '10.5px', fontWeight: 700, color: '#334155' }}>
                 {authorizedSignatory || 'Authorised Signatory & Stamp'}
               </div>

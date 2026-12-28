@@ -1434,6 +1434,8 @@ export function SellingPanel(props: PanelProps) {
                 hsnCode: li.hsn_code || itObj?.hsn_code || '-',
                 quantity: Number(li.quantity || 1),
                 unit: li.unit || itObj?.unit || '',
+                altUnit: itObj?.alt_unit || '',
+                altUnitFactor: Number(itObj?.alt_unit_factor || 0),
                 unitPrice: Number(li.unit_price || printVoucher.base || 0),
                 discountPct: Number(li.discount_percentage || 0),
                 taxAmount: 0,

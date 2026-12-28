@@ -853,10 +853,10 @@ export function SalesInvoicePrint({
                 <img
                   src={company.logoDataUrl}
                   alt={company.name}
-                  style={{ width: '96px', height: '96px', objectFit: 'contain', borderRadius: '8px', background: '#fff', flexShrink: 0 }}
+                  style={{ width: '124px', height: '124px', objectFit: 'contain', borderRadius: '8px', background: '#fff', flexShrink: 0 }}
                 />
               ) : String(company.name || '').toLowerCase().includes('unitbiz') ? (
-                <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 240 240" width="96" height="96" style={{ flexShrink: 0, display: 'block' }} aria-label="UnitBiz Logo">
+                <svg xmlns="http://www.w3.org/2000/svg" viewBox="24 22 192 204" width="118" height="122" style={{ flexShrink: 0, display: 'block' }} aria-label="UnitBiz Logo">
                   <defs>
                     <linearGradient id={`ubNavy-${copyIdx}`} x1="0" y1="0" x2="1" y2="1">
                       <stop offset="0%" stopColor="#1e3a8a" />
@@ -884,9 +884,9 @@ export function SalesInvoicePrint({
                   </text>
                 </svg>
               ) : (
-                <div style={{ width: '90px', height: '90px', borderRadius: '10px', background: 'linear-gradient(135deg, #0284c7, #0f172a)', color: '#ffffff', display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', fontWeight: 900, fontSize: '30px', letterSpacing: '0.04em', flexShrink: 0, padding: '6px' }}>
+                <div style={{ width: '112px', height: '112px', borderRadius: '12px', background: 'linear-gradient(135deg, #0284c7, #0f172a)', color: '#ffffff', display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', fontWeight: 900, fontSize: '38px', letterSpacing: '0.04em', flexShrink: 0, padding: '8px' }}>
                   <span>{(company.name || 'UB').split(' ').map((w) => w[0]).join('').slice(0, 2).toUpperCase()}</span>
-                  <span style={{ fontSize: '10px', fontWeight: 700, opacity: 0.9, marginTop: '2px', textAlign: 'center', lineHeight: 1.1, maxWidth: '78px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                  <span style={{ fontSize: '11px', fontWeight: 700, opacity: 0.92, marginTop: '3px', textAlign: 'center', lineHeight: 1.1, maxWidth: '96px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                     {(company.name || '').split(' ')[0]}
                   </span>
                 </div>

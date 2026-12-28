@@ -251,6 +251,7 @@ type VoucherRow = {
   gross: string; base: string; tax: string; other_cuts: string;
   payment_status: 'PAID' | 'UNPAID' | 'PARTIAL'; utr_or_cheque?: string; cleared_date?: string | null;
   created_by?: string; approved_by?: string;
+  lot_allocations?: { lot_id: number; item_id: number; quantity: string; direction: 'IN' | 'OUT' }[];
   metadata?: {
     due_date?: string; tax_rate?: string; tax_type?: string; payment_mode?: string;
     return_kind?: string; ref_voucher?: string; doc_type?: string;
@@ -361,6 +362,36 @@ export function SellingPanel(props: PanelProps) {
   const [statusFilter, setStatusFilter] = useState<'ALL' | 'POSTED' | 'DRAFT' | 'PROFORMA'>('ALL');
   const [showModal, setShowModal] = useState(false);
   const [editingId, setEditingId] = useState<number | null>(null);
+  const [editingNumber, setEditingNumber] = useState<string>('');
+  const [editingOrigAllocs, setEditingOrigAllocs] = useState<Record<number, number>>({});
+  const blankSaleForm = () => ({
+    doc_type: 'TAX_INVOICE' as 'TAX_INVOICE' | 'PROFORMA' | 'CHALLAN' | 'JOB_WORK', transport_ref: '',
+    date: today(), due_date: addDays(today(), 30), cost_centre: defaultCC,
+    party_id: '', payment_mode: 'CREDIT' as 'CREDIT' | 'CASH' | 'BANK',
+    tax_rate: '18', tax_type: 'CGST_SGST', narration: '',
+    delivery_note: '', payment_terms: '', reference_no: '', buyer_order_no: '', buyer_order_date: '',
+    dispatch_doc_no: '', delivery_note_date: '', dispatched_through: '', destination: '',
+    terms_of_delivery: '', total_parcels: '',
+    ship_to_name: '', ship_to_address: '', ship_to_tax_id: '', ship_to_state: '',
+  });
+  const resetAndCloseModal = () => {
+    setShowModal(false);
+    setEditingId(null);
+    setEditingNumber('');
+    setEditingOrigAllocs({});
+    setOpenPiecePicker(null);
+    setError('');
+  };
+  const openNewSaleModal = () => {
+    setEditingId(null);
+    setEditingNumber('');
+    setEditingOrigAllocs({});
+    setForm(blankSaleForm());
+    setLines([{ item_id: '', unit_price: '', is_foc: false, discount_percentage: '0', pkgs_text: '', selectedLots: {}, selectedPieces: {} }]);
+    setOpenPiecePicker(null);
+    setError('');
+    setShowModal(true);
+  };
   const [newItemRowIdx, setNewItemRowIdx] = useState<number | null>(null);
   const [printVoucher, setPrintVoucher] = useState<VoucherRow | null>(null);
   const [busy, setBusy] = useState(false);
@@ -503,8 +534,8 @@ export function SellingPanel(props: PanelProps) {
         for (const lt of l.picked) {
           const pickedQty = Number(l.selectedLots[lt.id] || 0);
           const prevSum = lotMap.get(lt.id) || 0;
-          if (pickedQty + prevSum > Number(lt.available_quantity || 0)) {
-            throw new Error(`Lot ${lt.lot_number} only has ${lt.available_quantity} available.`);
+          if (pickedQty + prevSum > Number(lt.available_quantity || 0) + (editingOrigAllocs[lt.id] || 0)) {
+            throw new Error(`Lot ${lt.lot_number} only has ${(Number(lt.available_quantity || 0) + (editingOrigAllocs[lt.id] || 0)).toFixed(3)} available.`);
           }
           lotMap.set(lt.id, prevSum + pickedQty);
         }
@@ -622,12 +653,18 @@ export function SellingPanel(props: PanelProps) {
         }),
       });
       setIdemKey(newIdemKey());
-      setShowModal(false); setEditingId(null);
-      setLines([{ item_id: '', unit_price: '', selectedLots: {} }]);
-      setForm({ ...form, narration: '' });
+      const wasEditing = editingId !== null;
+      const savedNo = res.number;
+      resetAndCloseModal();
+      setLines([{ item_id: '', unit_price: '', is_foc: false, discount_percentage: '0', pkgs_text: '', selectedLots: {}, selectedPieces: {} }]);
+      setForm(blankSaleForm());
       await refresh();
       await props.onRefresh();
-      props.onMessage(`Sales draft ${res.number} saved (0 GL impact until approved). Click Print in the table for A4 preview.`);
+      props.onMessage(
+        wasEditing
+          ? `Sales invoice ${savedNo} updated successfully.`
+          : `Sales draft ${savedNo} saved (0 GL impact until approved). Click Print in the table for A4 preview.`
+      );
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : 'Could not save sales draft.');
     } finally { setBusy(false); }
@@ -675,7 +712,7 @@ export function SellingPanel(props: PanelProps) {
             })), 'UnitBiz_Sales')}>
               <Download size={14} /> Export CSV
             </button>
-            <button type="button" className="button primary" onClick={() => { setError(''); setShowModal(true); }}>
+            <button type="button" className="button primary" onClick={openNewSaleModal}>
               <Plus size={15} /> + New Sales Invoice
             </button>
           </div>
@@ -744,7 +781,17 @@ export function SellingPanel(props: PanelProps) {
                         </button>
                         <button type="button" className="button secondary small-button" onClick={() => {
                           const meta = (v.metadata || {}) as Record<string, any>;
+                          const allocs = Array.isArray(v.lot_allocations) ? v.lot_allocations.filter((a) => a.direction === 'OUT') : [];
+                          const origAllocMap: Record<number, number> = {};
+                          if (v.status === 'POSTED') {
+                            allocs.forEach((a) => {
+                              origAllocMap[a.lot_id] = (origAllocMap[a.lot_id] || 0) + Number(a.quantity || 0);
+                            });
+                          }
                           setEditingId(v.id);
+                          setEditingNumber(v.number);
+                          setEditingOrigAllocs(origAllocMap);
+                          setError('');
                           setForm({
                             doc_type: (meta.doc_type || 'TAX_INVOICE') as any,
                             transport_ref: String(meta.transport_ref || ''),
@@ -773,17 +820,45 @@ export function SellingPanel(props: PanelProps) {
                             ship_to_state: String(meta.ship_to_state || ''),
                           });
                           const mLines = Array.isArray(meta.line_items) ? meta.line_items : [];
+                          const savedPiecesMeta = (meta.selected_pieces && typeof meta.selected_pieces === 'object') ? meta.selected_pieces as Record<string, number[]> : {};
                           if (mLines.length > 0) {
                             const isProforma = (meta.doc_type || '').toUpperCase() === 'PROFORMA' || String(v.narration || '').includes('[PROFORMA INVOICE]');
-                            setLines(mLines.map((ml: any) => ({
-                              item_id: String(ml.item_id || ''),
-                              unit_price: String(ml.unit_price || '0'),
-                              is_foc: Number(ml.unit_price || 0) === 0,
-                              discount_percentage: String(ml.discount_percentage || '0'),
-                              pkgs_text: String(ml.pkgs_text || ''),
-                              selectedLots: (isProforma && ml.quantity ? { 0: String(ml.quantity) } : {}) as Record<number, string>,
-                              selectedPieces: {},
-                            })));
+                            const usedAllocs = new Set<number>();
+                            setLines(mLines.map((ml: any) => {
+                              const itemIdNum = Number(ml.item_id || 0);
+                              const selectedLots: Record<number, string> = {};
+                              const selectedPieces: Record<number, number[]> = {};
+                              if (isProforma) {
+                                if (ml.quantity) selectedLots[0] = String(ml.quantity);
+                              } else {
+                                const matching = allocs.filter((a) => !usedAllocs.has(a.lot_id) && a.item_id === itemIdNum);
+                                if (matching.length > 0) {
+                                  matching.forEach((a) => {
+                                    selectedLots[a.lot_id] = String(a.quantity);
+                                    usedAllocs.add(a.lot_id);
+                                    if (Array.isArray(savedPiecesMeta[String(a.lot_id)])) {
+                                      selectedPieces[a.lot_id] = savedPiecesMeta[String(a.lot_id)];
+                                    }
+                                  });
+                                } else if (mLines.length === 1 && allocs.length > 0) {
+                                  allocs.forEach((a) => {
+                                    selectedLots[a.lot_id] = String(a.quantity);
+                                    if (Array.isArray(savedPiecesMeta[String(a.lot_id)])) {
+                                      selectedPieces[a.lot_id] = savedPiecesMeta[String(a.lot_id)];
+                                    }
+                                  });
+                                }
+                              }
+                              return {
+                                item_id: String(ml.item_id || ''),
+                                unit_price: String(ml.unit_price || '0'),
+                                is_foc: Number(ml.unit_price || 0) === 0,
+                                discount_percentage: String(ml.discount_percentage || '0'),
+                                pkgs_text: String(ml.pkgs_text || ''),
+                                selectedLots,
+                                selectedPieces,
+                              };
+                            }));
                           }
                           setShowModal(true);
                         }}>Edit</button>
@@ -953,8 +1028,8 @@ export function SellingPanel(props: PanelProps) {
         <div className="modal-backdrop">
           <section className="modal-card" style={{ width: '82vw', maxWidth: '1320px', maxHeight: '92vh', overflowY: 'auto' }}>
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '10px' }}>
-              <h3>Create Sales Invoice (Multi-Line + FIFO Lot Picker)</h3>
-              <button type="button" className="button secondary small-button" onClick={() => setShowModal(false)}><X size={15} /></button>
+              <h3>{editingId ? `Edit Sales Invoice · ${editingNumber}` : 'Create Sales Invoice (Multi-Line + FIFO Lot Picker)'}</h3>
+              <button type="button" className="button secondary small-button" onClick={resetAndCloseModal}><X size={15} /></button>
             </div>
             {error && <div className="error-box">{error}</div>}
             <form onSubmit={(e) => void submitSale(e)} style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
@@ -1149,7 +1224,7 @@ export function SellingPanel(props: PanelProps) {
                                 <div style={{ display: 'flex', gap: '6px', alignItems: 'center', flexWrap: 'wrap' }}>
                                   <input
                                     aria-label={`Qty from ${lt.lot_number}`}
-                                    type="number" min="0" step="0.001" max={lt.available_quantity}
+                                    type="number" min="0" step="0.001" max={Number(lt.available_quantity || 0) + (editingOrigAllocs[lt.id] || 0)}
                                     value={ln.selectedLots[lt.id] || ''}
                                     readOnly={Boolean(ln.selectedPieces?.[lt.id]?.length)}
                                     onChange={(e) => {
@@ -1234,8 +1309,10 @@ export function SellingPanel(props: PanelProps) {
               </div>
 
               <div className="dialog-actions">
-                <button type="button" className="button secondary" onClick={() => setShowModal(false)}>Cancel</button>
-                <button type="submit" className="button primary" disabled={busy}>{busy ? 'Saving…' : 'Save TMP-INV Draft'}</button>
+                <button type="button" className="button secondary" onClick={resetAndCloseModal}>Cancel</button>
+                <button type="submit" className="button primary" disabled={busy}>
+                  {busy ? 'Saving…' : editingId ? `Update Invoice${editingNumber ? ` (${editingNumber})` : ''}` : 'Save TMP-INV Draft'}
+                </button>
               </div>
             </form>
           </section>

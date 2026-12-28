@@ -815,7 +815,13 @@ def vouchers(request, company_id):
                     "account_code": ln.account.code, "account_name": ln.account.name,
                     "debit": str(ln.debit), "credit": str(ln.credit), "description": ln.description,
                 } for ln in v.lines.all()],
-            } for v in result.select_related("cost_centre", "party", "created_by", "approved_by").prefetch_related("lines__account")], safe=False)
+                "lot_allocations": [{
+                    "lot_id": alloc.lot_id,
+                    "item_id": alloc.lot.item_id,
+                    "quantity": str(alloc.quantity),
+                    "direction": alloc.direction,
+                } for alloc in v.lot_allocations.all()],
+            } for v in result.select_related("cost_centre", "party", "created_by", "approved_by").prefetch_related("lines__account", "lot_allocations__lot")], safe=False)
         payload = _json(request)
         module_by_voucher = {
             "CAP": "capital", "PAY": "payments", "REC": "payments", "JRN": "ledger",

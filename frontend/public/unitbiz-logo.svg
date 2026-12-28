@@ -1,0 +1,31 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 240 240" width="240" height="240">
+  <defs>
+    <linearGradient id="ubNavy" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#1e3a8a"/>
+      <stop offset="100%" stop-color="#0f172a"/>
+    </linearGradient>
+    <linearGradient id="ubBlue" x1="0" y1="1" x2="1" y2="0">
+      <stop offset="0%" stop-color="#0369a1"/>
+      <stop offset="100%" stop-color="#0ea5e9"/>
+    </linearGradient>
+    <linearGradient id="ubArrow" x1="0" y1="1" x2="1" y2="0">
+      <stop offset="0%" stop-color="#0284c7"/>
+      <stop offset="100%" stop-color="#38bdf8"/>
+    </linearGradient>
+  </defs>
+  <rect width="240" height="240" fill="#ffffff"/>
+  <!-- Rising Chart Bars behind/inside monogram -->
+  <rect x="64" y="96" width="20" height="48" rx="4" fill="#bae6fd"/>
+  <rect x="92" y="74" width="20" height="70" rx="4" fill="#7dd3fc"/>
+  <rect x="120" y="52" width="20" height="92" rx="4" fill="#38bdf8"/>
+  <!-- Bold U Shape -->
+  <path d="M36 42 H66 V108 C66 130 80 142 98 142 C116 142 126 131 126 112 V42 H154 V114 C154 148 132 168 96 168 C58 168 36 146 36 110 Z" fill="url(#ubNavy)"/>
+  <!-- Bold B Emblem on Right -->
+  <path d="M122 42 H166 C192 42 206 54 206 74 C206 87 199 97 186 101 C202 105 212 117 212 134 C212 156 195 168 166 168 H122 V42 Z M150 66 V93 H164 C174 93 179 88 179 79 C179 71 174 66 164 66 H150 Z M150 115 V144 H166 C177 144 184 139 184 129 C184 120 177 115 166 115 H150 Z" fill="url(#ubBlue)"/>
+  <!-- Sweeping Upward Growth Arrow -->
+  <path d="M38 140 C78 132 126 98 176 44 L162 40 L204 28 L194 70 L185 56 C138 112 88 146 42 152 Z" fill="url(#ubArrow)" stroke="#ffffff" stroke-width="4" stroke-linejoin="round"/>
+  <!-- Wordmark -->
+  <text x="120" y="216" text-anchor="middle" font-family="Segoe UI, Arial, sans-serif" font-size="48" font-weight="900" font-style="italic" letter-spacing="-1">
+    <tspan fill="#0f172a">Unit</tspan><tspan fill="#0284c7">Biz</tspan>
+  </text>
+</svg>

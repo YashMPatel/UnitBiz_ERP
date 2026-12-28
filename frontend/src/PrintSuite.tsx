@@ -847,20 +847,51 @@ export function SalesInvoicePrint({
       <article key={copyLabel} className="ps-sheet" style={{ display: 'flex', flexDirection: 'column', justifyContent: 'space-between', pageBreakAfter: copyIdx < copyLabels.length - 1 ? 'always' : 'auto' }}>
         <div>
           {/* 1. TOP COMPANY HEADER */}
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: '16px', paddingBottom: '12px', borderBottom: '2px solid #0284c7', marginBottom: '12px' }}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '16px', paddingBottom: '12px', borderBottom: '2px solid #0284c7', marginBottom: '12px' }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '14px', width: '100%' }}>
               {company.logoDataUrl ? (
                 <img
                   src={company.logoDataUrl}
                   alt={company.name}
-                  style={{ width: '58px', height: '58px', objectFit: 'contain', borderRadius: '8px', border: '1px solid #e2e8f0', background: '#fff', flexShrink: 0, padding: '2px' }}
+                  style={{ width: '96px', height: '96px', objectFit: 'contain', borderRadius: '8px', background: '#fff', flexShrink: 0 }}
                 />
+              ) : String(company.name || '').toLowerCase().includes('unitbiz') ? (
+                <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 240 240" width="96" height="96" style={{ flexShrink: 0, display: 'block' }} aria-label="UnitBiz Logo">
+                  <defs>
+                    <linearGradient id={`ubNavy-${copyIdx}`} x1="0" y1="0" x2="1" y2="1">
+                      <stop offset="0%" stopColor="#1e3a8a" />
+                      <stop offset="100%" stopColor="#0f172a" />
+                    </linearGradient>
+                    <linearGradient id={`ubBlue-${copyIdx}`} x1="0" y1="1" x2="1" y2="0">
+                      <stop offset="0%" stopColor="#0369a1" />
+                      <stop offset="100%" stopColor="#0ea5e9" />
+                    </linearGradient>
+                    <linearGradient id={`ubArrow-${copyIdx}`} x1="0" y1="1" x2="1" y2="0">
+                      <stop offset="0%" stopColor="#0284c7" />
+                      <stop offset="100%" stopColor="#38bdf8" />
+                    </linearGradient>
+                  </defs>
+                  <rect width="240" height="240" fill="#ffffff" />
+                  <rect x="64" y="96" width="20" height="48" rx="4" fill="#bae6fd" />
+                  <rect x="92" y="74" width="20" height="70" rx="4" fill="#7dd3fc" />
+                  <rect x="120" y="52" width="20" height="92" rx="4" fill="#38bdf8" />
+                  <path d="M36 42 H66 V108 C66 130 80 142 98 142 C116 142 126 131 126 112 V42 H154 V114 C154 148 132 168 96 168 C58 168 36 146 36 110 Z" fill={`url(#ubNavy-${copyIdx})`} />
+                  <path d="M122 42 H166 C192 42 206 54 206 74 C206 87 199 97 186 101 C202 105 212 117 212 134 C212 156 195 168 166 168 H122 V42 Z M150 66 V93 H164 C174 93 179 88 179 79 C179 71 174 66 164 66 H150 Z M150 115 V144 H166 C177 144 184 139 184 129 C184 120 177 115 166 115 H150 Z" fill={`url(#ubBlue-${copyIdx})`} />
+                  <path d="M38 140 C78 132 126 98 176 44 L162 40 L204 28 L194 70 L185 56 C138 112 88 146 42 152 Z" fill={`url(#ubArrow-${copyIdx})`} stroke="#ffffff" strokeWidth="4" strokeLinejoin="round" />
+                  <text x="120" y="216" textAnchor="middle" fontFamily="Segoe UI, Arial, sans-serif" fontSize="48" fontWeight="900" fontStyle="italic" letterSpacing="-1">
+                    <tspan fill="#0f172a">Unit</tspan>
+                    <tspan fill="#0284c7">Biz</tspan>
+                  </text>
+                </svg>
               ) : (
-                <div style={{ width: '52px', height: '52px', borderRadius: '10px', background: 'linear-gradient(135deg, #0284c7, #0f172a)', color: '#ffffff', display: 'flex', alignItems: 'center', justifyContent: 'center', fontWeight: 900, fontSize: '19px', letterSpacing: '0.04em', flexShrink: 0, boxShadow: '0 2px 6px rgba(2,132,199,0.25)' }}>
-                  {(company.name || 'UB').split(' ').map((w) => w[0]).join('').slice(0, 2).toUpperCase()}
+                <div style={{ width: '90px', height: '90px', borderRadius: '10px', background: 'linear-gradient(135deg, #0284c7, #0f172a)', color: '#ffffff', display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', fontWeight: 900, fontSize: '30px', letterSpacing: '0.04em', flexShrink: 0, padding: '6px' }}>
+                  <span>{(company.name || 'UB').split(' ').map((w) => w[0]).join('').slice(0, 2).toUpperCase()}</span>
+                  <span style={{ fontSize: '10px', fontWeight: 700, opacity: 0.9, marginTop: '2px', textAlign: 'center', lineHeight: 1.1, maxWidth: '78px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                    {(company.name || '').split(' ')[0]}
+                  </span>
                 </div>
               )}
-              <div>
+              <div style={{ flex: 1 }}>
                 <h1 style={{ margin: '0 0 2px 0', fontSize: '20px', fontWeight: 800, color: '#0284c7' }}>{company.name}</h1>
                 <p style={{ margin: 0, fontSize: '9.8px', color: '#475569', lineHeight: 1.4 }}>
                   {company.address && <>{company.address}<br /></>}

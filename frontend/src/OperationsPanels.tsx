@@ -4127,6 +4127,8 @@ export function CompanyFeaturesPanel({
           <div style={{ width: '64px', height: '64px', borderRadius: '8px', border: '1px solid #cbd5e1', background: '#fff', display: 'flex', alignItems: 'center', justifyContent: 'center', overflow: 'hidden', flexShrink: 0 }}>
             {profileForm.logo_data_url ? (
               <img src={profileForm.logo_data_url} alt="Company Logo" style={{ width: '100%', height: '100%', objectFit: 'contain' }} />
+            ) : company.name.toLowerCase().includes('unitbiz') ? (
+              <img src={`${import.meta.env.BASE_URL}unitbiz-logo.svg`} alt="UnitBiz Logo" style={{ width: '100%', height: '100%', objectFit: 'contain' }} />
             ) : (
               <span style={{ fontWeight: 900, fontSize: '20px', color: '#0284c7' }}>
                 {(company.name || 'UB').split(' ').map((w) => w[0]).join('').slice(0, 2).toUpperCase()}

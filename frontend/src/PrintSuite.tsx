@@ -10,9 +10,13 @@ export interface PrintCompany {
   state?: string;
   registrationId?: string;
   address?: string;
+  factoryAddress?: string;
   phone?: string;
   email?: string;
   taxId?: string;
+  msmeNo?: string;
+  cinNo?: string;
+  logoDataUrl?: string;
   bankName?: string;
   bankBranch?: string;
   bankAccountName?: string;
@@ -26,7 +30,10 @@ export interface PrintParty {
   state?: string;
   address?: string;
   phone?: string;
+  email?: string;
   taxId?: string;
+  panNo?: string;
+  contactPerson?: string;
 }
 
 export interface InvoiceLine {
@@ -735,11 +742,17 @@ export function SalesInvoicePrint({
   shipTo,
 }: SalesInvoicePrintProps): ReactNode {
   const noteStr = String(notes || '');
-  const isProforma = noteStr.includes('[PROFORMA INVOICE]') || String(invoiceNumber || '').trim().toUpperCase().startsWith('PI-');
+  const initiallyProforma = noteStr.includes('[PROFORMA INVOICE]') || String(invoiceNumber || '').trim().toUpperCase().startsWith('PI-');
+  const [viewAsProforma, setViewAsProforma] = useState(initiallyProforma);
+  const [copyMode, setCopyMode] = useState<'ORIGINAL' | 'DUPLICATE' | 'TRIPLICATE' | 'ALL'>('ORIGINAL');
+  const isProforma = viewAsProforma;
   const cleanDocNo = String(invoiceNumber || '0001').replace(/^#/, '').replace(/[^a-zA-Z0-9_-]+/g, '_');
   const cleanCust = String(customer.name || 'Customer').trim().replace(/[^a-zA-Z0-9]+/g, '_').replace(/^_+|_+$/g, '');
   const pdfFileName = `${isProforma ? 'Proforma_Invoice' : 'Invoice'}_${cleanDocNo}_${cleanCust}`;
   const { rootRef, print } = usePrintRoot(pdfFileName);
+  const copyLabels = copyMode === 'ALL'
+    ? ['Original for Recipient', 'Duplicate for Transporter', 'Triplicate for Supplier']
+    : [copyMode === 'DUPLICATE' ? 'Duplicate for Transporter' : copyMode === 'TRIPLICATE' ? 'Triplicate for Supplier' : 'Original for Recipient'];
   const base = amount(baseAmount ?? lines.reduce((sum, l) => sum + amount(l.grossAmount ?? l.quantity * l.unitPrice) - amount(l.discount), 0));
   const tax = amount(taxAmount ?? lines.reduce((sum, l) => sum + amount(l.taxAmount), 0));
   const gross = amount(grossAmount ?? base + tax);
@@ -776,6 +789,10 @@ export function SalesInvoicePrint({
         address: shipTo?.address || customer.address,
         taxId: shipTo?.taxId || customer.taxId,
         state: shipTo?.state || customer.state,
+        panNo: customer.panNo,
+        contactPerson: customer.contactPerson,
+        phone: customer.phone,
+        email: customer.email,
       }
     : customer;
   const dispatchFields = [
@@ -792,22 +809,62 @@ export function SalesInvoicePrint({
     ['Total Parcels', totalParcels],
   ].filter(([, v]) => Boolean(v && String(v).trim())) as [string, string][];
 
+  const toolbarControls = (
+    <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+      {!isProforma && (
+        <div style={{ display: 'inline-flex', border: '1px solid #cbd5e1', borderRadius: '6px', overflow: 'hidden', background: '#fff' }}>
+          {(['ORIGINAL', 'DUPLICATE', 'TRIPLICATE', 'ALL'] as const).map((cm) => (
+            <button
+              key={cm}
+              type="button"
+              onClick={() => setCopyMode(cm)}
+              style={{
+                border: 'none', padding: '5px 9px', fontSize: '11px', fontWeight: 700, cursor: 'pointer',
+                background: copyMode === cm ? '#0284c7' : '#fff',
+                color: copyMode === cm ? '#fff' : '#334155',
+              }}
+            >
+              {cm === 'ALL' ? 'All 3 Copies' : cm.charAt(0) + cm.slice(1).toLowerCase()}
+            </button>
+          ))}
+        </div>
+      )}
+      <button
+        type="button"
+        onClick={() => setViewAsProforma((v) => !v)}
+        style={{ background: '#1e293b', color: '#fff', border: 'none', borderRadius: '6px', padding: '6px 12px', fontSize: '11.5px', fontWeight: 700, cursor: 'pointer' }}
+      >
+        {isProforma ? 'View as Tax Invoice' : 'View as Proforma'}
+      </button>
+    </div>
+  );
+
   return (
     <section ref={rootRef} className="print-suite-root print-suite-invoice">
       <PrintStyles />
-      <PrintToolbar title={`${badgeTitle} · ${invoiceNumber}`} onPrint={print} onClose={onClose} />
-      <article className="ps-sheet" style={{ display: 'flex', flexDirection: 'column', justifyContent: 'space-between' }}>
+      <PrintToolbar title={`${badgeTitle} · ${invoiceNumber}`} onPrint={print} onClose={onClose} controls={toolbarControls} />
+      {copyLabels.map((copyLabel, copyIdx) => (
+      <article key={copyLabel} className="ps-sheet" style={{ display: 'flex', flexDirection: 'column', justifyContent: 'space-between', pageBreakAfter: copyIdx < copyLabels.length - 1 ? 'always' : 'auto' }}>
         <div>
           {/* 1. TOP COMPANY HEADER */}
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: '16px', paddingBottom: '12px', borderBottom: '2px solid #0284c7', marginBottom: '14px' }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: '16px', paddingBottom: '12px', borderBottom: '2px solid #0284c7', marginBottom: '12px' }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
-              <div style={{ width: '50px', height: '50px', borderRadius: '10px', background: 'linear-gradient(135deg, #0284c7, #0f172a)', color: '#ffffff', display: 'flex', alignItems: 'center', justifyContent: 'center', fontWeight: 900, fontSize: '19px', letterSpacing: '0.04em', flexShrink: 0, boxShadow: '0 2px 6px rgba(2,132,199,0.25)' }}>
-                {(company.name || 'UB').split(' ').map((w) => w[0]).join('').slice(0, 2).toUpperCase()}
-              </div>
+              {company.logoDataUrl ? (
+                <img
+                  src={company.logoDataUrl}
+                  alt={company.name}
+                  style={{ width: '58px', height: '58px', objectFit: 'contain', borderRadius: '8px', border: '1px solid #e2e8f0', background: '#fff', flexShrink: 0, padding: '2px' }}
+                />
+              ) : (
+                <div style={{ width: '52px', height: '52px', borderRadius: '10px', background: 'linear-gradient(135deg, #0284c7, #0f172a)', color: '#ffffff', display: 'flex', alignItems: 'center', justifyContent: 'center', fontWeight: 900, fontSize: '19px', letterSpacing: '0.04em', flexShrink: 0, boxShadow: '0 2px 6px rgba(2,132,199,0.25)' }}>
+                  {(company.name || 'UB').split(' ').map((w) => w[0]).join('').slice(0, 2).toUpperCase()}
+                </div>
+              )}
               <div>
-                <h1 style={{ margin: '0 0 3px 0', fontSize: '21px', fontWeight: 800, color: '#0284c7' }}>{company.name}</h1>
-                <p style={{ margin: 0, fontSize: '10.5px', color: '#475569', lineHeight: 1.45 }}>
+                <h1 style={{ margin: '0 0 2px 0', fontSize: '20px', fontWeight: 800, color: '#0284c7' }}>{company.name}</h1>
+                <p style={{ margin: 0, fontSize: '9.8px', color: '#475569', lineHeight: 1.4 }}>
                   {company.address && <>{company.address}<br /></>}
+                  {company.factoryAddress && <><strong>Factory:</strong> {company.factoryAddress}<br /></>}
                   {(company.phone || company.email) && <>
                     {company.phone && <><strong>Ph:</strong> {company.phone} </>}
                     {company.email && <>| <strong>Email:</strong> {company.email}</>}
@@ -816,49 +873,70 @@ export function SalesInvoicePrint({
                   {company.taxId && <><strong>GSTIN:</strong> {company.taxId} </>}
                   {company.registrationId && <>| <strong>PAN:</strong> {company.registrationId} </>}
                   {company.state && <>| <strong>State:</strong> {company.state}</>}
+                  {(company.msmeNo || company.cinNo) && (
+                    <><br />
+                      {company.msmeNo && <><strong>MSME:</strong> {company.msmeNo} </>}
+                      {company.cinNo && <>| <strong>CIN/LLP:</strong> {company.cinNo}</>}
+                    </>
+                  )}
                 </p>
               </div>
             </div>
           </div>
 
           {/* 2. BUYER (BILL TO), CONSIGNEE (SHIP TO) & INVOICE META */}
-          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 220px', gap: '10px', marginBottom: '12px', alignItems: 'stretch' }}>
-            <div style={{ padding: '8px 12px', background: '#f8fafc', borderRadius: '6px', border: '1px solid #e2e8f0' }}>
-              <span style={{ fontSize: '9.5px', textTransform: 'uppercase', letterSpacing: '0.05em', color: '#64748b', fontWeight: 700 }}>
+          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 242px', gap: '10px', marginBottom: '12px', alignItems: 'stretch' }}>
+            <div style={{ padding: '8px 11px', background: '#f8fafc', borderRadius: '6px', border: '1px solid #e2e8f0' }}>
+              <span style={{ fontSize: '9.2px', textTransform: 'uppercase', letterSpacing: '0.05em', color: '#64748b', fontWeight: 700 }}>
                 BUYER (BILL TO)
               </span>
-              <h3 style={{ margin: '3px 0 2px 0', fontSize: '13.5px', color: '#0f172a' }}>{customer.name}</h3>
-              <p style={{ margin: 0, fontSize: '10.5px', color: '#475569', lineHeight: 1.4 }}>
+              <h3 style={{ margin: '3px 0 2px 0', fontSize: '13px', color: '#0f172a' }}>{customer.name}</h3>
+              <p style={{ margin: 0, fontSize: '9.8px', color: '#475569', lineHeight: 1.4 }}>
                 {customer.address ? <>{customer.address}<br /></> : <>Registered Customer Address<br /></>}
-                <strong>GSTIN / Tax ID:</strong> <span style={{ fontFamily: 'monospace', fontWeight: 700 }}>{customer.taxId || 'Unregistered'}</span><br />
+                <strong>GSTIN/UIN:</strong> <span style={{ fontFamily: 'monospace', fontWeight: 700 }}>{customer.taxId || 'Unregistered'}</span><br />
+                {customer.panNo && <><strong>PAN/IT No:</strong> <span style={{ fontFamily: 'monospace' }}>{customer.panNo}</span><br /></>}
                 <strong>Place of Supply:</strong> {isInterState ? 'Inter-State (IGST)' : (customer.state || company.state || 'Local GST')} | <strong>RC:</strong> No
+                {customer.contactPerson && <><br /><strong>Contact Person:</strong> {customer.contactPerson}</>}
+                {customer.phone && <><br /><strong>Contact:</strong> {customer.phone}</>}
+                {customer.email && <><br /><strong>Email:</strong> {customer.email}</>}
               </p>
             </div>
-            <div style={{ padding: '8px 12px', background: '#f8fafc', borderRadius: '6px', border: '1px solid #e2e8f0' }}>
-              <span style={{ fontSize: '9.5px', textTransform: 'uppercase', letterSpacing: '0.05em', color: '#64748b', fontWeight: 700 }}>
+            <div style={{ padding: '8px 11px', background: '#f8fafc', borderRadius: '6px', border: '1px solid #e2e8f0' }}>
+              <span style={{ fontSize: '9.2px', textTransform: 'uppercase', letterSpacing: '0.05em', color: '#64748b', fontWeight: 700 }}>
                 CONSIGNEE (SHIP TO){!hasCustomShipTo ? ' · SAME AS BILL TO' : ''}
               </span>
-              <h3 style={{ margin: '3px 0 2px 0', fontSize: '13.5px', color: '#0f172a' }}>{shipParty.name}</h3>
-              <p style={{ margin: 0, fontSize: '10.5px', color: '#475569', lineHeight: 1.4 }}>
+              <h3 style={{ margin: '3px 0 2px 0', fontSize: '13px', color: '#0f172a' }}>{shipParty.name}</h3>
+              <p style={{ margin: 0, fontSize: '9.8px', color: '#475569', lineHeight: 1.4 }}>
                 {shipParty.address ? <>{shipParty.address}<br /></> : <>Same as Billing Address<br /></>}
-                <strong>GSTIN / Tax ID:</strong> <span style={{ fontFamily: 'monospace', fontWeight: 700 }}>{shipParty.taxId || 'Unregistered'}</span>
-                {shipParty.state ? <><br /><strong>State:</strong> {shipParty.state}</> : null}
+                <strong>GSTIN/UIN:</strong> <span style={{ fontFamily: 'monospace', fontWeight: 700 }}>{shipParty.taxId || 'Unregistered'}</span>
+                {shipParty.panNo && <><br /><strong>PAN/IT No:</strong> <span style={{ fontFamily: 'monospace' }}>{shipParty.panNo}</span></>}
+                {shipParty.state && <><br /><strong>State:</strong> {shipParty.state}</>}
+                {shipParty.contactPerson && <><br /><strong>Contact Person:</strong> {shipParty.contactPerson}</>}
+                {shipParty.phone && <><br /><strong>Contact:</strong> {shipParty.phone}</>}
+                {shipParty.email && <><br /><strong>Email:</strong> {shipParty.email}</>}
               </p>
             </div>
-            <div style={{ padding: '8px 12px', background: '#f8fafc', borderRadius: '6px', border: '1px solid #e2e8f0', textAlign: 'right', display: 'flex', flexDirection: 'column', justifyContent: 'center', alignItems: 'flex-end' }}>
+            <div style={{ padding: '8px 11px', background: '#f8fafc', borderRadius: '6px', border: '1px solid #e2e8f0', textAlign: 'right', display: 'flex', flexDirection: 'column', justifyContent: 'center', alignItems: 'flex-end' }}>
               <span style={{ display: 'inline-block', background: isProforma ? '#fef3c7' : '#e0f2fe', color: isProforma ? '#b45309' : '#0369a1', padding: '4px 10px', borderRadius: '4px', fontWeight: 800, fontSize: '11.5px', marginBottom: '4px' }}>
                 {badgeTitle}
               </span>
               {!isProforma && (
-                <div style={{ fontSize: '10px', color: '#334155', fontWeight: 600, fontStyle: 'italic', marginBottom: '4px' }}>
-                  (Original for Recipient)
+                <div style={{ fontSize: '9.8px', color: '#334155', fontWeight: 600, fontStyle: 'italic', marginBottom: '4px' }}>
+                  ({copyLabel})
                 </div>
               )}
-              <p style={{ margin: 0, fontSize: '10.5px', color: '#334155', lineHeight: 1.45 }}>
-                <strong>{isProforma ? 'Proforma No:' : 'Invoice No:'}</strong> {invoiceNumber}<br />
-                <strong>Date:</strong> {printDate(invoiceDate, locale)}
-                {dueDate && <><br /><strong>Due Date:</strong> {printDate(dueDate, locale)}</>}
-                {transportRef && <><br /><strong>Dispatch / LR:</strong> <span style={{ fontFamily: 'monospace' }}>{transportRef}</span></>}
+              <p style={{ margin: 0, fontSize: '10px', color: '#334155', lineHeight: 1.48 }}>
+                <strong>{isProforma ? 'Proforma No:' : 'Invoice No:'}</strong> <span style={{ whiteSpace: 'nowrap' }}>{invoiceNumber}</span><br />
+                <strong>Date:</strong> <span style={{ whiteSpace: 'nowrap' }}>{printDate(invoiceDate, locale)}</span>
+                {dueDate && <><br /><strong>Due Date:</strong> <span style={{ whiteSpace: 'nowrap' }}>{printDate(dueDate, locale)}</span></>}
+                {transportRef && (
+                  <>
+                    <br /><strong>Dispatch / LR:</strong><br />
+                    <span style={{ fontFamily: 'monospace', fontSize: '9.4px', fontWeight: 700, whiteSpace: 'nowrap', display: 'inline-block' }}>
+                      {transportRef}
+                    </span>
+                  </>
+                )}
               </p>
             </div>
           </div>
@@ -1071,6 +1149,7 @@ export function SalesInvoicePrint({
           </div>
         </div>
       </article>
+      ))}
     </section>
   );
 }

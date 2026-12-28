@@ -631,6 +631,36 @@ def company_detail(request, company_id):
                 comp.features = merged
                 update_fields.append("features")
                 features_changed = True
+            profile_keys = (
+                ("address", 320, False),
+                ("factory_address", 320, False),
+                ("phone", 60, False),
+                ("email", 120, False),
+                ("gstin", 24, True),
+                ("pan", 16, True),
+                ("state", 80, False),
+                ("msme_no", 60, True),
+                ("cin_no", 40, True),
+            )
+            profile_changed = False
+            for key, max_len, upper in profile_keys:
+                if key in payload:
+                    val = str(payload.get(key) or "").strip()
+                    if upper:
+                        val = val.upper()
+                    setattr(comp, key, val[:max_len])
+                    update_fields.append(key)
+                    profile_changed = True
+            if "logo_data_url" in payload:
+                raw_logo = str(payload.get("logo_data_url") or "").strip()
+                if raw_logo:
+                    if not raw_logo.startswith(("data:image/png;base64,", "data:image/jpeg;base64,", "data:image/jpg;base64,", "data:image/webp;base64,")):
+                        return _error(ValidationError("Logo must be a PNG, JPG, or WebP image."))
+                    if len(raw_logo) > 450_000:
+                        return _error(ValidationError("Logo image is too large (max ~300 KB)."))
+                comp.logo_data_url = raw_logo
+                update_fields.append("logo_data_url")
+                profile_changed = True
             if update_fields:
                 comp.save(update_fields=update_fields)
             if bank_changed:
@@ -645,6 +675,12 @@ def company_detail(request, company_id):
                     entity_type="Company", entity_id=str(comp.id),
                     details=comp.features,
                 )
+            if profile_changed:
+                AuditLog.objects.create(
+                    company=comp, actor=request.user, action="COMPANY_PROFILE_UPDATED",
+                    entity_type="Company", entity_id=str(comp.id),
+                    details={"gstin": comp.gstin, "pan": comp.pan, "has_logo": bool(comp.logo_data_url)},
+                )
             return JsonResponse({
                 "bank_name": comp.bank_name,
                 "bank_branch": comp.bank_branch,
@@ -652,6 +688,16 @@ def company_detail(request, company_id):
                 "bank_account_no": comp.bank_account_no,
                 "bank_ifsc": comp.bank_ifsc,
                 "upi_id": comp.upi_id,
+                "address": comp.address,
+                "factory_address": comp.factory_address,
+                "phone": comp.phone,
+                "email": comp.email,
+                "gstin": comp.gstin,
+                "pan": comp.pan,
+                "state": comp.state,
+                "msme_no": comp.msme_no,
+                "cin_no": comp.cin_no,
+                "logo_data_url": comp.logo_data_url,
                 "features": _normalize_company_features(comp.features),
             })
         if membership.role == Membership.Role.STAFF:
@@ -699,6 +745,16 @@ def company_detail(request, company_id):
             "id": membership.company_id, "code": membership.company.code, "name": membership.company.name,
             "currency": membership.company.currency, "tax_regime": membership.company.tax_regime,
             "fy_start_month": membership.company.fy_start_month,
+            "address": membership.company.address,
+            "factory_address": membership.company.factory_address,
+            "phone": membership.company.phone,
+            "email": membership.company.email,
+            "gstin": membership.company.gstin,
+            "pan": membership.company.pan,
+            "state": membership.company.state,
+            "msme_no": membership.company.msme_no,
+            "cin_no": membership.company.cin_no,
+            "logo_data_url": membership.company.logo_data_url,
             "features": _normalize_company_features(membership.company.features),
             "bank_name": invoice_bank.name if use_acc_bank else membership.company.bank_name,
             "bank_branch": invoice_bank.bank_branch if use_acc_bank else membership.company.bank_branch,
@@ -2647,7 +2703,10 @@ def company_restore(request, company_id):
                 company.fy_start_month = company_data["fy_start_month"]
                 company.approval_limits = company_data.get("approval_limits", company.approval_limits)
                 company.features = _normalize_company_features(company_data.get("features", company.features))
-                for bank_field in ("bank_name", "bank_branch", "bank_account_name", "bank_account_no", "bank_ifsc", "upi_id"):
+                for bank_field in (
+                    "bank_name", "bank_branch", "bank_account_name", "bank_account_no", "bank_ifsc", "upi_id",
+                    "address", "factory_address", "phone", "email", "gstin", "pan", "state", "msme_no", "cin_no", "logo_data_url",
+                ):
                     if bank_field in company_data:
                         setattr(company, bank_field, company_data[bank_field] or "")
                 company.save()
@@ -3354,6 +3413,9 @@ def _serialize_party(party, outstanding=Decimal("0.00")):
         "city": party.city,
         "postal_code": party.postal_code,
         "address": party.address,
+        "pan_no": party.pan_no,
+        "state": party.state,
+        "contact_person": party.contact_person,
         "outstanding_balance": str(outstanding.quantize(Decimal("0.01"))),
     }
 
@@ -3385,6 +3447,9 @@ def _parse_party_fields(payload, existing=None):
         "city": str(payload.get("city", existing.city if existing else "")).strip(),
         "postal_code": str(payload.get("postal_code", existing.postal_code if existing else "")).strip(),
         "address": str(payload.get("address", existing.address if existing else "")).strip(),
+        "pan_no": str(payload.get("pan_no", existing.pan_no if existing else "")).strip().upper()[:16],
+        "state": str(payload.get("state", existing.state if existing else "")).strip()[:80],
+        "contact_person": str(payload.get("contact_person", existing.contact_person if existing else "")).strip()[:120],
     }
 
 

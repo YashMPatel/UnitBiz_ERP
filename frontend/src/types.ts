@@ -64,6 +64,16 @@ export interface LotPieceRecord {
 
 export interface CompanyDetails extends Company {
   fy_start_month: number;
+  logo_data_url?: string;
+  address?: string;
+  factory_address?: string;
+  phone?: string;
+  email?: string;
+  gstin?: string;
+  pan?: string;
+  state?: string;
+  msme_no?: string;
+  cin_no?: string;
   features?: CompanyFeatures;
   bank_name?: string;
   bank_branch?: string;
@@ -99,6 +109,9 @@ export interface PartyRecord {
   city?: string;
   postal_code?: string;
   address?: string;
+  pan_no?: string;
+  state?: string;
+  contact_person?: string;
   outstanding_balance?: string;
 }
 

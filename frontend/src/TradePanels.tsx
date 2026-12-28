@@ -10,6 +10,7 @@ import {
 import {
   LOT_CATEGORY_OPTIONS, PACK_TYPE_OPTIONS, QC_STATUS_OPTIONS, WORK_TYPE_OPTIONS,
 } from './StickerPrinterModal';
+import { SalesPurchaseChart } from './SalesPurchaseChart';
 import type { CompanyDetails, InventoryLotRecord, LotPieceRecord } from './types';
 
 const newIdemKey = () => (typeof crypto !== 'undefined' && crypto.randomUUID
@@ -53,7 +54,8 @@ const exportCsv = (rows: Record<string, string | number>[], filename: string) =>
 
 type Party = {
   id: number; party_type: string; name: string; email: string; phone: string;
-  tax_id: string; gst_category?: string; city?: string;
+  tax_id: string; gst_category?: string; city?: string; address?: string;
+  pan_no?: string; state?: string; contact_person?: string;
 };
 type Item = {
   id: number; sku: string; name: string; category?: string;
@@ -354,6 +356,7 @@ export function SellingPanel(props: PanelProps) {
   const [items, setItems] = useState<Item[]>([]);
   const [lots, setLots] = useState<Lot[]>([]);
   const [vouchers, setVouchers] = useState<VoucherRow[]>([]);
+  const [chartVouchers, setChartVouchers] = useState<VoucherRow[]>([]);
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState<'ALL' | 'POSTED' | 'DRAFT' | 'PROFORMA'>('ALL');
   const [showModal, setShowModal] = useState(false);
@@ -453,6 +456,7 @@ export function SellingPanel(props: PanelProps) {
     setCustomers(partyRows);
     setItems(itemRows);
     setLots(lotRows);
+    setChartVouchers(vRows);
     setVouchers(vRows.filter((v) => v.type === 'SAL' && !v.number.includes('-SAL-')));
   };
 
@@ -657,6 +661,7 @@ export function SellingPanel(props: PanelProps) {
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
+      <SalesPurchaseChart vouchers={chartVouchers} currency={props.company.currency} />
       <section className="panel">
         <div className="panel-heading">
           <div>
@@ -1287,12 +1292,16 @@ export function SellingPanel(props: PanelProps) {
             }}
             company={{
               name: props.company.name,
-              address: (props.company as any).address || 'Plot 42, GIDC Industrial Estate, Odhav, Ahmedabad, Gujarat - 382415',
-              taxId: (props.company as any).gstin || (props.company as any).tax_id || '24AABCU9603R1ZM',
-              registrationId: (props.company as any).pan || 'AABCU9603R',
-              state: (props.company as any).state || (props.company.country === 'IN' ? 'Gujarat (24)' : props.company.country),
-              phone: (props.company as any).phone || '+91 79 2287 4410',
-              email: (props.company as any).email || 'accounts@unitbiz.in',
+              logoDataUrl: props.company.logo_data_url || '',
+              address: props.company.address || 'Plot 101, Demo Industrial Park, Ahmedabad, Gujarat - 382415',
+              factoryAddress: props.company.factory_address || '',
+              taxId: props.company.gstin || '24AAACD0000A1Z5',
+              registrationId: props.company.pan || 'AAACD0000A',
+              state: props.company.state || (props.company.country === 'IN' ? 'Gujarat, Code : 24' : props.company.country),
+              phone: props.company.phone || '+91 90000 00001',
+              email: props.company.email || 'billing@demoerp.example',
+              msmeNo: props.company.msme_no || '',
+              cinNo: props.company.cin_no || '',
               bankName: props.company.bank_name,
               bankBranch: props.company.bank_branch,
               bankAccountName: props.company.bank_account_name,
@@ -1302,7 +1311,16 @@ export function SellingPanel(props: PanelProps) {
             }}
             customer={(() => {
               const pObj = customers.find((c) => c.id === printVoucher.party_id || c.name === printVoucher.party);
-              return { name: printVoucher.party || 'Customer', taxId: printVoucher.party_tax_id || pObj?.tax_id, address: (pObj as any)?.address, state: (pObj as any)?.state };
+              return {
+                name: printVoucher.party || 'Customer',
+                taxId: printVoucher.party_tax_id || pObj?.tax_id,
+                address: pObj?.address,
+                state: pObj?.state,
+                panNo: pObj?.pan_no,
+                contactPerson: pObj?.contact_person,
+                phone: pObj?.phone,
+                email: pObj?.email,
+              };
             })()}
             invoiceNumber={printVoucher.number}
             invoiceDate={printVoucher.date}

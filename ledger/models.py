@@ -55,6 +55,17 @@ class Company(models.Model):
     bank_account_no = models.CharField(max_length=60, blank=True, default="")
     bank_ifsc = models.CharField(max_length=24, blank=True, default="")
     upi_id = models.CharField(max_length=120, blank=True, default="")
+    # Optional Seller Profile & Invoice Branding
+    logo_data_url = models.TextField(blank=True, default="")
+    address = models.CharField(max_length=320, blank=True, default="")
+    factory_address = models.CharField(max_length=320, blank=True, default="")
+    phone = models.CharField(max_length=60, blank=True, default="")
+    email = models.CharField(max_length=120, blank=True, default="")
+    gstin = models.CharField(max_length=24, blank=True, default="")
+    pan = models.CharField(max_length=16, blank=True, default="")
+    state = models.CharField(max_length=80, blank=True, default="")
+    msme_no = models.CharField(max_length=60, blank=True, default="")
+    cin_no = models.CharField(max_length=40, blank=True, default="")
     created_at = models.DateTimeField(auto_now_add=True)
 
     def __str__(self):
@@ -165,6 +176,9 @@ class Party(models.Model):
     city = models.CharField(max_length=100, blank=True)
     postal_code = models.CharField(max_length=24, blank=True)
     address = models.CharField(max_length=300, blank=True)
+    pan_no = models.CharField(max_length=16, blank=True, default="")
+    state = models.CharField(max_length=80, blank=True, default="")
+    contact_person = models.CharField(max_length=120, blank=True, default="")
     active = models.BooleanField(default=True)
     created_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)

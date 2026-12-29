@@ -11,7 +11,7 @@ import { InstallShareModal } from './InstallShareModal';
 import { UserGuideModal } from './UserGuideModal';
 import { request, requestBlob } from './api';
 import {
-  CompanyFeaturesPanel, CompanyGovernancePanel, DirectoryPanel, InventoryPanel, LedgerPanel,
+  CompanyFeaturesPanel, CompanyGovernancePanel, CompanyProfilePanel, DirectoryPanel, InventoryPanel, LedgerPanel,
   ReportPanel, UserAccessPanel as OperationsUserAccessPanel,
 } from './OperationsPanels';
 import {
@@ -1171,7 +1171,7 @@ function SettingsCapitalMergedWorkspace(props: {
   onRefresh: () => Promise<void>;
   refreshTrigger: number;
 }) {
-  const [tab, setTab] = useState<'capital' | 'settings' | 'features'>('capital');
+  const [tab, setTab] = useState<'capital' | 'settings' | 'profile' | 'features'>('capital');
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
       <div style={{ display: 'flex', gap: '10px', flexWrap: 'wrap' }}>
@@ -1191,6 +1191,13 @@ function SettingsCapitalMergedWorkspace(props: {
         </button>
         <button
           type="button"
+          className={tab === 'profile' ? 'button primary' : 'button secondary'}
+          onClick={() => setTab('profile')}
+        >
+          Company Profile
+        </button>
+        <button
+          type="button"
           className={tab === 'features' ? 'button primary' : 'button secondary'}
           onClick={() => setTab('features')}
         >
@@ -1202,6 +1209,12 @@ function SettingsCapitalMergedWorkspace(props: {
           company={props.company}
           onMessage={props.onMessage}
           refreshTrigger={props.refreshTrigger}
+          onRefreshCompany={props.onRefresh}
+        />
+      ) : tab === 'profile' ? (
+        <CompanyProfilePanel
+          company={props.company}
+          onMessage={props.onMessage}
           onRefreshCompany={props.onRefresh}
         />
       ) : tab === 'features' ? (

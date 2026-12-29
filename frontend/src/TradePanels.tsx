@@ -11,7 +11,7 @@ import {
   LOT_CATEGORY_OPTIONS, PACK_TYPE_OPTIONS, QC_STATUS_OPTIONS, WORK_TYPE_OPTIONS,
 } from './StickerPrinterModal';
 import { SalesPurchaseChart } from './SalesPurchaseChart';
-import type { CompanyDetails, InventoryLotRecord, LotPieceRecord } from './types';
+import type { CompanyDetails, InventoryLotRecord, LotPieceRecord, PartyPrintPrefs } from './types';
 
 const newIdemKey = () => (typeof crypto !== 'undefined' && crypto.randomUUID
   ? crypto.randomUUID()
@@ -54,8 +54,9 @@ const exportCsv = (rows: Record<string, string | number>[], filename: string) =>
 
 type Party = {
   id: number; party_type: string; name: string; email: string; phone: string;
-  tax_id: string; gst_category?: string; city?: string; address?: string;
+  tax_id: string; gst_category?: string; city?: string; postal_code?: string; address?: string;
   pan_no?: string; state?: string; contact_person?: string;
+  print_prefs?: PartyPrintPrefs;
 };
 type Item = {
   id: number; sku: string; name: string; category?: string;
@@ -1418,6 +1419,7 @@ export function SellingPanel(props: PanelProps) {
               taxId: String((printVoucher.metadata as any)?.ship_to_tax_id || ''),
               state: String((printVoucher.metadata as any)?.ship_to_state || ''),
             }}
+            displayPrefs={props.company.features}
             company={{
               name: props.company.name,
               logoDataUrl: props.company.logo_data_url || '',
@@ -1439,15 +1441,22 @@ export function SellingPanel(props: PanelProps) {
             }}
             customer={(() => {
               const pObj = customers.find((c) => c.id === printVoucher.party_id || c.name === printVoucher.party);
+              const addrParts = [pObj?.address, pObj?.city, pObj?.postal_code]
+                .map((x) => String(x || '').trim())
+                .filter(Boolean);
+              const fullAddr = addrParts.length > 0
+                ? [pObj?.address, [pObj?.city, pObj?.postal_code].filter(Boolean).join(' - ')].filter(Boolean).join(', ')
+                : '';
               return {
                 name: printVoucher.party || 'Customer',
                 taxId: printVoucher.party_tax_id || pObj?.tax_id,
-                address: pObj?.address,
+                address: fullAddr || pObj?.address,
                 state: pObj?.state,
                 panNo: pObj?.pan_no,
                 contactPerson: pObj?.contact_person,
                 phone: pObj?.phone,
                 email: pObj?.email,
+                printPrefs: pObj?.print_prefs,
               };
             })()}
             invoiceNumber={printVoucher.number}

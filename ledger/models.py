@@ -21,6 +21,25 @@ def default_company_features():
         "sub_lot_pieces": False,
         "a4_stickers": True,
         "default_stickers_per_page": 6,
+        # Invoice display & style preferences
+        "invoice_style": "classic",
+        "inv_show_logo": True,
+        "inv_show_phone_email": True,
+        "inv_show_factory_address": False,
+        "inv_show_pan": False,
+        "inv_show_msme": False,
+        "inv_show_cin": False,
+        "inv_show_bank_qr": True,
+        "inv_show_hsn_summary": True,
+    }
+
+
+def default_party_print_prefs():
+    return {
+        "show_phone": True,
+        "show_email": False,
+        "show_pan": False,
+        "show_contact_person": False,
     }
 
 
@@ -179,6 +198,7 @@ class Party(models.Model):
     pan_no = models.CharField(max_length=16, blank=True, default="")
     state = models.CharField(max_length=80, blank=True, default="")
     contact_person = models.CharField(max_length=120, blank=True, default="")
+    print_prefs = models.JSONField(default=default_party_print_prefs, blank=True)
     active = models.BooleanField(default=True)
     created_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)

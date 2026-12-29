@@ -20,6 +20,22 @@ export interface CompanyFeatures {
   sub_lot_pieces: boolean;
   a4_stickers: boolean;
   default_stickers_per_page: 6 | 8 | 10 | 12 | 14 | 15 | 16 | 18;
+  invoice_style?: 'classic' | 'modern';
+  inv_show_logo?: boolean;
+  inv_show_phone_email?: boolean;
+  inv_show_factory_address?: boolean;
+  inv_show_pan?: boolean;
+  inv_show_msme?: boolean;
+  inv_show_cin?: boolean;
+  inv_show_bank_qr?: boolean;
+  inv_show_hsn_summary?: boolean;
+}
+
+export interface PartyPrintPrefs {
+  show_phone: boolean;
+  show_email: boolean;
+  show_pan: boolean;
+  show_contact_person: boolean;
 }
 
 export interface InventoryLotRecord {
@@ -112,6 +128,7 @@ export interface PartyRecord {
   pan_no?: string;
   state?: string;
   contact_person?: string;
+  print_prefs?: PartyPrintPrefs;
   outstanding_balance?: string;
 }
 

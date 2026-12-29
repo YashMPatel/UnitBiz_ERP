@@ -154,6 +154,12 @@ export function DirectoryPanel({ title, company, module, onMessage }: {
     pan_no: '',
     state: '',
     contact_person: '',
+    print_prefs: {
+      show_phone: true,
+      show_email: false,
+      show_pan: false,
+      show_contact_person: false,
+    },
   });
   const [parties, setParties] = useState<Party[]>([]);
   const [search, setSearch] = useState('');
@@ -193,6 +199,12 @@ export function DirectoryPanel({ title, company, module, onMessage }: {
       pan_no: party.pan_no || '',
       state: party.state || '',
       contact_person: party.contact_person || '',
+      print_prefs: {
+        show_phone: party.print_prefs?.show_phone ?? true,
+        show_email: party.print_prefs?.show_email ?? false,
+        show_pan: party.print_prefs?.show_pan ?? false,
+        show_contact_person: party.print_prefs?.show_contact_person ?? false,
+      },
     });
     setShowModal(true);
   };
@@ -399,6 +411,31 @@ export function DirectoryPanel({ title, company, module, onMessage }: {
                 Address
                 <input value={form.address} onChange={(event) => setForm({ ...form, address: event.target.value })} placeholder="Street, industrial estate, landmark" />
               </label>
+              {isCustomer && (
+                <div className="form-wide" style={{ padding: '10px 12px', border: '1px solid #cbd5e1', borderRadius: '8px', background: '#f8fafc' }}>
+                  <div style={{ fontSize: '12px', fontWeight: 700, color: '#0f172a', marginBottom: '6px' }}>
+                    Show on Invoice (Tick to display — unticked stays hidden to avoid duplicates)
+                  </div>
+                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: '14px', fontSize: '12px' }}>
+                    <label style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', margin: 0, cursor: 'pointer' }}>
+                      <input type="checkbox" checked={form.print_prefs.show_phone} onChange={(e) => setForm({ ...form, print_prefs: { ...form.print_prefs, show_phone: e.target.checked } })} />
+                      Phone
+                    </label>
+                    <label style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', margin: 0, cursor: 'pointer' }}>
+                      <input type="checkbox" checked={form.print_prefs.show_email} onChange={(e) => setForm({ ...form, print_prefs: { ...form.print_prefs, show_email: e.target.checked } })} />
+                      Email
+                    </label>
+                    <label style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', margin: 0, cursor: 'pointer' }}>
+                      <input type="checkbox" checked={form.print_prefs.show_pan} onChange={(e) => setForm({ ...form, print_prefs: { ...form.print_prefs, show_pan: e.target.checked } })} />
+                      PAN (inside GSTIN)
+                    </label>
+                    <label style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', margin: 0, cursor: 'pointer' }}>
+                      <input type="checkbox" checked={form.print_prefs.show_contact_person} onChange={(e) => setForm({ ...form, print_prefs: { ...form.print_prefs, show_contact_person: e.target.checked } })} />
+                      Contact Person
+                    </label>
+                  </div>
+                </div>
+              )}
               <div className="dialog-actions form-wide">
                 <button type="button" className="button secondary" onClick={() => setShowModal(false)}>Cancel</button>
                 <button type="submit" className="button primary" disabled={busy}>
@@ -4009,6 +4046,201 @@ type BankAccountRow = {
   balance: string;
 };
 
+export function CompanyProfilePanel({
+  company,
+  onMessage,
+  onRefreshCompany,
+}: {
+  company: CompanyDetails;
+  onMessage: (value: string) => void;
+  onRefreshCompany?: () => Promise<void>;
+}) {
+  const canConfigure = ['ADMIN', 'OWNER'].includes(company.role || '');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const [profileForm, setProfileForm] = useState({
+    address: company.address || '',
+    factory_address: company.factory_address || '',
+    phone: company.phone || '',
+    email: company.email || '',
+    gstin: company.gstin || '',
+    pan: company.pan || '',
+    state: company.state || '',
+    msme_no: company.msme_no || '',
+    cin_no: company.cin_no || '',
+    logo_data_url: company.logo_data_url || '',
+  });
+  const [invPrefs, setInvPrefs] = useState({
+    invoice_style: (company.features?.invoice_style || 'classic') as 'classic' | 'modern',
+    inv_show_logo: company.features?.inv_show_logo ?? true,
+    inv_show_phone_email: company.features?.inv_show_phone_email ?? true,
+    inv_show_factory_address: company.features?.inv_show_factory_address ?? false,
+    inv_show_pan: company.features?.inv_show_pan ?? false,
+    inv_show_msme: company.features?.inv_show_msme ?? false,
+    inv_show_cin: company.features?.inv_show_cin ?? false,
+    inv_show_bank_qr: company.features?.inv_show_bank_qr ?? true,
+    inv_show_hsn_summary: company.features?.inv_show_hsn_summary ?? true,
+  });
+  useEffect(() => {
+    setProfileForm({
+      address: company.address || '',
+      factory_address: company.factory_address || '',
+      phone: company.phone || '',
+      email: company.email || '',
+      gstin: company.gstin || '',
+      pan: company.pan || '',
+      state: company.state || '',
+      msme_no: company.msme_no || '',
+      cin_no: company.cin_no || '',
+      logo_data_url: company.logo_data_url || '',
+    });
+    setInvPrefs({
+      invoice_style: (company.features?.invoice_style || 'classic') as 'classic' | 'modern',
+      inv_show_logo: company.features?.inv_show_logo ?? true,
+      inv_show_phone_email: company.features?.inv_show_phone_email ?? true,
+      inv_show_factory_address: company.features?.inv_show_factory_address ?? false,
+      inv_show_pan: company.features?.inv_show_pan ?? false,
+      inv_show_msme: company.features?.inv_show_msme ?? false,
+      inv_show_cin: company.features?.inv_show_cin ?? false,
+      inv_show_bank_qr: company.features?.inv_show_bank_qr ?? true,
+      inv_show_hsn_summary: company.features?.inv_show_hsn_summary ?? true,
+    });
+  }, [company.id, company.address, company.factory_address, company.phone, company.email, company.gstin, company.pan, company.state, company.msme_no, company.cin_no, company.logo_data_url, company.features]);
+  const handleLogoFile = (file?: File | null) => {
+    if (!file) return;
+    if (file.size > 300 * 1024) {
+      setError('Logo image must be smaller than 300 KB (PNG, JPG, or WebP).');
+      return;
+    }
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (typeof reader.result === 'string') {
+        setProfileForm((prev) => ({ ...prev, logo_data_url: reader.result as string }));
+      }
+    };
+    reader.readAsDataURL(file);
+  };
+  const saveCompanyProfile = async (event: FormEvent) => {
+    event.preventDefault();
+    setBusy(true);
+    setError('');
+    try {
+      await request(`/companies/${company.id}/`, {
+        method: 'PATCH',
+        body: JSON.stringify({ ...profileForm, features: invPrefs }),
+      });
+      if (onRefreshCompany) await onRefreshCompany();
+      onMessage('Company profile, logo & invoice display settings saved.');
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : 'Could not save company profile.');
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <section className="panel">
+      <div className="panel-heading">
+        <div>
+          <h3>Company Profile, Logo &amp; Invoice Display Options</h3>
+          <p>Tick only the fields you want printed on Tax Invoices &amp; Proforma Invoices — unticked items stay hidden.</p>
+        </div>
+        <span className="draft-badge">PROFILE</span>
+      </div>
+      {error && <div className="error-box">{error}</div>}
+      <form className="form-grid" onSubmit={(e) => void saveCompanyProfile(e)}>
+        <div className="form-wide" style={{ display: 'flex', alignItems: 'center', gap: '14px', flexWrap: 'wrap', padding: '10px', border: '1px solid #cbd5e1', borderRadius: '8px', background: '#f8fafc' }}>
+          <div style={{ width: '64px', height: '64px', borderRadius: '8px', border: '1px solid #cbd5e1', background: '#fff', display: 'flex', alignItems: 'center', justifyContent: 'center', overflow: 'hidden', flexShrink: 0 }}>
+            {profileForm.logo_data_url ? (
+              <img src={profileForm.logo_data_url} alt="Company Logo" style={{ width: '100%', height: '100%', objectFit: 'contain' }} />
+            ) : company.name.toLowerCase().includes('unitbiz') ? (
+              <img src={`${import.meta.env.BASE_URL}unitbiz-logo.svg`} alt="UnitBiz Logo" style={{ width: '100%', height: '100%', objectFit: 'contain' }} />
+            ) : (
+              <span style={{ fontWeight: 900, fontSize: '20px', color: '#0284c7' }}>
+                {(company.name || 'UB').split(' ').map((w) => w[0]).join('').slice(0, 2).toUpperCase()}
+              </span>
+            )}
+          </div>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
+            <strong style={{ fontSize: '12.5px' }}>Company Logo (PNG / JPG / WebP · max 300 KB)</strong>
+            <div style={{ display: 'flex', gap: '8px', alignItems: 'center', flexWrap: 'wrap' }}>
+              <input
+                type="file"
+                accept="image/png,image/jpeg,image/webp"
+                disabled={!canConfigure}
+                onChange={(e) => handleLogoFile(e.target.files?.[0])}
+                style={{ fontSize: '12px' }}
+              />
+              {canConfigure && profileForm.logo_data_url && (
+                <button type="button" className="button secondary small-button" onClick={() => setProfileForm({ ...profileForm, logo_data_url: '' })}>
+                  Remove Logo
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
+        <label className="form-wide">Registered / Shipping Address<input disabled={!canConfigure} value={profileForm.address} onChange={(e) => setProfileForm({ ...profileForm, address: e.target.value })} placeholder="e.g. Plot 101, Demo Industrial Park, Ahmedabad, Gujarat - 382415" /></label>
+        <label className="form-wide">Factory / Branch Address (Optional)<input disabled={!canConfigure} value={profileForm.factory_address} onChange={(e) => setProfileForm({ ...profileForm, factory_address: e.target.value })} placeholder="e.g. Unit 2, Demo GIDC Road, Ahmedabad - 382418" /></label>
+        <label>Contact Phone<input disabled={!canConfigure} value={profileForm.phone} onChange={(e) => setProfileForm({ ...profileForm, phone: e.target.value })} placeholder="e.g. +91 90000 00001" /></label>
+        <label>Email<input type="email" disabled={!canConfigure} value={profileForm.email} onChange={(e) => setProfileForm({ ...profileForm, email: e.target.value })} placeholder="e.g. billing@demoerp.example" /></label>
+        <label>GSTIN / UIN<input disabled={!canConfigure} value={profileForm.gstin} onChange={(e) => setProfileForm({ ...profileForm, gstin: e.target.value.toUpperCase() })} placeholder="e.g. 24AAACD0000A1Z5" /></label>
+        <label>PAN<input disabled={!canConfigure} value={profileForm.pan} onChange={(e) => setProfileForm({ ...profileForm, pan: e.target.value.toUpperCase() })} placeholder="e.g. AAACD0000A" /></label>
+        <label>State &amp; Code<input disabled={!canConfigure} value={profileForm.state} onChange={(e) => setProfileForm({ ...profileForm, state: e.target.value })} placeholder="e.g. Gujarat, Code : 24" /></label>
+        <label>MSME / Udyam No. (Optional)<input disabled={!canConfigure} value={profileForm.msme_no} onChange={(e) => setProfileForm({ ...profileForm, msme_no: e.target.value.toUpperCase() })} placeholder="e.g. UDYAM-GJ-00-0000000 (MICRO)" /></label>
+        <label>CIN / LLP No. (Optional)<input disabled={!canConfigure} value={profileForm.cin_no} onChange={(e) => setProfileForm({ ...profileForm, cin_no: e.target.value.toUpperCase() })} placeholder="e.g. DEMO-0001" /></label>
+
+        <div className="form-wide" style={{ padding: '12px', border: '1px solid #cbd5e1', borderRadius: '8px', background: '#f8fafc', display: 'flex', flexDirection: 'column', gap: '10px' }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '10px' }}>
+            <div>
+              <strong style={{ fontSize: '13px', color: '#0f172a' }}>Invoice Style &amp; Visible Fields (Tick to Show)</strong>
+              <div className="muted" style={{ fontSize: '11.5px' }}>Keep only what you need on printed invoices for a clean, professional layout.</div>
+            </div>
+            <label style={{ display: 'inline-flex', alignItems: 'center', gap: '8px', margin: 0, fontSize: '12px', fontWeight: 700 }}>
+              Invoice Style:
+              <select
+                disabled={!canConfigure}
+                value={invPrefs.invoice_style}
+                onChange={(e) => setInvPrefs({ ...invPrefs, invoice_style: e.target.value as 'classic' | 'modern' })}
+                style={{ width: 'auto', minWidth: '185px' }}
+              >
+                <option value="classic">Classic GST Grid (Tally Style)</option>
+                <option value="modern">Modern Blue Card Style</option>
+              </select>
+            </label>
+          </div>
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(210px, 1fr))', gap: '8px', fontSize: '12px' }}>
+            {([
+              ['inv_show_logo', 'Show Company Logo'],
+              ['inv_show_phone_email', 'Show Phone & Email'],
+              ['inv_show_factory_address', 'Show Factory Address'],
+              ['inv_show_pan', 'Show PAN (inside GSTIN)'],
+              ['inv_show_msme', 'Show MSME / Udyam No.'],
+              ['inv_show_cin', 'Show CIN / LLP No.'],
+              ['inv_show_bank_qr', 'Show Bank Details & UPI QR'],
+              ['inv_show_hsn_summary', 'Show HSN/SAC Summary Table'],
+            ] as const).map(([key, label]) => (
+              <label key={key} style={{ display: 'flex', alignItems: 'center', gap: '8px', padding: '7px 10px', border: '1px solid #e2e8f0', borderRadius: '6px', background: '#fff', margin: 0, cursor: 'pointer' }}>
+                <input
+                  type="checkbox"
+                  disabled={!canConfigure}
+                  checked={invPrefs[key]}
+                  onChange={(e) => setInvPrefs({ ...invPrefs, [key]: e.target.checked })}
+                />
+                <span>{label}</span>
+              </label>
+            ))}
+          </div>
+        </div>
+
+        {canConfigure && (
+          <div className="form-actions form-wide">
+            <button type="submit" className="button primary" disabled={busy}>{busy ? 'Saving…' : 'Save Company Profile & Invoice Settings'}</button>
+          </div>
+        )}
+      </form>
+    </section>
+  );
+}
+
 export function CompanyFeaturesPanel({
   company,
   onMessage,
@@ -4054,122 +4286,7 @@ export function CompanyFeaturesPanel({
       setBusy(false);
     }
   };
-  const [profileForm, setProfileForm] = useState({
-    address: company.address || '',
-    factory_address: company.factory_address || '',
-    phone: company.phone || '',
-    email: company.email || '',
-    gstin: company.gstin || '',
-    pan: company.pan || '',
-    state: company.state || '',
-    msme_no: company.msme_no || '',
-    cin_no: company.cin_no || '',
-    logo_data_url: company.logo_data_url || '',
-  });
-  useEffect(() => {
-    setProfileForm({
-      address: company.address || '',
-      factory_address: company.factory_address || '',
-      phone: company.phone || '',
-      email: company.email || '',
-      gstin: company.gstin || '',
-      pan: company.pan || '',
-      state: company.state || '',
-      msme_no: company.msme_no || '',
-      cin_no: company.cin_no || '',
-      logo_data_url: company.logo_data_url || '',
-    });
-  }, [company.id, company.address, company.factory_address, company.phone, company.email, company.gstin, company.pan, company.state, company.msme_no, company.cin_no, company.logo_data_url]);
-  const handleLogoFile = (file?: File | null) => {
-    if (!file) return;
-    if (file.size > 300 * 1024) {
-      setError('Logo image must be smaller than 300 KB (PNG, JPG, or WebP).');
-      return;
-    }
-    const reader = new FileReader();
-    reader.onload = () => {
-      if (typeof reader.result === 'string') {
-        setProfileForm((prev) => ({ ...prev, logo_data_url: reader.result as string }));
-      }
-    };
-    reader.readAsDataURL(file);
-  };
-  const saveCompanyProfile = async (event: FormEvent) => {
-    event.preventDefault();
-    setBusy(true);
-    setError('');
-    try {
-      await request(`/companies/${company.id}/`, {
-        method: 'PATCH',
-        body: JSON.stringify(profileForm),
-      });
-      if (onRefreshCompany) await onRefreshCompany();
-      onMessage('Company logo & seller invoice profile saved.');
-    } catch (reason) {
-      setError(reason instanceof Error ? reason.message : 'Could not save company profile.');
-    } finally {
-      setBusy(false);
-    }
-  };
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
-    <section className="panel">
-      <div className="panel-heading">
-        <div>
-          <h3>Company Profile, Address &amp; Logo (Printed on Invoices)</h3>
-          <p>Optional seller branding shown on Tax Invoices, Proforma Invoices, Delivery Challans &amp; Reports.</p>
-        </div>
-        <span className="draft-badge">BRANDING</span>
-      </div>
-      {error && <div className="error-box">{error}</div>}
-      <form className="form-grid" onSubmit={(e) => void saveCompanyProfile(e)}>
-        <div className="form-wide" style={{ display: 'flex', alignItems: 'center', gap: '14px', flexWrap: 'wrap', padding: '10px', border: '1px solid #cbd5e1', borderRadius: '8px', background: '#f8fafc' }}>
-          <div style={{ width: '64px', height: '64px', borderRadius: '8px', border: '1px solid #cbd5e1', background: '#fff', display: 'flex', alignItems: 'center', justifyContent: 'center', overflow: 'hidden', flexShrink: 0 }}>
-            {profileForm.logo_data_url ? (
-              <img src={profileForm.logo_data_url} alt="Company Logo" style={{ width: '100%', height: '100%', objectFit: 'contain' }} />
-            ) : company.name.toLowerCase().includes('unitbiz') ? (
-              <img src={`${import.meta.env.BASE_URL}unitbiz-logo.svg`} alt="UnitBiz Logo" style={{ width: '100%', height: '100%', objectFit: 'contain' }} />
-            ) : (
-              <span style={{ fontWeight: 900, fontSize: '20px', color: '#0284c7' }}>
-                {(company.name || 'UB').split(' ').map((w) => w[0]).join('').slice(0, 2).toUpperCase()}
-              </span>
-            )}
-          </div>
-          <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
-            <strong style={{ fontSize: '12.5px' }}>Company Logo (PNG / JPG / WebP · max 300 KB)</strong>
-            <div style={{ display: 'flex', gap: '8px', alignItems: 'center', flexWrap: 'wrap' }}>
-              <input
-                type="file"
-                accept="image/png,image/jpeg,image/webp"
-                disabled={!canConfigure}
-                onChange={(e) => handleLogoFile(e.target.files?.[0])}
-                style={{ fontSize: '12px' }}
-              />
-              {canConfigure && profileForm.logo_data_url && (
-                <button type="button" className="button secondary small-button" onClick={() => setProfileForm({ ...profileForm, logo_data_url: '' })}>
-                  Remove Logo
-                </button>
-              )}
-            </div>
-          </div>
-        </div>
-        <label className="form-wide">Registered / Shipping Address<input disabled={!canConfigure} value={profileForm.address} onChange={(e) => setProfileForm({ ...profileForm, address: e.target.value })} placeholder="e.g. Plot 101, Demo Industrial Park, Ahmedabad, Gujarat - 382415" /></label>
-        <label className="form-wide">Factory / Branch Address (Optional)<input disabled={!canConfigure} value={profileForm.factory_address} onChange={(e) => setProfileForm({ ...profileForm, factory_address: e.target.value })} placeholder="e.g. Unit 2, Demo GIDC Road, Ahmedabad - 382418" /></label>
-        <label>Contact Phone<input disabled={!canConfigure} value={profileForm.phone} onChange={(e) => setProfileForm({ ...profileForm, phone: e.target.value })} placeholder="e.g. +91 90000 00001" /></label>
-        <label>Email<input type="email" disabled={!canConfigure} value={profileForm.email} onChange={(e) => setProfileForm({ ...profileForm, email: e.target.value })} placeholder="e.g. billing@demoerp.example" /></label>
-        <label>GSTIN / UIN<input disabled={!canConfigure} value={profileForm.gstin} onChange={(e) => setProfileForm({ ...profileForm, gstin: e.target.value.toUpperCase() })} placeholder="e.g. 24AAACD0000A1Z5" /></label>
-        <label>PAN<input disabled={!canConfigure} value={profileForm.pan} onChange={(e) => setProfileForm({ ...profileForm, pan: e.target.value.toUpperCase() })} placeholder="e.g. AAACD0000A" /></label>
-        <label>State &amp; Code<input disabled={!canConfigure} value={profileForm.state} onChange={(e) => setProfileForm({ ...profileForm, state: e.target.value })} placeholder="e.g. Gujarat, Code : 24" /></label>
-        <label>MSME / Udyam No. (Optional)<input disabled={!canConfigure} value={profileForm.msme_no} onChange={(e) => setProfileForm({ ...profileForm, msme_no: e.target.value.toUpperCase() })} placeholder="e.g. UDYAM-GJ-00-0000000 (MICRO)" /></label>
-        <label>CIN / LLP No. (Optional)<input disabled={!canConfigure} value={profileForm.cin_no} onChange={(e) => setProfileForm({ ...profileForm, cin_no: e.target.value.toUpperCase() })} placeholder="e.g. DEMO-0001" /></label>
-        {canConfigure && (
-          <div className="form-actions form-wide">
-            <button type="submit" className="button primary" disabled={busy}>{busy ? 'Saving…' : 'Save Company Profile & Logo'}</button>
-          </div>
-        )}
-      </form>
-    </section>
-
     <section className="panel">
       <div className="panel-heading">
         <div>
@@ -4217,7 +4334,6 @@ export function CompanyFeaturesPanel({
         )}
       </form>
     </section>
-    </div>
   );
 }
 

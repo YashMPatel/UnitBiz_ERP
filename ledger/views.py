@@ -29,7 +29,7 @@ from .models import (
     Company, CompanyPartner, CostCentre, FinancialYear, FixedAsset, GLEntry, InventoryItem, InventoryLot, LotPiece, Membership,
     Party, PayrollLine, PayrollRun, PendingSignup, ProductionMaterial,
     ProductionOrder, StockMovement, Voucher,
-    ProformaInvoice, VoucherLine, VoucherLotAllocation, default_company_features,
+    ProformaInvoice, VoucherLine, VoucherLotAllocation, default_company_features, default_party_print_prefs,
 )
 
 ALLOWED_STICKERS_PER_PAGE = (6, 8, 10, 12, 14, 15, 16, 18)
@@ -40,15 +40,33 @@ def _normalize_company_features(raw):
     if not isinstance(raw, dict):
         return defaults
     out = dict(defaults)
-    for key in ("packing_details", "qc_and_month_color", "sub_lot_pieces", "a4_stickers"):
+    for key in (
+        "packing_details", "qc_and_month_color", "sub_lot_pieces", "a4_stickers",
+        "inv_show_logo", "inv_show_phone_email", "inv_show_factory_address",
+        "inv_show_pan", "inv_show_msme", "inv_show_cin", "inv_show_bank_qr", "inv_show_hsn_summary",
+    ):
         if key in raw:
             out[key] = bool(raw[key])
+    if "invoice_style" in raw:
+        style = str(raw["invoice_style"] or "classic").strip().lower()
+        out["invoice_style"] = style if style in {"classic", "modern"} else "classic"
     if "default_stickers_per_page" in raw:
         try:
             spp = int(raw["default_stickers_per_page"])
         except (ValueError, TypeError):
             spp = defaults["default_stickers_per_page"]
         out["default_stickers_per_page"] = spp if spp in ALLOWED_STICKERS_PER_PAGE else defaults["default_stickers_per_page"]
+    return out
+
+
+def _normalize_party_print_prefs(raw):
+    defaults = default_party_print_prefs()
+    if not isinstance(raw, dict):
+        return defaults
+    out = dict(defaults)
+    for key in ("show_phone", "show_email", "show_pan", "show_contact_person"):
+        if key in raw:
+            out[key] = bool(raw[key])
     return out
 
 
@@ -3422,6 +3440,7 @@ def _serialize_party(party, outstanding=Decimal("0.00")):
         "pan_no": party.pan_no,
         "state": party.state,
         "contact_person": party.contact_person,
+        "print_prefs": _normalize_party_print_prefs(party.print_prefs),
         "outstanding_balance": str(outstanding.quantize(Decimal("0.01"))),
     }
 
@@ -3456,6 +3475,9 @@ def _parse_party_fields(payload, existing=None):
         "pan_no": str(payload.get("pan_no", existing.pan_no if existing else "")).strip().upper()[:16],
         "state": str(payload.get("state", existing.state if existing else "")).strip()[:80],
         "contact_person": str(payload.get("contact_person", existing.contact_person if existing else "")).strip()[:120],
+        "print_prefs": _normalize_party_print_prefs(
+            payload.get("print_prefs", existing.print_prefs if existing else None)
+        ),
     }
 
 

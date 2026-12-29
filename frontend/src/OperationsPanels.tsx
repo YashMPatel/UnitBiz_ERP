@@ -1948,24 +1948,25 @@ export function InventoryPanel(props: PanelProps & { module: 'stock' | 'stock_le
                 if (itemForm.hsn_code.trim()) return null;
                 const nm = itemForm.name.toLowerCase();
                 const match: [RegExp, string, string, string][] = [
-                  [/bolt|nut|screw|washer|rivet|stud|fastener/, '7318', '18.00', 'Screws, Bolts, Nuts & Washers'],
-                  [/clamp|clip|bracket|hook/, '7326', '18.00', 'Articles of Iron / Steel'],
-                  [/weld|electrode/, '8311', '18.00', 'Welding Rods / Electrodes'],
-                  [/paint|epoxy|primer|enamel|varnish|coating/, '3208', '18.00', 'Paints & Varnishes'],
-                  [/resin|polymer/, '3907', '18.00', 'Resins / Polymers'],
-                  [/polyester|lycra|synthetic/, '5407', '18.00', 'Synthetic / Lycra Fabrics'],
-                  [/cotton|denim|yarn|fabric/, '5208', '5.00', 'Cotton Fabrics / Yarn'],
-                  [/iron rod|steel rod|tmt|rebar/, '7214', '18.00', 'Iron / Steel Bars & Rods'],
-                  [/raw iron|row iron|ingot/, '7206', '18.00', 'Iron & Non-Alloy Steel Ingots'],
-                  [/pipe|tube/, '7306', '18.00', 'Steel Pipes & Tubes'],
-                  [/sheet|coil|plate/, '7219', '18.00', 'Stainless Steel Flat Products'],
-                  [/box|carton/, '4819', '18.00', 'Cartons / Boxes'],
-                  [/bag|sack|pouch/, '3923', '18.00', 'Plastic Bags / Packaging'],
-                  [/oil|grease|lubricant/, '2710', '18.00', 'Industrial Oils / Lubricants'],
-                  [/water/, '2201', '0.00', 'Water'],
+                  [/bolt|nut|screw|washer|rivet|stud|fastener/, '73181500', '18.00', 'Screws, Bolts, Nuts & Washers'],
+                  [/clamp|clip|bracket|hook/, '73269099', '18.00', 'Articles of Iron / Steel'],
+                  [/weld|electrode/, '83111000', '18.00', 'Welding Rods / Electrodes'],
+                  [/paint|epoxy|primer|enamel|varnish|coating/, '32089090', '18.00', 'Paints & Varnishes'],
+                  [/resin|polymer/, '39073010', '18.00', 'Resins / Polymers'],
+                  [/polyester|lycra|synthetic/, '54071090', '18.00', 'Synthetic / Lycra Fabrics'],
+                  [/cotton|denim|yarn|fabric/, '52081100', '5.00', 'Cotton Fabrics / Yarn'],
+                  [/iron rod|steel rod|tmt|rebar/, '72141000', '18.00', 'Iron / Steel Bars & Rods'],
+                  [/raw iron|row iron|ingot/, '72061000', '18.00', 'Iron & Non-Alloy Steel Ingots'],
+                  [/pipe|tube/, '73063090', '18.00', 'Steel Pipes & Tubes'],
+                  [/sheet|coil|plate/, '72191100', '18.00', 'Stainless Steel Flat Products'],
+                  [/box|carton/, '48191010', '18.00', 'Cartons / Boxes'],
+                  [/bag|sack|pouch/, '39232990', '18.00', 'Plastic Bags / Packaging'],
+                  [/oil|grease|lubricant/, '27101980', '18.00', 'Industrial Oils / Lubricants'],
+                  [/water/, '22019090', '0.00', 'Water'],
                 ];
                 const hit = match.find(([re]) => re.test(nm));
                 if (!hit) return null;
+                const invDigits = props.company.features?.hsn_digits || 8;
                 return (
                   <button
                     type="button"
@@ -1983,7 +1984,7 @@ export function InventoryPanel(props: PanelProps & { module: 'stock' | 'stock_le
                       cursor: 'pointer',
                     }}
                   >
-                    Suggest HSN: {hit[1]} (GST {hit[2]}%) — {hit[3]} · Click to apply
+                    Suggest HSN: {hit[1]} (prints {invDigits}d: {hit[1].slice(0, invDigits)} · GST {hit[2]}%) — {hit[3]} · Click to apply
                   </button>
                 );
               })()}

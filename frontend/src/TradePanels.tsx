@@ -1469,9 +1469,12 @@ export function SellingPanel(props: PanelProps) {
               item_name: printVoucher.narration, quantity: 1, unit: 'Lot', unit_price: printVoucher.base, line_total: printVoucher.base,
             }]).map((li: any) => {
               const itObj = items.find((it) => it.id === li.item_id || it.sku === li.sku);
+              const rawHsn = String(li.hsn_code || '').trim();
+              const masterHsn = String(itObj?.hsn_code || '').trim();
+              const bestHsn = masterHsn.length > rawHsn.length ? masterHsn : (rawHsn || masterHsn || '-');
               return {
                 description: li.item_name || printVoucher.narration,
-                hsnCode: li.hsn_code || itObj?.hsn_code || '-',
+                hsnCode: bestHsn,
                 quantity: Number(li.quantity || 1),
                 unit: li.unit || itObj?.unit || '',
                 altUnit: itObj?.alt_unit || '',

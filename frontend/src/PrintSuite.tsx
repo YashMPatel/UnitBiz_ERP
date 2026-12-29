@@ -1169,7 +1169,7 @@ export function SalesInvoicePrint({
                       <td style={{ borderRight: bdrLight }} colSpan={hasPkgsCol ? 2 : 1} />
                       <td style={{ padding: '5px 7px', borderRight: bdrLight }}>
                         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
-                          <span style={{ fontSize: '9.2px', fontWeight: 700, color: '#334155' }}>
+                          <span style={{ fontWeight: 800, color: '#0f172a' }}>
                             {[formattedParcels, totalNetWeightDisplay(totalWeightKg)].filter(Boolean).join('  ·  ')}
                           </span>
                           <span>Total</span>

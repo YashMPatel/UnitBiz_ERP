@@ -31,6 +31,7 @@ def default_company_features():
         "inv_show_cin": False,
         "inv_show_bank_qr": True,
         "inv_show_hsn_summary": True,
+        "hsn_digits": 8,
     }
 
 

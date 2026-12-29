@@ -1063,7 +1063,7 @@ export function SellingPanel(props: PanelProps) {
             </div>
             {error && <div className="error-box">{error}</div>}
             <form onSubmit={(e) => void submitSale(e)} style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
-              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '10px', background: '#f8fafc', padding: '10px 12px', borderRadius: '8px', border: '1px solid #cbd5e1' }}>
+              <div style={{ display: 'grid', gridTemplateColumns: '1.1fr 1.3fr 0.7fr', gap: '10px', background: '#f8fafc', padding: '10px 12px', borderRadius: '8px', border: '1px solid #cbd5e1' }}>
                 <label>Document Type *
                   <select value={form.doc_type} onChange={(e) => setForm({ ...form, doc_type: e.target.value as any })}>
                     <option value="TAX_INVOICE">Tax Invoice (GST + Stock Out)</option>
@@ -1074,6 +1074,9 @@ export function SellingPanel(props: PanelProps) {
                 </label>
                 <label>Dispatch / Transport / Vehicle / LR No.
                   <input placeholder="e.g. VRL Logistics · LR-8841 · GJ-01-AB-1234" value={form.transport_ref} onChange={(e) => setForm({ ...form, transport_ref: e.target.value })} />
+                </label>
+                <label>Total Parcels / Pkgs
+                  <input placeholder="e.g. 2 Parcels" value={form.total_parcels} onChange={(e) => setForm({ ...form, total_parcels: e.target.value })} />
                 </label>
               </div>
               <div className="form-grid">
@@ -1140,7 +1143,6 @@ export function SellingPanel(props: PanelProps) {
                   <label>Dispatched through<input placeholder="e.g. VRL Logistics" value={form.dispatched_through} onChange={(e) => setForm({ ...form, dispatched_through: e.target.value })} /></label>
                   <label>Destination<input placeholder="e.g. Santej / Surat" value={form.destination} onChange={(e) => setForm({ ...form, destination: e.target.value })} /></label>
                   <label>Terms of Delivery<input placeholder="e.g. TO PAY / FOR" value={form.terms_of_delivery} onChange={(e) => setForm({ ...form, terms_of_delivery: e.target.value })} /></label>
-                  <label>Total Parcels / Pkgs<input placeholder="e.g. 45 Parcel" value={form.total_parcels} onChange={(e) => setForm({ ...form, total_parcels: e.target.value })} /></label>
                   <label>Ship To Name (leave blank = Bill To)<input placeholder="Consignee Name" value={form.ship_to_name} onChange={(e) => setForm({ ...form, ship_to_name: e.target.value })} /></label>
                   <label>Ship To GSTIN / Tax ID<input placeholder="Optional" value={form.ship_to_tax_id} onChange={(e) => setForm({ ...form, ship_to_tax_id: e.target.value })} /></label>
                   <label>Ship To State<input placeholder="e.g. Gujarat (24)" value={form.ship_to_state} onChange={(e) => setForm({ ...form, ship_to_state: e.target.value })} /></label>
@@ -1441,12 +1443,9 @@ export function SellingPanel(props: PanelProps) {
             }}
             customer={(() => {
               const pObj = customers.find((c) => c.id === printVoucher.party_id || c.name === printVoucher.party);
-              const addrParts = [pObj?.address, pObj?.city, pObj?.postal_code]
-                .map((x) => String(x || '').trim())
-                .filter(Boolean);
-              const fullAddr = addrParts.length > 0
-                ? [pObj?.address, [pObj?.city, pObj?.postal_code].filter(Boolean).join(' - ')].filter(Boolean).join(', ')
-                : '';
+              const cleanAddr = String(pObj?.address || '').replace(/[\s,]+$/, '').trim();
+              const cityPin = [pObj?.city, pObj?.postal_code].map((x) => String(x || '').replace(/[\s,]+$/, '').trim()).filter(Boolean).join(' - ');
+              const fullAddr = [cleanAddr, cityPin].filter(Boolean).join(', ');
               return {
                 name: printVoucher.party || 'Customer',
                 taxId: printVoucher.party_tax_id || pObj?.tax_id,

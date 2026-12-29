@@ -29,6 +29,7 @@ export interface CompanyFeatures {
   inv_show_cin?: boolean;
   inv_show_bank_qr?: boolean;
   inv_show_hsn_summary?: boolean;
+  hsn_digits?: 4 | 6 | 8;
 }
 
 export interface PartyPrintPrefs {

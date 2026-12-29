@@ -164,6 +164,7 @@ export function ProductionPanel(props: {
   );
   const [dispatches, setDispatches] = useState<any[]>([]);
   const [dispatchRefs, setDispatchRefs] = useState<Record<number, string>>({});
+  const [dispatchParcels, setDispatchParcels] = useState<Record<number, string>>({});
 
   const fetchData = async () => {
     setLoading(true);
@@ -202,6 +203,7 @@ export function ProductionPanel(props: {
 
   const submitFactoryDispatch = async (v: any) => {
     const lrText = (dispatchRefs[v.id] ?? String(v.metadata?.transport_ref || '')).trim();
+    const parcelsText = (dispatchParcels[v.id] ?? String(v.metadata?.total_parcels || '')).trim();
     if (!lrText) {
       props.onMessage('Please enter LR No. / Tempo / Vehicle details before submitting.');
       return;
@@ -218,12 +220,13 @@ export function ProductionPanel(props: {
             ...(v.metadata || {}),
             doc_type: 'CHALLAN',
             transport_ref: lrText,
+            total_parcels: parcelsText,
             dispatch_status: 'DISPATCHED',
             dispatched_from: 'FACTORY',
           },
         }),
       });
-      props.onMessage(`Dispatch updated for ${v.number} (${lrText}). Ready for Sales Tax Invoice.`);
+      props.onMessage(`Dispatch updated for ${v.number} (${lrText}${parcelsText ? ` · ${parcelsText}` : ''}). Ready for Sales Tax Invoice.`);
       await Promise.all([fetchData(), props.onRefresh()]);
     } catch (reason) {
       props.onMessage(reason instanceof Error ? reason.message : 'Could not update dispatch details.');
@@ -1092,6 +1095,7 @@ export function ProductionPanel(props: {
                     <th>Amount</th>
                     <th>Status</th>
                     <th>LR No. / Tempo / Vehicle Details</th>
+                    <th>Total Parcels</th>
                     <th>Action</th>
                   </tr>
                 </thead>
@@ -1123,7 +1127,18 @@ export function ProductionPanel(props: {
                             placeholder="e.g. VRL LR-8841 · GJ-01-AB-1234"
                             value={dispatchRefs[d.id] ?? String(d.metadata?.transport_ref || '')}
                             onChange={(e) => setDispatchRefs({ ...dispatchRefs, [d.id]: e.target.value })}
-                            style={{ width: '230px', padding: '5px 8px', fontSize: '12.5px', background: canSubmitDispatch ? '#ffffff' : '#f1f5f9' }}
+                            style={{ width: '215px', padding: '5px 8px', fontSize: '12.5px', background: canSubmitDispatch ? '#ffffff' : '#f1f5f9' }}
+                          />
+                        </td>
+                        <td>
+                          <input
+                            type="text"
+                            readOnly={!canSubmitDispatch}
+                            disabled={!canSubmitDispatch}
+                            placeholder="e.g. 2 Parcels"
+                            value={dispatchParcels[d.id] ?? String(d.metadata?.total_parcels || '')}
+                            onChange={(e) => setDispatchParcels({ ...dispatchParcels, [d.id]: e.target.value })}
+                            style={{ width: '110px', padding: '5px 8px', fontSize: '12.5px', background: canSubmitDispatch ? '#ffffff' : '#f1f5f9' }}
                           />
                         </td>
                         <td>

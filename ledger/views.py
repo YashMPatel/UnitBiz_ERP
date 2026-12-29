@@ -50,6 +50,12 @@ def _normalize_company_features(raw):
     if "invoice_style" in raw:
         style = str(raw["invoice_style"] or "classic").strip().lower()
         out["invoice_style"] = style if style in {"classic", "modern"} else "classic"
+    if "hsn_digits" in raw:
+        try:
+            hd = int(raw["hsn_digits"])
+        except (ValueError, TypeError):
+            hd = 8
+        out["hsn_digits"] = hd if hd in {4, 6, 8} else 8
     if "default_stickers_per_page" in raw:
         try:
             spp = int(raw["default_stickers_per_page"])
@@ -931,7 +937,7 @@ def delete_voucher_view(request, voucher_id):
                     "vehicle_lr_no", "transport_ref", "receipt_mode", "dispatch_notes",
                     "vehicle_no", "lr_number", "lr_no", "transporter", "eway_bill_no",
                     "dispatch_date", "dispatch_status", "gross_weight", "tare_weight",
-                    "net_weight", "transport_mode", "delivery_note",
+                    "net_weight", "transport_mode", "delivery_note", "total_parcels",
                 }
                 if isinstance(payload.get("metadata"), dict):
                     merged_meta = dict(voucher.metadata or {})

@@ -52,6 +52,7 @@ export interface InvoiceDisplayPrefs {
   inv_show_cin?: boolean;
   inv_show_bank_qr?: boolean;
   inv_show_hsn_summary?: boolean;
+  hsn_digits?: 4 | 6 | 8;
 }
 
 export interface InvoiceLine {
@@ -882,6 +883,13 @@ export function SalesInvoicePrint({
     showCin: displayPrefs?.inv_show_cin ?? false,
     showBankQr: displayPrefs?.inv_show_bank_qr ?? true,
     showHsnSummary: displayPrefs?.inv_show_hsn_summary ?? true,
+    hsnDigits: (displayPrefs?.hsn_digits || 8) as 4 | 6 | 8,
+  };
+  const formatHsn = (code?: string): string => {
+    const raw = String(code || '').trim();
+    if (!raw || raw === '-') return '-';
+    const digitsOnly = raw.replace(/\s+/g, '');
+    return digitsOnly.length > prefs.hsnDigits ? digitsOnly.slice(0, prefs.hsnDigits) : digitsOnly;
   };
   const cPrefs = {
     showPhone: customer.printPrefs?.show_phone ?? true,
@@ -908,7 +916,7 @@ export function SalesInvoicePrint({
     const map = new Map<string, { hsn: string; taxable: number; rate: number; taxAmt: number }>();
     const totalBaseFallback = base > 0 ? base : 1;
     lines.forEach((l) => {
-      const hsn = (l.hsnCode && l.hsnCode !== '-') ? l.hsnCode.trim() : 'NA';
+      const hsn = (l.hsnCode && l.hsnCode !== '-') ? formatHsn(l.hsnCode) : 'NA';
       const lBase = amount(l.lineTotal ?? l.grossAmount ?? l.quantity * l.unitPrice);
       const lRate = Number(l.gstRate ?? taxRate ?? 0);
       const lTax = l.taxAmount && l.taxAmount > 0
@@ -1103,7 +1111,7 @@ export function SalesInvoicePrint({
                             {line.unitPrice === 0 && <span style={{ marginLeft: '5px', fontSize: '8.5px', fontWeight: 700, border: '1px solid #64748b', padding: '0 3px' }}>FOC</span>}
                             {line.pieceNos && <div style={{ fontSize: '8.8px', color: '#475569' }}>Pcs: {line.pieceNos}</div>}
                           </td>
-                          <td style={{ padding: '5px 5px', borderRight: bdrLight, textAlign: 'center', verticalAlign: 'top' }}>{line.hsnCode || '-'}</td>
+                          <td style={{ padding: '5px 5px', borderRight: bdrLight, textAlign: 'center', verticalAlign: 'top' }}>{formatHsn(line.hsnCode)}</td>
                           <td style={{ padding: '5px 6px', borderRight: bdrLight, textAlign: 'right', fontWeight: 700, verticalAlign: 'top' }}>{fmtNum(line.quantity)}</td>
                           <td style={{ padding: '5px 6px', borderRight: bdrLight, textAlign: 'right', verticalAlign: 'top' }}>{fmtNum(line.unitPrice)}</td>
                           <td style={{ padding: '5px 4px', borderRight: bdrLight, textAlign: 'center', verticalAlign: 'top' }}>{line.unit || ''}</td>
@@ -1464,7 +1472,7 @@ export function SalesInvoicePrint({
                           <span style={{ marginLeft: '6px', background: '#fef3c7', color: '#b45309', padding: '1px 6px', borderRadius: '4px', fontSize: '9.5px', fontWeight: 700 }}>FOC</span>
                         )}
                         <div style={{ fontSize: '9.6px', color: '#64748b', marginTop: '1px' }}>
-                          HSN/SAC: {line.hsnCode || '-'} | Unit: {line.unit || 'Nos'}
+                          HSN/SAC: {formatHsn(line.hsnCode)} | Unit: {line.unit || 'Nos'}
                           {hasAltKgConv ? ` | 1 ${line.unit} = ${Number(line.altUnitFactor)} ${line.altUnit}` : ''}
                           {line.pieceNos ? ` | Pcs: ${line.pieceNos}` : ''}
                         </div>

@@ -4080,6 +4080,7 @@ export function CompanyProfilePanel({
     inv_show_cin: company.features?.inv_show_cin ?? false,
     inv_show_bank_qr: company.features?.inv_show_bank_qr ?? true,
     inv_show_hsn_summary: company.features?.inv_show_hsn_summary ?? true,
+    hsn_digits: (company.features?.hsn_digits || 8) as 4 | 6 | 8,
   });
   useEffect(() => {
     setProfileForm({
@@ -4104,6 +4105,7 @@ export function CompanyProfilePanel({
       inv_show_cin: company.features?.inv_show_cin ?? false,
       inv_show_bank_qr: company.features?.inv_show_bank_qr ?? true,
       inv_show_hsn_summary: company.features?.inv_show_hsn_summary ?? true,
+      hsn_digits: (company.features?.hsn_digits || 8) as 4 | 6 | 8,
     });
   }, [company.id, company.address, company.factory_address, company.phone, company.email, company.gstin, company.pan, company.state, company.msme_no, company.cin_no, company.logo_data_url, company.features]);
   const handleLogoFile = (file?: File | null) => {
@@ -4194,18 +4196,33 @@ export function CompanyProfilePanel({
               <strong style={{ fontSize: '13px', color: '#0f172a' }}>Invoice Style &amp; Visible Fields (Tick to Show)</strong>
               <div className="muted" style={{ fontSize: '11.5px' }}>Keep only what you need on printed invoices for a clean, professional layout.</div>
             </div>
-            <label style={{ display: 'inline-flex', alignItems: 'center', gap: '8px', margin: 0, fontSize: '12px', fontWeight: 700 }}>
-              Invoice Style:
-              <select
-                disabled={!canConfigure}
-                value={invPrefs.invoice_style}
-                onChange={(e) => setInvPrefs({ ...invPrefs, invoice_style: e.target.value as 'classic' | 'modern' })}
-                style={{ width: 'auto', minWidth: '185px' }}
-              >
-                <option value="classic">Classic GST Grid (Tally Style)</option>
-                <option value="modern">Modern Blue Card Style</option>
-              </select>
-            </label>
+            <div style={{ display: 'flex', gap: '12px', flexWrap: 'wrap', alignItems: 'center' }}>
+              <label style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', margin: 0, fontSize: '12px', fontWeight: 700 }}>
+                HSN Digits:
+                <select
+                  disabled={!canConfigure}
+                  value={invPrefs.hsn_digits}
+                  onChange={(e) => setInvPrefs({ ...invPrefs, hsn_digits: Number(e.target.value) as 4 | 6 | 8 })}
+                  style={{ width: 'auto', minWidth: '120px' }}
+                >
+                  <option value={4}>4 Digits (≤ ₹5 Cr)</option>
+                  <option value={6}>6 Digits (&gt; ₹5 Cr)</option>
+                  <option value={8}>8 Digits (Full)</option>
+                </select>
+              </label>
+              <label style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', margin: 0, fontSize: '12px', fontWeight: 700 }}>
+                Invoice Style:
+                <select
+                  disabled={!canConfigure}
+                  value={invPrefs.invoice_style}
+                  onChange={(e) => setInvPrefs({ ...invPrefs, invoice_style: e.target.value as 'classic' | 'modern' })}
+                  style={{ width: 'auto', minWidth: '185px' }}
+                >
+                  <option value="classic">Classic GST Grid (Tally Style)</option>
+                  <option value="modern">Modern Blue Card Style</option>
+                </select>
+              </label>
+            </div>
           </div>
           <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(210px, 1fr))', gap: '8px', fontSize: '12px' }}>
             {([

@@ -166,6 +166,7 @@ export interface PurchaseBillPrintProps {
   supplierInvoiceNo?: string;
   transportMode?: string;
   transportRef?: string;
+  displayPrefs?: InvoiceDisplayPrefs;
 }
 
 export interface PaymentVoucherPrintProps {
@@ -532,6 +533,126 @@ const PRINT_STYLES = `
     background: #0f172a;
     color: #ffffff;
   }
+  .print-suite-root table.ps-classic-tbl { width: 100%; border-collapse: collapse; table-layout: fixed; background: #fff !important; }
+  .print-suite-root table.ps-classic-tbl thead th,
+  .print-suite-root table.ps-classic-tbl th {
+    padding: 7px 6px !important;
+    font-size: 9.8px !important;
+    font-weight: 800 !important;
+    text-transform: uppercase;
+    letter-spacing: 0.02em;
+    white-space: normal !important;
+    line-height: 1.25;
+    background: #f1f5f9 !important;
+    color: #0f172a !important;
+    border-bottom: 1px solid #334155 !important;
+    text-align: left;
+  }
+  .print-suite-root table.ps-classic-tbl tbody tr,
+  .print-suite-root table.ps-classic-tbl tbody tr:nth-child(even),
+  .print-suite-root table.ps-classic-tbl tbody tr:hover {
+    background: #fff !important;
+  }
+  .print-suite-root table.ps-classic-tbl tbody td,
+  .print-suite-root table.ps-classic-tbl td {
+    padding: 7px 7px !important;
+    font-size: 11px !important;
+    font-weight: 500;
+    color: #0f172a !important;
+    line-height: 1.35;
+    border-bottom: none;
+    vertical-align: top;
+    font-variant-numeric: tabular-nums lining-nums;
+    font-family: 'Segoe UI', Arial, sans-serif;
+  }
+  .print-suite-root table.ps-classic-tbl tbody tr.ps-pad-row td {
+    padding: 0 7px !important;
+    height: 32px;
+  }
+  .print-suite-root table.ps-classic-tbl tbody tr.ps-subtotal td {
+    font-size: 11px !important;
+    padding: 5px 7px !important;
+    vertical-align: middle;
+    background: #fff !important;
+  }
+  .print-suite-root table.ps-classic-tbl tbody tr.ps-grand,
+  .print-suite-root table.ps-classic-tbl tbody tr.ps-grand:nth-child(even),
+  .print-suite-root table.ps-classic-tbl tbody tr.ps-grand:hover {
+    background: #f1f5f9 !important;
+  }
+  .print-suite-root table.ps-classic-tbl tbody tr.ps-grand td {
+    font-size: 11px !important;
+    font-weight: 800 !important;
+    padding: 7px 7px !important;
+    background: #f1f5f9 !important;
+    vertical-align: middle;
+  }
+  .print-suite-root table.ps-classic-tbl th.ps-num,
+  .print-suite-root table.ps-classic-tbl td.ps-num {
+    text-align: right !important;
+    white-space: nowrap !important;
+    font-variant-numeric: tabular-nums lining-nums !important;
+    font-feature-settings: "tnum" 1, "lnum" 1 !important;
+  }
+  .print-suite-root table.ps-classic-tbl th.ps-ctr,
+  .print-suite-root table.ps-classic-tbl td.ps-ctr { text-align: center !important; }
+
+  .print-suite-root table.ps-hsn-tbl { width: 100%; border-collapse: collapse; table-layout: fixed; background: #fff !important; }
+  .print-suite-root table.ps-hsn-tbl thead th,
+  .print-suite-root table.ps-hsn-tbl th {
+    padding: 5px 6px !important;
+    font-size: 9.2px !important;
+    font-weight: 800 !important;
+    text-transform: uppercase;
+    letter-spacing: 0.02em;
+    white-space: normal !important;
+    line-height: 1.2;
+    background: #f1f5f9 !important;
+    color: #0f172a !important;
+    border-bottom: 1px solid #64748b !important;
+  }
+  .print-suite-root table.ps-hsn-tbl tbody tr,
+  .print-suite-root table.ps-hsn-tbl tbody tr:nth-child(even),
+  .print-suite-root table.ps-hsn-tbl tbody tr:hover {
+    background: #fff !important;
+  }
+  .print-suite-root table.ps-hsn-tbl tbody td,
+  .print-suite-root table.ps-hsn-tbl td {
+    padding: 5px 6px !important;
+    font-size: 10.5px !important;
+    font-weight: 500;
+    color: #0f172a !important;
+    line-height: 1.3;
+    border-bottom: 1px solid #e2e8f0;
+    vertical-align: middle;
+    font-variant-numeric: tabular-nums lining-nums !important;
+    font-feature-settings: "tnum" 1, "lnum" 1 !important;
+    font-family: 'Segoe UI', Arial, sans-serif;
+  }
+  .print-suite-root table.ps-hsn-tbl tbody tr.ps-hsn-total,
+  .print-suite-root table.ps-hsn-tbl tbody tr.ps-hsn-total td {
+    background: #f1f5f9 !important;
+    font-weight: 800 !important;
+    font-size: 10.5px !important;
+    border-bottom: none !important;
+  }
+  .print-suite-root table.ps-hsn-tbl th.ps-num,
+  .print-suite-root table.ps-hsn-tbl td.ps-num {
+    text-align: right !important;
+    white-space: nowrap !important;
+    font-variant-numeric: tabular-nums lining-nums !important;
+    font-feature-settings: "tnum" 1, "lnum" 1 !important;
+  }
+  .print-suite-root table.ps-hsn-tbl th.ps-ctr,
+  .print-suite-root table.ps-hsn-tbl td.ps-ctr { text-align: center !important; }
+  .ps-classic-frame {
+    border: 1px solid #334155;
+    font-size: 10.6px;
+    line-height: 1.4;
+  }
+  .ps-classic-bottom-anchor {
+    /* sits directly below Total with continuous borders */
+  }
   @media screen {
     .ps-sheet.ledger-sheet { overflow: auto; }
     .print-suite-root { min-height: auto; border-radius: 10px; width: min(940px, 100%); margin: 0 auto; }
@@ -568,10 +689,10 @@ const PRINT_STYLES = `
     .ps-sheet, .ps-payslip-page {
       width: 100% !important;
       max-width: 100% !important;
-      min-height: 272mm !important;
+      min-height: 268mm !important;
       height: auto !important;
       margin: 0 auto !important;
-      padding: 6mm !important;
+      padding: 5mm !important;
       border: 0.35mm solid #cbd5e1 !important;
       box-shadow: none !important;
       -webkit-print-color-adjust: exact;
@@ -963,23 +1084,23 @@ export function SalesInvoicePrint({
           >
             <div>
               {/* Centered Title */}
-              <div style={{ textAlign: 'center', marginBottom: '6px' }}>
-                <div style={{ fontSize: '15px', fontWeight: 800, letterSpacing: '0.06em', color: '#0f172a' }}>{badgeTitle}</div>
+              <div style={{ textAlign: 'center', marginBottom: '7px' }}>
+                <div style={{ fontSize: '17px', fontWeight: 800, letterSpacing: '0.06em', color: '#0f172a' }}>{badgeTitle}</div>
                 {!isProforma && (
-                  <div style={{ fontSize: '9.5px', color: '#475569', fontStyle: 'italic' }}>({copyLabel})</div>
+                  <div style={{ fontSize: '10.5px', color: '#475569', fontStyle: 'italic' }}>({copyLabel})</div>
                 )}
               </div>
 
               {/* OUTER HAIRLINE GRID */}
-              <div style={{ border: bdr, fontSize: '9.8px', lineHeight: 1.35 }}>
+              <div className="ps-classic-frame">
                 {/* Row 1: Seller Info | Invoice Meta Grid */}
                 <div style={{ display: 'grid', gridTemplateColumns: '1.1fr 1fr', borderBottom: bdr }}>
-                  <div style={{ padding: '7px 9px', borderRight: bdr, display: 'flex', gap: '10px', alignItems: 'center' }}>
+                  <div style={{ padding: '8px 10px', borderRight: bdr, display: 'flex', gap: '12px', alignItems: 'center' }}>
                     {prefs.showLogo && (
                       company.logoDataUrl ? (
-                        <img src={company.logoDataUrl} alt={company.name} style={{ width: '74px', height: '74px', objectFit: 'contain', flexShrink: 0 }} />
+                        <img src={company.logoDataUrl} alt={company.name} style={{ width: '80px', height: '80px', objectFit: 'contain', flexShrink: 0 }} />
                       ) : String(company.name || '').toLowerCase().includes('unitbiz') ? (
-                        <svg xmlns="http://www.w3.org/2000/svg" viewBox="24 22 192 204" width="68" height="72" style={{ flexShrink: 0, display: 'block' }} aria-label="UnitBiz Logo">
+                        <svg xmlns="http://www.w3.org/2000/svg" viewBox="24 22 192 204" width="76" height="80" style={{ flexShrink: 0, display: 'block' }} aria-label="UnitBiz Logo">
                           <defs>
                             <linearGradient id={`ubNavyC-${copyIdx}`} x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stopColor="#1e3a8a" /><stop offset="100%" stopColor="#0f172a" /></linearGradient>
                             <linearGradient id={`ubBlueC-${copyIdx}`} x1="0" y1="1" x2="1" y2="0"><stop offset="0%" stopColor="#0369a1" /><stop offset="100%" stopColor="#0ea5e9" /></linearGradient>
@@ -999,7 +1120,7 @@ export function SalesInvoicePrint({
                       ) : null
                     )}
                     <div style={{ flex: 1, minWidth: 0 }}>
-                      <div style={{ fontSize: '13.5px', fontWeight: 800, color: '#0f172a', marginBottom: '2px' }}>{company.name}</div>
+                      <div style={{ fontSize: '15px', fontWeight: 800, color: '#0f172a', marginBottom: '3px' }}>{company.name}</div>
                       {company.address && <div>{company.address}</div>}
                       {prefs.showFactory && company.factoryAddress && <div><strong>Factory:</strong> {company.factoryAddress}</div>}
                       {prefs.showPhoneEmail && company.phone && <div><strong>Ph:</strong> {company.phone}</div>}
@@ -1012,38 +1133,38 @@ export function SalesInvoicePrint({
                     </div>
                   </div>
                   <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr' }}>
-                    <div style={{ padding: '4px 7px', borderRight: bdrLight, borderBottom: bdrLight }}>
-                      <div style={{ fontSize: '8.5px', color: '#475569' }}>{isProforma ? 'Proforma No.' : 'Invoice No.'}</div>
-                      <div style={{ fontWeight: 800 }}>{invoiceNumber}</div>
+                    <div style={{ padding: '5px 8px', borderRight: bdrLight, borderBottom: bdrLight }}>
+                      <div style={{ fontSize: '9px', color: '#475569' }}>{isProforma ? 'Proforma No.' : 'Invoice No.'}</div>
+                      <div style={{ fontWeight: 800, fontSize: '11.2px' }}>{invoiceNumber}</div>
                     </div>
-                    <div style={{ padding: '4px 7px', borderBottom: bdrLight }}>
-                      <div style={{ fontSize: '8.5px', color: '#475569' }}>Dated</div>
-                      <div style={{ fontWeight: 800 }}>{printDate(invoiceDate, locale)}</div>
+                    <div style={{ padding: '5px 8px', borderBottom: bdrLight }}>
+                      <div style={{ fontSize: '9px', color: '#475569' }}>Dated</div>
+                      <div style={{ fontWeight: 800, fontSize: '11.2px' }}>{printDate(invoiceDate, locale)}</div>
                     </div>
-                    <div style={{ padding: '4px 7px', borderRight: bdrLight, borderBottom: bdrLight }}>
-                      <div style={{ fontSize: '8.5px', color: '#475569' }}>Reverse Charge</div>
+                    <div style={{ padding: '5px 8px', borderRight: bdrLight, borderBottom: bdrLight }}>
+                      <div style={{ fontSize: '9px', color: '#475569' }}>Reverse Charge</div>
                       <div style={{ fontWeight: 700 }}>No</div>
                     </div>
-                    <div style={{ padding: '4px 7px', borderBottom: bdrLight }}>
-                      <div style={{ fontSize: '8.5px', color: '#475569' }}>Mode/Terms of Payment</div>
+                    <div style={{ padding: '5px 8px', borderBottom: bdrLight }}>
+                      <div style={{ fontSize: '9px', color: '#475569' }}>Mode/Terms of Payment</div>
                       <div style={{ fontWeight: 700 }}>{paymentTerms || (dueDate ? `Due: ${printDate(dueDate, locale)}` : 'Advance / Credit')}</div>
                     </div>
-                    <div style={{ padding: '4px 7px', borderRight: bdrLight, borderBottom: (buyerOrderNo || deliveryNote || dispatchedThrough || destination || termsOfDelivery) ? bdrLight : 'none' }}>
-                      <div style={{ fontSize: '8.5px', color: '#475569' }}>Dispatch Doc / LR No.</div>
+                    <div style={{ padding: '5px 8px', borderRight: bdrLight, borderBottom: (buyerOrderNo || deliveryNote || dispatchedThrough || destination || termsOfDelivery) ? bdrLight : 'none' }}>
+                      <div style={{ fontSize: '9px', color: '#475569' }}>Dispatch Doc / LR No.</div>
                       <div style={{ fontWeight: 700, whiteSpace: 'nowrap' }}>{parsedVehicle.docNo || '—'}</div>
                     </div>
-                    <div style={{ padding: '4px 7px', borderBottom: (buyerOrderNo || deliveryNote || dispatchedThrough || destination || termsOfDelivery) ? bdrLight : 'none' }}>
-                      <div style={{ fontSize: '8.5px', color: '#475569' }}>Motor Vehicle No.</div>
+                    <div style={{ padding: '5px 8px', borderBottom: (buyerOrderNo || deliveryNote || dispatchedThrough || destination || termsOfDelivery) ? bdrLight : 'none' }}>
+                      <div style={{ fontSize: '9px', color: '#475569' }}>Motor Vehicle No.</div>
                       <div style={{ fontWeight: 700, whiteSpace: 'nowrap' }}>{parsedVehicle.vehicle || '—'}</div>
                     </div>
                     {(buyerOrderNo || deliveryNote || dispatchedThrough || destination || termsOfDelivery) && (
                       <>
-                        <div style={{ padding: '4px 7px', borderRight: bdrLight }}>
-                          <div style={{ fontSize: '8.5px', color: '#475569' }}>{buyerOrderNo ? "Buyer's Order No." : 'Delivery Note'}</div>
+                        <div style={{ padding: '5px 8px', borderRight: bdrLight }}>
+                          <div style={{ fontSize: '9px', color: '#475569' }}>{buyerOrderNo ? "Buyer's Order No." : 'Delivery Note'}</div>
                           <div style={{ fontWeight: 700 }}>{buyerOrderNo || deliveryNote || '—'}{buyerOrderDate ? ` (${buyerOrderDate})` : ''}</div>
                         </div>
-                        <div style={{ padding: '4px 7px' }}>
-                          <div style={{ fontSize: '8.5px', color: '#475569' }}>{destination ? 'Destination' : (termsOfDelivery ? 'Terms of Delivery' : 'Dispatched through')}</div>
+                        <div style={{ padding: '5px 8px' }}>
+                          <div style={{ fontSize: '9px', color: '#475569' }}>{destination ? 'Destination' : (termsOfDelivery ? 'Terms of Delivery' : 'Dispatched through')}</div>
                           <div style={{ fontWeight: 700 }}>{destination || termsOfDelivery || dispatchedThrough || '—'}</div>
                         </div>
                       </>
@@ -1053,9 +1174,9 @@ export function SalesInvoicePrint({
 
                 {/* Row 2: Buyer (Bill to) | Consignee (Ship to) */}
                 <div style={{ display: 'grid', gridTemplateColumns: '1.1fr 1fr', borderBottom: bdr }}>
-                  <div style={{ padding: '6px 9px', borderRight: bdr }}>
-                    <div style={{ fontSize: '8.5px', color: '#475569', fontWeight: 700 }}>Buyer (Bill to)</div>
-                    <div style={{ fontSize: '11.5px', fontWeight: 800, marginTop: '1px' }}>{customer.name}</div>
+                  <div style={{ padding: '7px 10px', borderRight: bdr }}>
+                    <div style={{ fontSize: '9px', color: '#475569', fontWeight: 700 }}>Buyer (Bill to)</div>
+                    <div style={{ fontSize: '12.5px', fontWeight: 800, marginTop: '2px' }}>{customer.name}</div>
                     {customer.address && <div>{customer.address}</div>}
                     <div><strong>GSTIN/UIN:</strong> <span style={{ fontWeight: 700 }}>{customer.taxId || 'Unregistered'}</span></div>
                     {cPrefs.showPan && customer.panNo && <div><strong>PAN/IT No:</strong> {customer.panNo}</div>}
@@ -1064,19 +1185,19 @@ export function SalesInvoicePrint({
                     {cPrefs.showPhone && customer.phone && <div><strong>Contact:</strong> {customer.phone}</div>}
                     {cPrefs.showEmail && customer.email && <div><strong>Email:</strong> {customer.email}</div>}
                   </div>
-                  <div style={{ padding: '6px 9px' }}>
-                    <div style={{ fontSize: '8.5px', color: '#475569', fontWeight: 700 }}>Consignee (Ship to)</div>
+                  <div style={{ padding: '7px 10px' }}>
+                    <div style={{ fontSize: '9px', color: '#475569', fontWeight: 700 }}>Consignee (Ship to)</div>
                     {hasCustomShipTo ? (
                       <>
-                        <div style={{ fontSize: '11.5px', fontWeight: 800, marginTop: '1px' }}>{shipParty.name}</div>
+                        <div style={{ fontSize: '12.5px', fontWeight: 800, marginTop: '2px' }}>{shipParty.name}</div>
                         {shipParty.address && <div>{shipParty.address}</div>}
                         <div><strong>GSTIN/UIN:</strong> <span style={{ fontWeight: 700 }}>{shipParty.taxId || 'Unregistered'}</span></div>
                         {shipParty.state && <div><strong>State Name:</strong> {shipParty.state}</div>}
                       </>
                     ) : (
-                      <div style={{ fontSize: '11px', fontWeight: 700, marginTop: '2px' }}>Same as Bill To</div>
+                      <div style={{ fontSize: '12px', fontWeight: 700, marginTop: '2px' }}>Same as Bill To</div>
                     )}
-                    <div style={{ marginTop: '4px', color: '#334155' }}>
+                    <div style={{ marginTop: '5px', color: '#334155' }}>
                       <strong>Place of Supply:</strong> {isInterState ? 'Inter-State (IGST)' : (customer.state || company.state || 'Local GST')}
                     </div>
                     {totalNetWeightDisplay(totalWeightKg) && (
@@ -1089,18 +1210,18 @@ export function SalesInvoicePrint({
                 </div>
 
                 {/* Row 3: Line Items Table */}
-                <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '10px' }}>
+                <table className="ps-classic-tbl">
                   <thead>
-                    <tr style={{ borderBottom: bdr, background: '#f8fafc' }}>
-                      <th style={{ padding: '5px 4px', borderRight: bdrLight, width: '32px', textAlign: 'center' }}>Sl<br />No.</th>
-                      {hasPkgsCol && <th style={{ padding: '5px 5px', borderRight: bdrLight, width: '78px', textAlign: 'center' }}>No. &amp; Kind<br />of Pkgs.</th>}
-                      <th style={{ padding: '5px 7px', borderRight: bdrLight, textAlign: 'left' }}>Description of Goods</th>
-                      <th style={{ padding: '5px 5px', borderRight: bdrLight, width: '68px', textAlign: 'center' }}>HSN/SAC</th>
-                      <th style={{ padding: '5px 6px', borderRight: bdrLight, width: '76px', textAlign: 'right' }}>Quantity</th>
-                      <th style={{ padding: '5px 6px', borderRight: bdrLight, width: '68px', textAlign: 'right' }}>Rate</th>
-                      <th style={{ padding: '5px 4px', borderRight: bdrLight, width: '40px', textAlign: 'center' }}>per</th>
-                      <th style={{ padding: '5px 4px', borderRight: bdrLight, width: '42px', textAlign: 'center' }}>Disc %</th>
-                      <th style={{ padding: '5px 7px', width: '92px', textAlign: 'right' }}>Amount</th>
+                    <tr style={{ borderBottom: bdr }}>
+                      <th className="ps-ctr" style={{ borderRight: bdrLight, width: hasPkgsCol ? '4%' : '5%' }}>Sl<br />No.</th>
+                      {hasPkgsCol && <th className="ps-ctr" style={{ borderRight: bdrLight, width: '9%' }}>No. &amp; Kind<br />of Pkgs.</th>}
+                      <th style={{ borderRight: bdrLight, width: hasPkgsCol ? '26%' : '32%' }}>Description of Goods</th>
+                      <th className="ps-ctr" style={{ borderRight: bdrLight, width: '11%' }}>HSN/SAC</th>
+                      <th className="ps-num" style={{ borderRight: bdrLight, width: hasPkgsCol ? '10%' : '11%' }}>Quantity</th>
+                      <th className="ps-num" style={{ borderRight: bdrLight, width: '9%' }}>Rate</th>
+                      <th className="ps-ctr" style={{ borderRight: bdrLight, width: '6%' }}>per</th>
+                      <th className="ps-ctr" style={{ borderRight: bdrLight, width: '7%' }}>Disc<br />%</th>
+                      <th className="ps-num" style={{ width: '19%' }}>Amount ({currency === 'INR' ? '₹' : currency})</th>
                     </tr>
                   </thead>
                   <tbody>
@@ -1110,81 +1231,96 @@ export function SalesInvoicePrint({
                       const isDirectKg = ['kg', 'kgs', 'kilogram', 'kilograms', 'g', 'gm', 'gms', 'gram', 'grams', 'ton', 'tons', 'mt'].includes(String(line.unit || '').trim().toLowerCase());
                       return (
                         <tr key={`${line.description}-${idx}`} style={{ borderBottom: '1px solid #e2e8f0' }}>
-                          <td style={{ padding: '5px 4px', borderRight: bdrLight, textAlign: 'center', verticalAlign: 'top' }}>{idx + 1}</td>
-                          {hasPkgsCol && <td style={{ padding: '5px 5px', borderRight: bdrLight, textAlign: 'center', verticalAlign: 'top' }}>{line.pkgsText || ''}</td>}
-                          <td style={{ padding: '5px 7px', borderRight: bdrLight, verticalAlign: 'top' }}>
+                          <td className="ps-ctr" style={{ borderRight: bdrLight }}>{idx + 1}</td>
+                          {hasPkgsCol && <td className="ps-ctr" style={{ borderRight: bdrLight }}>{line.pkgsText || ''}</td>}
+                          <td style={{ borderRight: bdrLight }}>
                             <strong>{line.description}</strong>
-                            {!isDirectKg && lineKg > 0 && <span style={{ color: '#475569', fontSize: '9px' }}> ({Number(lineKg.toFixed(2))} Kg)</span>}
+                            {!isDirectKg && lineKg > 0 && <span style={{ color: '#475569', fontSize: '9.5px' }}> ({Number(lineKg.toFixed(2))} Kg)</span>}
                             {line.unitPrice === 0 && <span style={{ marginLeft: '5px', fontSize: '8.5px', fontWeight: 700, border: '1px solid #64748b', padding: '0 3px' }}>FOC</span>}
-                            {line.pieceNos && <div style={{ fontSize: '8.8px', color: '#475569' }}>Pcs: {line.pieceNos}</div>}
+                            {line.pieceNos && <div style={{ fontSize: '9px', color: '#475569' }}>Pcs: {line.pieceNos}</div>}
                           </td>
-                          <td style={{ padding: '5px 5px', borderRight: bdrLight, textAlign: 'center', verticalAlign: 'top' }}>{formatHsn(line.hsnCode)}</td>
-                          <td style={{ padding: '5px 6px', borderRight: bdrLight, textAlign: 'right', fontWeight: 700, verticalAlign: 'top' }}>{fmtNum(line.quantity)}</td>
-                          <td style={{ padding: '5px 6px', borderRight: bdrLight, textAlign: 'right', verticalAlign: 'top' }}>{fmtNum(line.unitPrice)}</td>
-                          <td style={{ padding: '5px 4px', borderRight: bdrLight, textAlign: 'center', verticalAlign: 'top' }}>{line.unit || ''}</td>
-                          <td style={{ padding: '5px 4px', borderRight: bdrLight, textAlign: 'center', verticalAlign: 'top' }}>{line.discountPct && line.discountPct > 0 ? `${line.discountPct}%` : '-'}</td>
-                          <td style={{ padding: '5px 7px', textAlign: 'right', fontWeight: 700, verticalAlign: 'top' }}>{fmtNum(lineBase)}</td>
+                          <td className="ps-ctr" style={{ borderRight: bdrLight }}>{formatHsn(line.hsnCode)}</td>
+                          <td className="ps-num" style={{ borderRight: bdrLight, fontWeight: 700 }}>{fmtNum(line.quantity)}</td>
+                          <td className="ps-num" style={{ borderRight: bdrLight }}>{fmtNum(line.unitPrice)}</td>
+                          <td className="ps-ctr" style={{ borderRight: bdrLight }}>{line.unit || ''}</td>
+                          <td className="ps-ctr" style={{ borderRight: bdrLight }}>{line.discountPct && line.discountPct > 0 ? `${line.discountPct}%` : '-'}</td>
+                          <td className="ps-num" style={{ fontWeight: 600 }}>{fmtNum(lineBase)}</td>
                         </tr>
                       );
                     })}
+                    {Array.from({ length: Math.max(0, 7 - lines.length) }).map((_, si) => (
+                      <tr key={`pad-s-${si}`} className="ps-pad-row">
+                        <td style={{ borderRight: bdrLight }} />
+                        {hasPkgsCol && <td style={{ borderRight: bdrLight }} />}
+                        <td style={{ borderRight: bdrLight }} />
+                        <td style={{ borderRight: bdrLight }} />
+                        <td style={{ borderRight: bdrLight }} />
+                        <td style={{ borderRight: bdrLight }} />
+                        <td style={{ borderRight: bdrLight }} />
+                        <td style={{ borderRight: bdrLight }} />
+                        <td />
+                      </tr>
+                    ))}
                     {/* Subtotals inside grid */}
-                    <tr style={{ borderTop: bdrLight }}>
+                    <tr className="ps-subtotal" style={{ borderTop: bdrLight }}>
                       <td style={{ borderRight: bdrLight }} colSpan={hasPkgsCol ? 2 : 1} />
-                      <td style={{ padding: '4px 7px', borderRight: bdrLight, textAlign: 'right', fontWeight: 700 }}>Taxable Value (Net)</td>
+                      <td style={{ borderRight: bdrLight, textAlign: 'right', fontWeight: 700 }}>Taxable Value (Net)</td>
                       <td style={{ borderRight: bdrLight }} /><td style={{ borderRight: bdrLight }} /><td style={{ borderRight: bdrLight }} /><td style={{ borderRight: bdrLight }} /><td style={{ borderRight: bdrLight }} />
-                      <td style={{ padding: '4px 7px', textAlign: 'right', fontWeight: 700 }}>{fmtNum(base)}</td>
+                      <td className="ps-num" style={{ fontWeight: 700 }}>{fmtNum(base)}</td>
                     </tr>
                     {tax > 0 && (isInterState ? (
-                      <tr>
+                      <tr className="ps-subtotal">
                         <td style={{ borderRight: bdrLight }} colSpan={hasPkgsCol ? 2 : 1} />
-                        <td style={{ padding: '3px 7px', borderRight: bdrLight, textAlign: 'right', fontStyle: 'italic' }}>Outward IGST ({taxRate}%)</td>
+                        <td style={{ borderRight: bdrLight, textAlign: 'right', fontStyle: 'italic' }}>Outward IGST ({taxRate}%)</td>
                         <td style={{ borderRight: bdrLight }} /><td style={{ borderRight: bdrLight }} /><td style={{ borderRight: bdrLight }} /><td style={{ borderRight: bdrLight }} /><td style={{ borderRight: bdrLight }} />
-                        <td style={{ padding: '3px 7px', textAlign: 'right' }}>{fmtNum(tax)}</td>
+                        <td className="ps-num">{fmtNum(tax)}</td>
                       </tr>
                     ) : (
                       <>
-                        <tr>
+                        <tr className="ps-subtotal">
                           <td style={{ borderRight: bdrLight }} colSpan={hasPkgsCol ? 2 : 1} />
-                          <td style={{ padding: '3px 7px', borderRight: bdrLight, textAlign: 'right', fontStyle: 'italic' }}>Outward CGST ({halfRate}%)</td>
+                          <td style={{ borderRight: bdrLight, textAlign: 'right', fontStyle: 'italic' }}>Outward CGST ({halfRate}%)</td>
                           <td style={{ borderRight: bdrLight }} /><td style={{ borderRight: bdrLight }} /><td style={{ borderRight: bdrLight }} /><td style={{ borderRight: bdrLight }} /><td style={{ borderRight: bdrLight }} />
-                          <td style={{ padding: '3px 7px', textAlign: 'right' }}>{fmtNum(halfTax)}</td>
+                          <td className="ps-num">{fmtNum(halfTax)}</td>
                         </tr>
-                        <tr>
+                        <tr className="ps-subtotal">
                           <td style={{ borderRight: bdrLight }} colSpan={hasPkgsCol ? 2 : 1} />
-                          <td style={{ padding: '3px 7px', borderRight: bdrLight, textAlign: 'right', fontStyle: 'italic' }}>Outward SGST ({halfRate}%)</td>
+                          <td style={{ borderRight: bdrLight, textAlign: 'right', fontStyle: 'italic' }}>Outward SGST ({halfRate}%)</td>
                           <td style={{ borderRight: bdrLight }} /><td style={{ borderRight: bdrLight }} /><td style={{ borderRight: bdrLight }} /><td style={{ borderRight: bdrLight }} /><td style={{ borderRight: bdrLight }} />
-                          <td style={{ padding: '3px 7px', textAlign: 'right' }}>{fmtNum(amount(tax - halfTax))}</td>
+                          <td className="ps-num">{fmtNum(amount(tax - halfTax))}</td>
                         </tr>
                       </>
                     ))}
                     {Math.abs(roundOff) >= 0.005 && (
-                      <tr>
+                      <tr className="ps-subtotal">
                         <td style={{ borderRight: bdrLight }} colSpan={hasPkgsCol ? 2 : 1} />
-                        <td style={{ padding: '3px 7px', borderRight: bdrLight, textAlign: 'right', fontStyle: 'italic' }}>Round Off / Adjust</td>
+                        <td style={{ borderRight: bdrLight, textAlign: 'right', fontStyle: 'italic' }}>Round Off / Adjust</td>
                         <td style={{ borderRight: bdrLight }} /><td style={{ borderRight: bdrLight }} /><td style={{ borderRight: bdrLight }} /><td style={{ borderRight: bdrLight }} /><td style={{ borderRight: bdrLight }} />
-                        <td style={{ padding: '3px 7px', textAlign: 'right' }}>{roundOff > 0 ? '' : '−'}{fmtNum(Math.abs(roundOff))}</td>
+                        <td className="ps-num">{roundOff > 0 ? '' : '−'}{fmtNum(Math.abs(roundOff))}</td>
                       </tr>
                     )}
-                    <tr style={{ borderTop: bdr, borderBottom: bdr, fontWeight: 800, background: '#f8fafc' }}>
+                    <tr className="ps-grand" style={{ borderTop: bdr, borderBottom: bdr }}>
                       <td style={{ borderRight: bdrLight }} colSpan={hasPkgsCol ? 2 : 1} />
-                      <td style={{ padding: '5px 7px', borderRight: bdrLight }}>
-                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
-                          <span style={{ fontWeight: 800, color: '#0f172a' }}>
-                            {[formattedParcels, totalNetWeightDisplay(totalWeightKg)].filter(Boolean).join('  ·  ')}
+                      <td style={{ borderRight: bdrLight }}>
+                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '6px' }}>
+                          <span style={{ whiteSpace: 'nowrap' }}>
+                            {[formattedParcels, totalNetWeightDisplay(totalWeightKg)].filter(Boolean).join(' · ')}
                           </span>
                           <span>Total</span>
                         </div>
                       </td>
-                      <td style={{ borderRight: bdrLight }} />
-                      <td style={{ borderRight: bdrLight }} />
-                      <td style={{ borderRight: bdrLight }} /><td style={{ borderRight: bdrLight }} /><td style={{ borderRight: bdrLight }} />
-                      <td style={{ padding: '5px 7px', textAlign: 'right', fontSize: '11.5px' }}>{formatPrintCurrency(total, currency, locale)}</td>
+                      <td style={{ borderRight: bdrLight }} /><td style={{ borderRight: bdrLight }} /><td style={{ borderRight: bdrLight }} /><td style={{ borderRight: bdrLight }} /><td style={{ borderRight: bdrLight }} />
+                      <td className="ps-num">
+                        <span>{currency === 'INR' ? '₹' : `${currency} `}</span>
+                        <span>{fmtNum(total)}</span>
+                      </td>
                     </tr>
                   </tbody>
                 </table>
 
+                <div className="ps-classic-bottom-anchor">
                 {/* Amount Chargeable in words */}
-                <div style={{ display: 'flex', justifyContent: 'space-between', padding: '5px 9px', borderBottom: bdr, fontSize: '9.5px' }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', padding: '6px 10px', borderTop: bdr, borderBottom: bdr, fontSize: '10px', marginTop: '-1px' }}>
                   <span>Amount Chargeable (in words): <strong>{amountToWords(total, currency)}</strong></span>
                   <span style={{ fontStyle: 'italic' }}>E. &amp; O.E</span>
                 </div>
@@ -1192,28 +1328,28 @@ export function SalesInvoicePrint({
                 {/* Grouped HSN/SAC Tax Summary Table (optional via Company Profile checkbox) */}
                 {prefs.showHsnSummary && tax > 0 && hsnSummary.length > 0 && (
                   <>
-                    <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '9.2px', borderBottom: bdr }}>
+                    <table className="ps-hsn-tbl" style={{ borderBottom: bdr }}>
                       <thead>
-                        <tr style={{ borderBottom: bdrLight, background: '#f8fafc' }}>
-                          <th rowSpan={2} style={{ padding: '4px 6px', borderRight: bdrLight, textAlign: 'left' }}>HSN/SAC</th>
-                          <th rowSpan={2} style={{ padding: '4px 6px', borderRight: bdrLight, textAlign: 'right' }}>Taxable Value</th>
+                        <tr style={{ borderBottom: bdrLight }}>
+                          <th rowSpan={2} style={{ borderRight: bdrLight, width: isInterState ? '18%' : '14%', textAlign: 'left' }}>HSN/SAC</th>
+                          <th rowSpan={2} className="ps-num" style={{ borderRight: bdrLight, width: isInterState ? '24%' : '18%' }}>Taxable Value</th>
                           {isInterState ? (
-                            <th colSpan={2} style={{ padding: '3px 6px', borderRight: bdrLight, borderBottom: bdrLight, textAlign: 'center' }}>IGST</th>
+                            <th colSpan={2} className="ps-ctr" style={{ borderRight: bdrLight, borderBottom: bdrLight, width: '32%' }}>IGST</th>
                           ) : (
                             <>
-                              <th colSpan={2} style={{ padding: '3px 6px', borderRight: bdrLight, borderBottom: bdrLight, textAlign: 'center' }}>CGST</th>
-                              <th colSpan={2} style={{ padding: '3px 6px', borderRight: bdrLight, borderBottom: bdrLight, textAlign: 'center' }}>SGST/UTGST</th>
+                              <th colSpan={2} className="ps-ctr" style={{ borderRight: bdrLight, borderBottom: bdrLight, width: '23%' }}>CGST</th>
+                              <th colSpan={2} className="ps-ctr" style={{ borderRight: bdrLight, borderBottom: bdrLight, width: '23%' }}>SGST/UTGST</th>
                             </>
                           )}
-                          <th rowSpan={2} style={{ padding: '4px 6px', textAlign: 'right' }}>Total Tax Amount</th>
+                          <th rowSpan={2} className="ps-num" style={{ width: isInterState ? '26%' : '22%' }}>Total Tax Amount</th>
                         </tr>
-                        <tr style={{ borderBottom: bdrLight, background: '#f8fafc' }}>
+                        <tr style={{ borderBottom: bdrLight }}>
                           {isInterState ? (
-                            <><th style={{ padding: '2px 5px', borderRight: bdrLight, textAlign: 'right' }}>Rate</th><th style={{ padding: '2px 5px', borderRight: bdrLight, textAlign: 'right' }}>Amount</th></>
+                            <><th className="ps-num" style={{ borderRight: bdrLight, width: '10%' }}>Rate</th><th className="ps-num" style={{ borderRight: bdrLight, width: '22%' }}>Amount</th></>
                           ) : (
                             <>
-                              <th style={{ padding: '2px 5px', borderRight: bdrLight, textAlign: 'right' }}>Rate</th><th style={{ padding: '2px 5px', borderRight: bdrLight, textAlign: 'right' }}>Amount</th>
-                              <th style={{ padding: '2px 5px', borderRight: bdrLight, textAlign: 'right' }}>Rate</th><th style={{ padding: '2px 5px', borderRight: bdrLight, textAlign: 'right' }}>Amount</th>
+                              <th className="ps-num" style={{ borderRight: bdrLight, width: '8%' }}>Rate</th><th className="ps-num" style={{ borderRight: bdrLight, width: '15%' }}>Amount</th>
+                              <th className="ps-num" style={{ borderRight: bdrLight, width: '8%' }}>Rate</th><th className="ps-num" style={{ borderRight: bdrLight, width: '15%' }}>Amount</th>
                             </>
                           )}
                         </tr>
@@ -1223,45 +1359,45 @@ export function SalesInvoicePrint({
                           const rHalf = Number((row.taxAmt / 2).toFixed(2));
                           const rHalfRate = Number((row.rate / 2).toFixed(2));
                           return (
-                            <tr key={`${row.hsn}-${row.rate}`} style={{ borderBottom: '1px solid #e2e8f0' }}>
-                              <td style={{ padding: '3px 6px', borderRight: bdrLight, fontFamily: 'monospace' }}>{row.hsn}</td>
-                              <td style={{ padding: '3px 6px', borderRight: bdrLight, textAlign: 'right' }}>{fmtNum(row.taxable)}</td>
+                            <tr key={`${row.hsn}-${row.rate}`}>
+                              <td style={{ borderRight: bdrLight, fontFamily: 'monospace' }}>{row.hsn}</td>
+                              <td className="ps-num" style={{ borderRight: bdrLight }}>{fmtNum(row.taxable)}</td>
                               {isInterState ? (
-                                <><td style={{ padding: '3px 5px', borderRight: bdrLight, textAlign: 'right' }}>{row.rate}%</td><td style={{ padding: '3px 5px', borderRight: bdrLight, textAlign: 'right' }}>{fmtNum(row.taxAmt)}</td></>
+                                <><td className="ps-num" style={{ borderRight: bdrLight }}>{row.rate}%</td><td className="ps-num" style={{ borderRight: bdrLight }}>{fmtNum(row.taxAmt)}</td></>
                               ) : (
                                 <>
-                                  <td style={{ padding: '3px 5px', borderRight: bdrLight, textAlign: 'right' }}>{rHalfRate}%</td><td style={{ padding: '3px 5px', borderRight: bdrLight, textAlign: 'right' }}>{fmtNum(rHalf)}</td>
-                                  <td style={{ padding: '3px 5px', borderRight: bdrLight, textAlign: 'right' }}>{rHalfRate}%</td><td style={{ padding: '3px 5px', borderRight: bdrLight, textAlign: 'right' }}>{fmtNum(amount(row.taxAmt - rHalf))}</td>
+                                  <td className="ps-num" style={{ borderRight: bdrLight }}>{rHalfRate}%</td><td className="ps-num" style={{ borderRight: bdrLight }}>{fmtNum(rHalf)}</td>
+                                  <td className="ps-num" style={{ borderRight: bdrLight }}>{rHalfRate}%</td><td className="ps-num" style={{ borderRight: bdrLight }}>{fmtNum(amount(row.taxAmt - rHalf))}</td>
                                 </>
                               )}
-                              <td style={{ padding: '3px 6px', textAlign: 'right', fontWeight: 700 }}>{fmtNum(row.taxAmt)}</td>
+                              <td className="ps-num" style={{ fontWeight: 700 }}>{fmtNum(row.taxAmt)}</td>
                             </tr>
                           );
                         })}
-                        <tr style={{ borderTop: bdrLight, fontWeight: 800, background: '#f8fafc' }}>
-                          <td style={{ padding: '3px 6px', borderRight: bdrLight, textAlign: 'right' }}>Total</td>
-                          <td style={{ padding: '3px 6px', borderRight: bdrLight, textAlign: 'right' }}>{fmtNum(base)}</td>
+                        <tr className="ps-hsn-total" style={{ borderTop: bdrLight }}>
+                          <td style={{ borderRight: bdrLight, textAlign: 'right' }}>Total</td>
+                          <td className="ps-num" style={{ borderRight: bdrLight }}>{fmtNum(base)}</td>
                           {isInterState ? (
-                            <><td style={{ borderRight: bdrLight }} /><td style={{ padding: '3px 5px', borderRight: bdrLight, textAlign: 'right' }}>{fmtNum(tax)}</td></>
+                            <><td style={{ borderRight: bdrLight }} /><td className="ps-num" style={{ borderRight: bdrLight }}>{fmtNum(tax)}</td></>
                           ) : (
                             <>
-                              <td style={{ borderRight: bdrLight }} /><td style={{ padding: '3px 5px', borderRight: bdrLight, textAlign: 'right' }}>{fmtNum(halfTax)}</td>
-                              <td style={{ borderRight: bdrLight }} /><td style={{ padding: '3px 5px', borderRight: bdrLight, textAlign: 'right' }}>{fmtNum(amount(tax - halfTax))}</td>
+                              <td style={{ borderRight: bdrLight }} /><td className="ps-num" style={{ borderRight: bdrLight }}>{fmtNum(halfTax)}</td>
+                              <td style={{ borderRight: bdrLight }} /><td className="ps-num" style={{ borderRight: bdrLight }}>{fmtNum(amount(tax - halfTax))}</td>
                             </>
                           )}
-                          <td style={{ padding: '3px 6px', textAlign: 'right' }}>{fmtNum(tax)}</td>
+                          <td className="ps-num">{fmtNum(tax)}</td>
                         </tr>
                       </tbody>
                     </table>
-                    <div style={{ padding: '4px 9px', borderBottom: bdr, fontSize: '9.2px' }}>
+                    <div style={{ padding: '5px 10px', borderBottom: bdr, fontSize: '9.8px' }}>
                       Tax Amount (in words): <strong>{amountToWords(tax, currency)}</strong>
                     </div>
                   </>
                 )}
 
                 {/* Bottom Box: Bank Details + Declaration | QR | Authorised Signatory */}
-                <div style={{ display: 'grid', gridTemplateColumns: prefs.showBankQr && company.upiId ? '1.45fr 0.6fr 0.95fr' : '1.7fr 1fr', minHeight: '92px' }}>
-                  <div style={{ padding: '7px 9px', borderRight: bdrLight, display: 'flex', flexDirection: 'column', justifyContent: 'space-between', fontSize: '9.2px' }}>
+                <div style={{ display: 'grid', gridTemplateColumns: prefs.showBankQr && company.upiId ? '1.45fr 0.6fr 0.95fr' : '1.7fr 1fr', minHeight: '110px' }}>
+                  <div style={{ padding: '8px 10px', borderRight: bdrLight, display: 'flex', flexDirection: 'column', justifyContent: 'space-between', fontSize: '9.8px' }}>
                     {prefs.showBankQr && (
                       <div>
                         <strong>Company&apos;s Bank Details</strong><br />
@@ -1271,31 +1407,32 @@ export function SalesInvoicePrint({
                         {company.upiId && <>UPI ID: <strong>{company.upiId}</strong></>}
                       </div>
                     )}
-                    <div style={{ marginTop: '6px', fontSize: '8.8px', color: '#334155' }}>
+                    <div style={{ marginTop: '8px', fontSize: '9.2px', color: '#334155' }}>
                       <strong>Declaration:</strong> We declare that this invoice shows the actual price of the goods described and that all particulars are true and correct.
                     </div>
                   </div>
                   {prefs.showBankQr && company.upiId && (
-                    <div style={{ padding: '6px', borderRight: bdrLight, display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', gap: '2px' }}>
+                    <div style={{ padding: '7px', borderRight: bdrLight, display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', gap: '3px' }}>
                       <LocalQrImage
                         value={`upi://pay?pa=${company.upiId}&pn=${company.bankAccountName || company.name}&am=${total.toFixed(2)}&cu=${currency}`}
-                        size={64}
+                        size={74}
                         alt="UPI QR"
                       />
-                      <span style={{ fontSize: '7.5px', fontWeight: 700, color: '#334155' }}>SCAN &amp; PAY</span>
+                      <span style={{ fontSize: '8px', fontWeight: 700, color: '#334155' }}>SCAN &amp; PAY</span>
                     </div>
                   )}
-                  <div style={{ padding: '7px 9px', display: 'flex', flexDirection: 'column', justifyContent: 'space-between', alignItems: 'flex-end', textAlign: 'right' }}>
-                    <strong style={{ fontSize: '9.5px' }}>for {company.name}</strong>
-                    <div style={{ borderTop: '1px solid #94a3b8', paddingTop: '3px', width: '130px', textAlign: 'center', fontSize: '9.2px', fontWeight: 700 }}>
+                  <div style={{ padding: '8px 10px', display: 'flex', flexDirection: 'column', justifyContent: 'space-between', alignItems: 'flex-end', textAlign: 'right' }}>
+                    <strong style={{ fontSize: '10.2px' }}>for {company.name}</strong>
+                    <div style={{ borderTop: '1px solid #94a3b8', paddingTop: '4px', width: '140px', textAlign: 'center', fontSize: '9.8px', fontWeight: 700 }}>
                       {authorizedSignatory || 'Authorised Signatory'}
                     </div>
                   </div>
                 </div>
+                </div>
               </div>
             </div>
 
-            <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '8.8px', color: '#64748b', marginTop: '6px' }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '9.2px', color: '#64748b', marginTop: '6px' }}>
               <span>This is a Computer Generated Invoice</span>
               <span>Page {copyIdx + 1} of {copyLabels.length}</span>
             </div>
@@ -1884,6 +2021,7 @@ export function PurchaseBillPrint({
   taxRate = 18,
   taxType = 'CGST_SGST',
   approvalStatus = 'POSTED',
+  displayPrefs,
   onClose,
   supplierInvoiceNo,
   transportMode,
@@ -1898,6 +2036,360 @@ export function PurchaseBillPrint({
   const isInterState = String(taxType || '').toUpperCase() === 'IGST';
   const halfRate = Number((Number(taxRate || 0) / 2).toFixed(2));
   const halfTax = Number((tax / 2).toFixed(2));
+
+  const prefs = {
+    style: displayPrefs?.invoice_style || 'classic',
+    showLogo: displayPrefs?.inv_show_logo ?? true,
+    showPhoneEmail: displayPrefs?.inv_show_phone_email ?? true,
+    showFactory: displayPrefs?.inv_show_factory_address ?? false,
+    showCoPan: displayPrefs?.inv_show_pan ?? false,
+    showMsme: displayPrefs?.inv_show_msme ?? false,
+    showCin: displayPrefs?.inv_show_cin ?? false,
+    showHsnSummary: displayPrefs?.inv_show_hsn_summary ?? true,
+    hsnDigits: (displayPrefs?.hsn_digits || 8) as 4 | 6 | 8,
+  };
+  const fmtHsn = (code?: string): string => {
+    const raw = String(code || '').trim().replace(/\s+/g, '');
+    if (!raw || raw === '-') return '-';
+    return raw.length > prefs.hsnDigits ? raw.slice(0, prefs.hsnDigits) : raw;
+  };
+  const fmtNum = (n: number) =>
+    new Intl.NumberFormat(locale, { minimumFractionDigits: 2, maximumFractionDigits: 2 }).format(Number.isFinite(n) ? n : 0);
+
+  if (prefs.style === 'classic') {
+    const bdr = '1px solid #334155';
+    const bdrLight = '1px solid #64748b';
+    const hsnSummary = (() => {
+      const map = new Map<string, { hsn: string; taxable: number; rate: number; taxAmt: number }>();
+      const baseFallback = base > 0 ? base : 1;
+      lines.forEach((l) => {
+        const hsn = (l.hsnCode && l.hsnCode !== '-') ? fmtHsn(l.hsnCode) : 'NA';
+        const lBase = amount(l.lineTotal ?? l.quantity * l.unitPrice);
+        const lRate = Number(l.gstRate ?? taxRate ?? 0);
+        const lTax = amount((lBase / baseFallback) * tax);
+        const key = `${hsn}|${lRate}`;
+        const cur = map.get(key) || { hsn, taxable: 0, rate: lRate, taxAmt: 0 };
+        cur.taxable += lBase;
+        cur.taxAmt += lTax;
+        map.set(key, cur);
+      });
+      return Array.from(map.values()).sort((a, b) => a.hsn.localeCompare(b.hsn));
+    })();
+
+    return (
+      <section ref={rootRef} className="print-suite-root print-suite-invoice">
+        <PrintStyles />
+        <PrintToolbar title={`PURCHASE BILL · ${billNumber}`} onPrint={print} onClose={onClose} />
+        <article
+          className="ps-sheet"
+          style={{
+            display: 'flex',
+            flexDirection: 'column',
+            justifyContent: 'space-between',
+            fontFamily: "'Segoe UI', Arial, sans-serif",
+            color: '#0f172a',
+          }}
+        >
+          <div>
+            <div style={{ textAlign: 'center', marginBottom: '7px' }}>
+              <div style={{ fontSize: '17px', fontWeight: 800, letterSpacing: '0.06em', color: '#0f172a' }}>
+                PURCHASE BILL / INWARD VOUCHER
+              </div>
+              <div style={{ fontSize: '10.5px', color: '#475569', fontStyle: 'italic' }}>
+                ({approvalStatus} · {status})
+              </div>
+            </div>
+
+            <div className="ps-classic-frame">
+              {/* Row 1: Company | Bill Meta */}
+              <div style={{ display: 'grid', gridTemplateColumns: '1.1fr 1fr', borderBottom: bdr }}>
+                <div style={{ padding: '8px 10px', borderRight: bdr, display: 'flex', gap: '12px', alignItems: 'center' }}>
+                  {prefs.showLogo && (
+                    company.logoDataUrl ? (
+                      <img src={company.logoDataUrl} alt={company.name} style={{ width: '80px', height: '80px', objectFit: 'contain', flexShrink: 0 }} />
+                    ) : String(company.name || '').toLowerCase().includes('unitbiz') ? (
+                      <svg xmlns="http://www.w3.org/2000/svg" viewBox="24 22 192 204" width="76" height="80" style={{ flexShrink: 0, display: 'block' }} aria-label="UnitBiz Logo">
+                        <defs>
+                          <linearGradient id="ubNavyP" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stopColor="#1e3a8a" /><stop offset="100%" stopColor="#0f172a" /></linearGradient>
+                          <linearGradient id="ubBlueP" x1="0" y1="1" x2="1" y2="0"><stop offset="0%" stopColor="#0369a1" /><stop offset="100%" stopColor="#0ea5e9" /></linearGradient>
+                          <linearGradient id="ubArrowP" x1="0" y1="1" x2="1" y2="0"><stop offset="0%" stopColor="#0284c7" /><stop offset="100%" stopColor="#38bdf8" /></linearGradient>
+                        </defs>
+                        <rect width="240" height="240" fill="#ffffff" />
+                        <rect x="64" y="96" width="20" height="48" rx="4" fill="#bae6fd" />
+                        <rect x="92" y="74" width="20" height="70" rx="4" fill="#7dd3fc" />
+                        <rect x="120" y="52" width="20" height="92" rx="4" fill="#38bdf8" />
+                        <path d="M36 42 H66 V108 C66 130 80 142 98 142 C116 142 126 131 126 112 V42 H154 V114 C154 148 132 168 96 168 C58 168 36 146 36 110 Z" fill="url(#ubNavyP)" />
+                        <path d="M122 42 H166 C192 42 206 54 206 74 C206 87 199 97 186 101 C202 105 212 117 212 134 C212 156 195 168 166 168 H122 V42 Z M150 66 V93 H164 C174 93 179 88 179 79 C179 71 174 66 164 66 H150 Z M150 115 V144 H166 C177 144 184 139 184 129 C184 120 177 115 166 115 H150 Z" fill="url(#ubBlueP)" />
+                        <path d="M38 140 C78 132 126 98 176 44 L162 40 L204 28 L194 70 L185 56 C138 112 88 146 42 152 Z" fill="url(#ubArrowP)" stroke="#ffffff" strokeWidth="4" strokeLinejoin="round" />
+                        <text x="120" y="216" textAnchor="middle" fontFamily="Segoe UI, Arial, sans-serif" fontSize="48" fontWeight="900" fontStyle="italic" letterSpacing="-1">
+                          <tspan fill="#0f172a">Unit</tspan><tspan fill="#0284c7">Biz</tspan>
+                        </text>
+                      </svg>
+                    ) : null
+                  )}
+                  <div style={{ flex: 1, minWidth: 0 }}>
+                    <div style={{ fontSize: '15px', fontWeight: 800, marginBottom: '3px' }}>{company.name}</div>
+                    {company.address && <div>{company.address}</div>}
+                    {prefs.showFactory && company.factoryAddress && <div><strong>Factory:</strong> {company.factoryAddress}</div>}
+                    {prefs.showPhoneEmail && company.phone && <div><strong>Ph:</strong> {company.phone}</div>}
+                    {prefs.showPhoneEmail && company.email && <div><strong>Email:</strong> {company.email}</div>}
+                    {company.taxId && <div><strong>GSTIN/UIN:</strong> <strong>{company.taxId}</strong></div>}
+                    {prefs.showCoPan && company.registrationId && <div><strong>PAN:</strong> {company.registrationId}</div>}
+                    {company.state && <div><strong>State Name:</strong> {company.state}</div>}
+                    {prefs.showMsme && company.msmeNo && <div><strong>MSME:</strong> {company.msmeNo}</div>}
+                    {prefs.showCin && company.cinNo && <div><strong>CIN/LLP:</strong> {company.cinNo}</div>}
+                  </div>
+                </div>
+                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr' }}>
+                  <div style={{ padding: '5px 8px', borderRight: bdrLight, borderBottom: bdrLight }}>
+                    <div style={{ fontSize: '9px', color: '#475569' }}>Voucher No.</div>
+                    <div style={{ fontWeight: 800, fontSize: '11.2px' }}>{billNumber}</div>
+                  </div>
+                  <div style={{ padding: '5px 8px', borderBottom: bdrLight }}>
+                    <div style={{ fontSize: '9px', color: '#475569' }}>Bill Date</div>
+                    <div style={{ fontWeight: 800, fontSize: '11.2px' }}>{printDate(billDate, locale)}</div>
+                  </div>
+                  <div style={{ padding: '5px 8px', borderRight: bdrLight, borderBottom: bdrLight }}>
+                    <div style={{ fontSize: '9px', color: '#475569' }}>Supplier Inv #</div>
+                    <div style={{ fontWeight: 700 }}>{supplierInvoiceNo || '—'}</div>
+                  </div>
+                  <div style={{ padding: '5px 8px', borderBottom: bdrLight }}>
+                    <div style={{ fontSize: '9px', color: '#475569' }}>Due Date</div>
+                    <div style={{ fontWeight: 700 }}>{dueDate ? printDate(dueDate, locale) : '—'}</div>
+                  </div>
+                  <div style={{ padding: '5px 8px', borderRight: bdrLight }}>
+                    <div style={{ fontSize: '9px', color: '#475569' }}>Receipt Mode</div>
+                    <div style={{ fontWeight: 700 }}>{transportMode || '—'}</div>
+                  </div>
+                  <div style={{ padding: '5px 8px' }}>
+                    <div style={{ fontSize: '9px', color: '#475569' }}>Dispatch / LR / Vehicle</div>
+                    <div style={{ fontWeight: 700, whiteSpace: 'nowrap' }}>{transportRef || '—'}</div>
+                  </div>
+                </div>
+              </div>
+
+              {/* Row 2: Supplier | ITC & Place of Supply */}
+              <div style={{ display: 'grid', gridTemplateColumns: '1.1fr 1fr', borderBottom: bdr }}>
+                <div style={{ padding: '7px 10px', borderRight: bdr }}>
+                  <div style={{ fontSize: '9px', color: '#475569', fontWeight: 700 }}>Supplier / Vendor (Billed From)</div>
+                  <div style={{ fontSize: '12.5px', fontWeight: 800, marginTop: '2px' }}>{supplier.name}</div>
+                  {supplier.address && <div>{supplier.address}</div>}
+                  <div><strong>GSTIN/UIN:</strong> <strong>{supplier.taxId || 'Unregistered'}</strong></div>
+                  {supplier.state && <div><strong>State Name:</strong> {supplier.state}</div>}
+                  {supplier.phone && <div><strong>Contact:</strong> {supplier.phone}</div>}
+                </div>
+                <div style={{ padding: '7px 10px' }}>
+                  <div style={{ fontSize: '9px', color: '#475569', fontWeight: 700 }}>Place of Supply &amp; ITC Status</div>
+                  <div style={{ fontWeight: 700, marginTop: '3px' }}>
+                    {isInterState ? 'Inter-State Supply (IGST)' : `Intra-State (${company.state || 'Local GST'})`}
+                  </div>
+                  <div style={{ marginTop: '3px', fontWeight: 700, color: supplier.taxId ? '#15803d' : '#475569' }}>
+                    {supplier.taxId ? 'Eligible for GSTR-2B Input Tax Credit' : 'Unregistered Purchase (No ITC)'}
+                  </div>
+                  <div style={{ marginTop: '3px' }}>
+                    <strong>Payment Status:</strong> {status} · <strong>Voucher:</strong> {approvalStatus}
+                  </div>
+                </div>
+              </div>
+
+              {/* Row 3: Line Items */}
+              <table className="ps-classic-tbl">
+                <thead>
+                  <tr style={{ borderBottom: bdr }}>
+                    <th className="ps-ctr" style={{ borderRight: bdrLight, width: '5%' }}>Sl<br />No.</th>
+                    <th style={{ borderRight: bdrLight, width: '32%' }}>Description of Goods</th>
+                    <th className="ps-ctr" style={{ borderRight: bdrLight, width: '11%' }}>HSN/SAC</th>
+                    <th className="ps-num" style={{ borderRight: bdrLight, width: '11%' }}>Quantity</th>
+                    <th className="ps-num" style={{ borderRight: bdrLight, width: '9%' }}>Rate</th>
+                    <th className="ps-ctr" style={{ borderRight: bdrLight, width: '6%' }}>per</th>
+                    <th className="ps-ctr" style={{ borderRight: bdrLight, width: '7%' }}>Disc<br />%</th>
+                    <th className="ps-num" style={{ width: '19%' }}>Amount ({currency === 'INR' ? '₹' : currency})</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {lines.length ? lines.map((line, idx) => {
+                    const ltAmt = amount(line.lineTotal ?? line.quantity * line.unitPrice);
+                    return (
+                      <tr key={`${line.description}-${idx}`} style={{ borderBottom: '1px solid #e2e8f0' }}>
+                        <td className="ps-ctr" style={{ borderRight: bdrLight }}>{idx + 1}</td>
+                        <td style={{ borderRight: bdrLight }}>
+                          <strong>{line.description}</strong>
+                          {line.unitPrice === 0 && <span style={{ marginLeft: '5px', fontSize: '8.5px', fontWeight: 700, border: '1px solid #64748b', padding: '0 3px' }}>FOC</span>}
+                          {(line.lotNumber || line.batchSpecs) && (
+                            <div style={{ fontSize: '8.8px', color: '#475569' }}>
+                              {line.lotNumber ? `Lot: ${line.lotNumber}` : ''}{line.batchSpecs ? ` | ${line.batchSpecs}` : ''}
+                            </div>
+                          )}
+                        </td>
+                        <td className="ps-ctr" style={{ borderRight: bdrLight }}>{fmtHsn(line.hsnCode)}</td>
+                        <td className="ps-num" style={{ borderRight: bdrLight, fontWeight: 700 }}>{fmtNum(line.quantity)}</td>
+                        <td className="ps-num" style={{ borderRight: bdrLight }}>{fmtNum(line.unitPrice)}</td>
+                        <td className="ps-ctr" style={{ borderRight: bdrLight }}>{line.unit || ''}</td>
+                        <td className="ps-ctr" style={{ borderRight: bdrLight }}>{line.discountPct && line.discountPct > 0 ? `${line.discountPct}%` : '-'}</td>
+                        <td className="ps-num" style={{ fontWeight: 600 }}>{fmtNum(ltAmt)}</td>
+                      </tr>
+                    );
+                  }) : <tr><td colSpan={8} style={{ padding: '12px', textAlign: 'center' }}>No purchase lines supplied.</td></tr>}
+                  {Array.from({ length: Math.max(0, 9 - lines.length) }).map((_, si) => (
+                    <tr key={`pad-${si}`} className="ps-pad-row">
+                      <td style={{ borderRight: bdrLight }} />
+                      <td style={{ borderRight: bdrLight }} />
+                      <td style={{ borderRight: bdrLight }} />
+                      <td style={{ borderRight: bdrLight }} />
+                      <td style={{ borderRight: bdrLight }} />
+                      <td style={{ borderRight: bdrLight }} />
+                      <td style={{ borderRight: bdrLight }} />
+                      <td />
+                    </tr>
+                  ))}
+                  <tr className="ps-subtotal" style={{ borderTop: bdrLight }}>
+                    <td style={{ borderRight: bdrLight }} />
+                    <td style={{ borderRight: bdrLight, textAlign: 'right', fontWeight: 700 }}>Taxable Subtotal</td>
+                    <td style={{ borderRight: bdrLight }} /><td style={{ borderRight: bdrLight }} /><td style={{ borderRight: bdrLight }} /><td style={{ borderRight: bdrLight }} /><td style={{ borderRight: bdrLight }} />
+                    <td className="ps-num" style={{ fontWeight: 700 }}>{fmtNum(base)}</td>
+                  </tr>
+                  {tax > 0 && (isInterState ? (
+                    <tr className="ps-subtotal">
+                      <td style={{ borderRight: bdrLight }} />
+                      <td style={{ borderRight: bdrLight, textAlign: 'right', fontStyle: 'italic' }}>Input IGST ITC ({taxRate}%)</td>
+                      <td style={{ borderRight: bdrLight }} /><td style={{ borderRight: bdrLight }} /><td style={{ borderRight: bdrLight }} /><td style={{ borderRight: bdrLight }} /><td style={{ borderRight: bdrLight }} />
+                      <td className="ps-num">{fmtNum(tax)}</td>
+                    </tr>
+                  ) : (
+                    <>
+                      <tr className="ps-subtotal">
+                        <td style={{ borderRight: bdrLight }} />
+                        <td style={{ borderRight: bdrLight, textAlign: 'right', fontStyle: 'italic' }}>Input CGST ITC ({halfRate}%)</td>
+                        <td style={{ borderRight: bdrLight }} /><td style={{ borderRight: bdrLight }} /><td style={{ borderRight: bdrLight }} /><td style={{ borderRight: bdrLight }} /><td style={{ borderRight: bdrLight }} />
+                        <td className="ps-num">{fmtNum(halfTax)}</td>
+                      </tr>
+                      <tr className="ps-subtotal">
+                        <td style={{ borderRight: bdrLight }} />
+                        <td style={{ borderRight: bdrLight, textAlign: 'right', fontStyle: 'italic' }}>Input SGST ITC ({halfRate}%)</td>
+                        <td style={{ borderRight: bdrLight }} /><td style={{ borderRight: bdrLight }} /><td style={{ borderRight: bdrLight }} /><td style={{ borderRight: bdrLight }} /><td style={{ borderRight: bdrLight }} />
+                        <td className="ps-num">{fmtNum(amount(tax - halfTax))}</td>
+                      </tr>
+                    </>
+                  ))}
+                  <tr className="ps-grand" style={{ borderTop: bdr, borderBottom: bdr }}>
+                    <td style={{ borderRight: bdrLight }} />
+                    <td style={{ borderRight: bdrLight, textAlign: 'right' }}>Grand Total Payable</td>
+                    <td colSpan={5} style={{ borderRight: bdrLight }} />
+                    <td className="ps-num">
+                      <span>{currency === 'INR' ? '₹' : `${currency} `}</span>
+                      <span>{fmtNum(total)}</span>
+                    </td>
+                  </tr>
+                </tbody>
+              </table>
+
+              <div className="ps-classic-bottom-anchor">
+              <div style={{ display: 'flex', justifyContent: 'space-between', padding: '6px 10px', borderTop: bdr, borderBottom: bdr, fontSize: '10px', marginTop: '-1px' }}>
+                <span>Bill Total (in words): <strong>{amountToWords(total, currency)}</strong></span>
+                <span style={{ fontStyle: 'italic' }}>E. &amp; O.E</span>
+              </div>
+
+              {/* Grouped HSN/SAC Input Tax Summary */}
+              {prefs.showHsnSummary && tax > 0 && hsnSummary.length > 0 && (
+                <>
+                  <table className="ps-hsn-tbl" style={{ borderBottom: bdr }}>
+                    <thead>
+                      <tr style={{ borderBottom: bdrLight }}>
+                        <th rowSpan={2} style={{ borderRight: bdrLight, width: isInterState ? '18%' : '14%', textAlign: 'left' }}>HSN/SAC</th>
+                        <th rowSpan={2} className="ps-num" style={{ borderRight: bdrLight, width: isInterState ? '24%' : '18%' }}>Taxable Value</th>
+                        {isInterState ? (
+                          <th colSpan={2} className="ps-ctr" style={{ borderRight: bdrLight, borderBottom: bdrLight, width: '32%' }}>IGST</th>
+                        ) : (
+                          <>
+                            <th colSpan={2} className="ps-ctr" style={{ borderRight: bdrLight, borderBottom: bdrLight, width: '23%' }}>CGST</th>
+                            <th colSpan={2} className="ps-ctr" style={{ borderRight: bdrLight, borderBottom: bdrLight, width: '23%' }}>SGST/UTGST</th>
+                          </>
+                        )}
+                        <th rowSpan={2} className="ps-num" style={{ width: isInterState ? '26%' : '22%' }}>Total Tax Amount</th>
+                      </tr>
+                      <tr style={{ borderBottom: bdrLight }}>
+                        {isInterState ? (
+                          <><th className="ps-num" style={{ borderRight: bdrLight, width: '10%' }}>Rate</th><th className="ps-num" style={{ borderRight: bdrLight, width: '22%' }}>Amount</th></>
+                        ) : (
+                          <>
+                            <th className="ps-num" style={{ borderRight: bdrLight, width: '8%' }}>Rate</th><th className="ps-num" style={{ borderRight: bdrLight, width: '15%' }}>Amount</th>
+                            <th className="ps-num" style={{ borderRight: bdrLight, width: '8%' }}>Rate</th><th className="ps-num" style={{ borderRight: bdrLight, width: '15%' }}>Amount</th>
+                          </>
+                        )}
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {hsnSummary.map((row) => {
+                        const rHalf = Number((row.taxAmt / 2).toFixed(2));
+                        const rHalfRate = Number((row.rate / 2).toFixed(2));
+                        return (
+                          <tr key={`${row.hsn}-${row.rate}`}>
+                            <td style={{ borderRight: bdrLight, fontFamily: 'monospace' }}>{row.hsn}</td>
+                            <td className="ps-num" style={{ borderRight: bdrLight }}>{fmtNum(row.taxable)}</td>
+                            {isInterState ? (
+                              <><td className="ps-num" style={{ borderRight: bdrLight }}>{row.rate}%</td><td className="ps-num" style={{ borderRight: bdrLight }}>{fmtNum(row.taxAmt)}</td></>
+                            ) : (
+                              <>
+                                <td className="ps-num" style={{ borderRight: bdrLight }}>{rHalfRate}%</td><td className="ps-num" style={{ borderRight: bdrLight }}>{fmtNum(rHalf)}</td>
+                                <td className="ps-num" style={{ borderRight: bdrLight }}>{rHalfRate}%</td><td className="ps-num" style={{ borderRight: bdrLight }}>{fmtNum(amount(row.taxAmt - rHalf))}</td>
+                              </>
+                            )}
+                            <td className="ps-num" style={{ fontWeight: 700 }}>{fmtNum(row.taxAmt)}</td>
+                          </tr>
+                        );
+                      })}
+                      <tr className="ps-hsn-total" style={{ borderTop: bdrLight }}>
+                        <td style={{ borderRight: bdrLight, textAlign: 'right' }}>Total</td>
+                        <td className="ps-num" style={{ borderRight: bdrLight }}>{fmtNum(base)}</td>
+                        {isInterState ? (
+                          <><td style={{ borderRight: bdrLight }} /><td className="ps-num" style={{ borderRight: bdrLight }}>{fmtNum(tax)}</td></>
+                        ) : (
+                          <>
+                            <td style={{ borderRight: bdrLight }} /><td className="ps-num" style={{ borderRight: bdrLight }}>{fmtNum(halfTax)}</td>
+                            <td style={{ borderRight: bdrLight }} /><td className="ps-num" style={{ borderRight: bdrLight }}>{fmtNum(amount(tax - halfTax))}</td>
+                          </>
+                        )}
+                        <td className="ps-num">{fmtNum(tax)}</td>
+                      </tr>
+                    </tbody>
+                  </table>
+                  <div style={{ padding: '5px 10px', borderBottom: bdr, fontSize: '9.8px' }}>
+                    Total Input Tax Credit (in words): <strong>{amountToWords(tax, currency)}</strong>
+                  </div>
+                </>
+              )}
+
+              {/* Bottom Verification & Signatures */}
+              <div style={{ display: 'grid', gridTemplateColumns: '1.35fr 0.75fr 0.9fr', minHeight: '108px' }}>
+                <div style={{ padding: '8px 10px', borderRight: bdrLight, fontSize: '9.6px', color: '#334155', lineHeight: 1.5 }}>
+                  <strong>Internal Verification &amp; Audit Note:</strong><br />
+                  1. Goods inspected and inwarded into FIFO warehouse stock ledger.<br />
+                  2. Input Tax Credit (ITC) reconciled under GST Section 16.<br />
+                  {notes ? `3. Ref: ${notes}` : '3. Posted to Supplier Creditors & Input GST Ledgers.'}
+                </div>
+                <div style={{ padding: '8px 10px', borderRight: bdrLight, display: 'flex', flexDirection: 'column', justifyContent: 'flex-end', alignItems: 'center' }}>
+                  <div style={{ borderTop: '1px solid #94a3b8', paddingTop: '4px', width: '130px', textAlign: 'center', fontSize: '9.5px', fontWeight: 700 }}>
+                    Store / Inward Receiver
+                  </div>
+                </div>
+                <div style={{ padding: '8px 10px', display: 'flex', flexDirection: 'column', justifyContent: 'space-between', alignItems: 'flex-end', textAlign: 'right' }}>
+                  <strong style={{ fontSize: '10.2px' }}>for {company.name}</strong>
+                  <div style={{ borderTop: '1px solid #94a3b8', paddingTop: '4px', width: '140px', textAlign: 'center', fontSize: '9.5px', fontWeight: 700 }}>
+                    {authorizedSignatory || 'Authorised Signatory'}
+                  </div>
+                </div>
+              </div>
+              </div>
+            </div>
+          </div>
+          <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '9.2px', color: '#64748b', marginTop: '6px' }}>
+            <span>This is a Computer Generated Purchase Voucher</span>
+            <span>Page 1 of 1</span>
+          </div>
+        </article>
+      </section>
+    );
+  }
 
   return (
     <section ref={rootRef} className="print-suite-root print-suite-invoice">

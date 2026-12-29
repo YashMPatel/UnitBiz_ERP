@@ -2518,14 +2518,19 @@ export function BuyingPanel(props: PanelProps) {
             supplierInvoiceNo={String((printBill.metadata as any)?.supplier_bill_no || '')}
             transportMode={String((printBill.metadata as any)?.receipt_mode || '')}
             transportRef={String((printBill.metadata as any)?.transport_ref || '')}
+            displayPrefs={props.company.features}
             company={{
               name: props.company.name,
-              address: (props.company as any).address || 'Plot 42, GIDC Industrial Estate, Odhav, Ahmedabad, Gujarat - 382415',
-              taxId: (props.company as any).gstin || (props.company as any).tax_id || '24AABCU9603R1ZM',
-              registrationId: (props.company as any).pan || 'AABCU9603R',
-              state: (props.company as any).state || (props.company.country === 'IN' ? 'Gujarat (24)' : props.company.country),
-              phone: (props.company as any).phone || '+91 79 2287 4410',
-              email: (props.company as any).email || 'accounts@unitbiz.in',
+              logoDataUrl: props.company.logo_data_url || '',
+              address: props.company.address || 'Plot 101, Demo Industrial Park, Ahmedabad, Gujarat - 382415',
+              factoryAddress: props.company.factory_address || '',
+              taxId: props.company.gstin || '24AAACD0000A1Z5',
+              registrationId: props.company.pan || 'AAACD0000A',
+              state: props.company.state || (props.company.country === 'IN' ? 'Gujarat, Code : 24' : props.company.country),
+              phone: props.company.phone || '+91 90000 00001',
+              email: props.company.email || 'billing@demoerp.example',
+              msmeNo: props.company.msme_no || '',
+              cinNo: props.company.cin_no || '',
               bankName: props.company.bank_name,
               bankBranch: props.company.bank_branch,
               bankAccountName: props.company.bank_account_name,
@@ -2535,7 +2540,19 @@ export function BuyingPanel(props: PanelProps) {
             }}
             supplier={(() => {
               const sObj = suppliers.find((s) => s.id === printBill.party_id || s.name === printBill.party);
-              return { name: printBill.party || 'Supplier', taxId: printBill.party_tax_id || sObj?.tax_id, address: (sObj as any)?.address, state: (sObj as any)?.state };
+              const cleanAddr = String(sObj?.address || '').replace(/,\s*,+/g, ', ').replace(/\s+/g, ' ').replace(/[\s,]+$/, '').trim();
+              const cityRaw = String(sObj?.city || '').replace(/,\s*,+/g, ', ').replace(/\s+/g, ' ').replace(/[\s,]+$/, '').trim();
+              const pinRaw = String(sObj?.postal_code || '').trim();
+              const includeCity = cityRaw && !cleanAddr.toLowerCase().includes(cityRaw.toLowerCase());
+              const cityPin = [includeCity ? cityRaw : '', pinRaw].filter(Boolean).join(' - ');
+              const fullAddr = [cleanAddr, cityPin].filter(Boolean).join(includeCity ? ', ' : (pinRaw ? ' - ' : '')).replace(/,\s*,+/g, ', ');
+              return {
+                name: printBill.party || 'Supplier',
+                taxId: printBill.party_tax_id || sObj?.tax_id,
+                address: fullAddr || sObj?.address,
+                state: sObj?.state,
+                phone: sObj?.phone,
+              };
             })()}
             billNumber={printBill.number}
             billDate={printBill.date}
@@ -2548,9 +2565,12 @@ export function BuyingPanel(props: PanelProps) {
               item_name: printBill.narration, quantity: 1, unit: 'Lot', unit_cost: printBill.base, line_total: printBill.base,
             }]).map((li: any) => {
               const itObj = items.find((it) => it.id === li.item_id || it.sku === li.sku);
+              const rawHsn = String(li.hsn_code || '').trim();
+              const masterHsn = String(itObj?.hsn_code || '').trim();
+              const bestHsn = masterHsn.length > rawHsn.length ? masterHsn : (rawHsn || masterHsn || '-');
               return {
                 description: li.item_name || printBill.narration,
-                hsnCode: li.hsn_code || itObj?.hsn_code || '-',
+                hsnCode: bestHsn,
                 lotNumber: li.lot_number,
                 batchSpecs: li.batch_specs,
                 quantity: Number(li.quantity || 1),

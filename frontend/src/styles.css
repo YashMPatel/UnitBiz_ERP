@@ -2646,8 +2646,8 @@ body {
   font-size: 13.5px !important;
   font-weight: 500 !important;
 }
-table:not(.ps-table) td,
-table:not(.ps-table) th {
+table:not(.ps-table):not(.ps-classic-tbl):not(.ps-hsn-tbl) td,
+table:not(.ps-table):not(.ps-classic-tbl):not(.ps-hsn-tbl) th {
   color: #0f172a;
   font-size: 14.5px;
 }
@@ -2656,17 +2656,17 @@ input:focus, select:focus, textarea:focus {
   box-shadow: 0 0 0 3px rgba(2, 132, 199, 0.14) !important;
   outline: none !important;
 }
-.table-wrap table:not(.ps-table) thead th,
-table:not(.ps-table) thead th {
+.table-wrap table:not(.ps-table):not(.ps-classic-tbl):not(.ps-hsn-tbl) thead th,
+table:not(.ps-table):not(.ps-classic-tbl):not(.ps-hsn-tbl) thead th {
   background: #e6ebf1 !important;
   color: #1e293b !important;
   border-bottom: 1px solid #cfd7e2 !important;
 }
-.table-wrap table:not(.ps-table) tbody tr:nth-child(even),
-table:not(.ps-table) tbody tr:nth-child(even) {
+.table-wrap table:not(.ps-table):not(.ps-classic-tbl):not(.ps-hsn-tbl) tbody tr:nth-child(even),
+table:not(.ps-table):not(.ps-classic-tbl):not(.ps-hsn-tbl) tbody tr:nth-child(even) {
   background: #f3f5f8 !important;
 }
-table:not(.ps-table) tbody tr:hover {
+table:not(.ps-table):not(.ps-classic-tbl):not(.ps-hsn-tbl) tbody tr:hover {
   background: #eaf0f6 !important;
 }
 
@@ -2709,7 +2709,10 @@ table:not(.ps-table) tbody tr:hover {
 }
 
 /* === TallyBIZ A4 Print Aesthetics === */
-.ps-sheet { max-width: 840px !important; padding: 28px 32px !important; border-radius: 10px !important; }
+.ps-sheet { max-width: 840px !important; padding: 20px 24px !important; border-radius: 10px !important; }
+@media print {
+  .ps-sheet { border-radius: 0 !important; padding: 5mm !important; max-width: 100% !important; }
+}
 .ps-doc-title, .ps-title {
   background: #fef3c7 !important;
   color: #92400e !important;

@@ -1942,7 +1942,8 @@ export function InventoryPanel(props: PanelProps & { module: 'stock' | 'stock_le
             </label>
             <label>
               HSN / SAC Code
-              <input value={itemForm.hsn_code} onChange={(event) => setItemForm({ ...itemForm, hsn_code: event.target.value })} placeholder="e.g. 7318, 7219, 5208" />
+              <input value={itemForm.hsn_code} onChange={(event) => setItemForm({ ...itemForm, hsn_code: event.target.value })} placeholder="e.g. 72141000 (4, 6 or 8 digits)" />
+              <small className="muted" style={{ fontSize: '11px' }}>Enter full 4, 6, or 8-digit HSN here. Invoice display digits (4/6/8) are set in <strong>Company Settings → Company Profile</strong>.</small>
               {(() => {
                 if (itemForm.hsn_code.trim()) return null;
                 const nm = itemForm.name.toLowerCase();

@@ -815,6 +815,13 @@ export function SalesInvoicePrint({
   };
   const totalWeightKg = lines.reduce((sum, l) => sum + getLineWeightKg(l), 0);
   const totalNetWeightDisplay = (kg: number) => (kg > 0 ? `${Number(kg.toFixed(2))} Kg` : '');
+  const formatParcelsLabel = (raw?: string): string => {
+    const t = String(raw || '').trim();
+    if (!t) return '';
+    if (/^\d+(\.\d+)?$/.test(t)) return Number(t) === 1 ? '1 Parcel' : `${t} Parcels`;
+    return t;
+  };
+  const formattedParcels = formatParcelsLabel(totalParcels);
   const hasPkgsCol = lines.some((l) => Boolean(l.pkgsText && l.pkgsText.trim()));
   const hasCustomShipTo = Boolean(shipTo && (shipTo.name || shipTo.address || shipTo.taxId || shipTo.state));
   const shipParty = hasCustomShipTo
@@ -1075,8 +1082,8 @@ export function SalesInvoicePrint({
                     {totalNetWeightDisplay(totalWeightKg) && (
                       <div style={{ marginTop: '2px' }}><strong>Total Net Weight:</strong> {totalNetWeightDisplay(totalWeightKg)}</div>
                     )}
-                    {totalParcels && totalParcels.trim() && (
-                      <div style={{ marginTop: '2px' }}><strong>Total Parcels:</strong> {totalParcels}</div>
+                    {formattedParcels && (
+                      <div style={{ marginTop: '2px' }}><strong>Total Parcels:</strong> {formattedParcels}</div>
                     )}
                   </div>
                 </div>
@@ -1160,11 +1167,16 @@ export function SalesInvoicePrint({
                     )}
                     <tr style={{ borderTop: bdr, borderBottom: bdr, fontWeight: 800, background: '#f8fafc' }}>
                       <td style={{ borderRight: bdrLight }} colSpan={hasPkgsCol ? 2 : 1} />
-                      <td style={{ padding: '5px 7px', borderRight: bdrLight, textAlign: 'right' }}>Total</td>
-                      <td style={{ borderRight: bdrLight }} />
-                      <td style={{ padding: '5px 6px', borderRight: bdrLight, textAlign: 'right', fontSize: '9px' }}>
-                        {totalParcels && totalParcels.trim() ? totalParcels : ''}
+                      <td style={{ padding: '5px 7px', borderRight: bdrLight }}>
+                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                          <span style={{ fontSize: '9.2px', fontWeight: 700, color: '#334155' }}>
+                            {[formattedParcels, totalNetWeightDisplay(totalWeightKg)].filter(Boolean).join('  ·  ')}
+                          </span>
+                          <span>Total</span>
+                        </div>
                       </td>
+                      <td style={{ borderRight: bdrLight }} />
+                      <td style={{ borderRight: bdrLight }} />
                       <td style={{ borderRight: bdrLight }} /><td style={{ borderRight: bdrLight }} /><td style={{ borderRight: bdrLight }} />
                       <td style={{ padding: '5px 7px', textAlign: 'right', fontSize: '11.5px' }}>{formatPrintCurrency(total, currency, locale)}</td>
                     </tr>
@@ -1498,15 +1510,15 @@ export function SalesInvoicePrint({
                   );
                 }) : <tr><td className="ps-empty" colSpan={hasPkgsCol ? 7 : 6}>No invoice lines supplied.</td></tr>}
               </tbody>
-              {(totalWeightKg > 0 || (totalParcels && totalParcels.trim())) && (
+              {(totalWeightKg > 0 || Boolean(formattedParcels)) && (
                 <tfoot>
                   <tr style={{ background: '#f8fafc', borderTop: '1.5px solid #cbd5e1', borderBottom: '1px solid #cbd5e1', fontSize: '11px' }}>
                     <td colSpan={hasPkgsCol ? 7 : 6} style={{ padding: '7px 10px', textAlign: 'left', fontWeight: 700, color: '#0f172a' }}>
-                      {totalParcels && totalParcels.trim() && (
+                      {formattedParcels && (
                         <span style={{ marginRight: '14px' }}>
                           Total Packages:{' '}
                           <span style={{ color: '#92400e', background: '#fef3c7', border: '1px solid #fcd34d', padding: '1px 8px', borderRadius: '4px' }}>
-                            {totalParcels}
+                            {formattedParcels}
                           </span>
                         </span>
                       )}

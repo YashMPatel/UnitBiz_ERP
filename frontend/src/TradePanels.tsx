@@ -1443,9 +1443,9 @@ export function SellingPanel(props: PanelProps) {
             }}
             customer={(() => {
               const pObj = customers.find((c) => c.id === printVoucher.party_id || c.name === printVoucher.party);
-              const cleanAddr = String(pObj?.address || '').replace(/[\s,]+$/, '').trim();
-              const cityPin = [pObj?.city, pObj?.postal_code].map((x) => String(x || '').replace(/[\s,]+$/, '').trim()).filter(Boolean).join(' - ');
-              const fullAddr = [cleanAddr, cityPin].filter(Boolean).join(', ');
+              const cleanAddr = String(pObj?.address || '').replace(/,\s*,+/g, ', ').replace(/[\s,]+$/, '').trim();
+              const cityPin = [pObj?.city, pObj?.postal_code].map((x) => String(x || '').replace(/,\s*,+/g, ', ').replace(/[\s,]+$/, '').trim()).filter(Boolean).join(' - ');
+              const fullAddr = [cleanAddr, cityPin].filter(Boolean).join(', ').replace(/,\s*,+/g, ', ');
               return {
                 name: printVoucher.party || 'Customer',
                 taxId: printVoucher.party_tax_id || pObj?.tax_id,

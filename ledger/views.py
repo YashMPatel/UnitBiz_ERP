@@ -26,9 +26,10 @@ from rest_framework_simplejwt.tokens import RefreshToken
 
 from .models import (
     Account, AuditLog, BankReconciliation, BillOfMaterials, BOMLine, CapitalContribution,
-    Company, CompanyPartner, CostCentre, CrmActivity, CrmLead, FinancialYear, FixedAsset, GLEntry, InventoryItem, InventoryLot, JobWorkMaterialEntry, LotPiece, Membership,
-    MonthlyStockCount, Party, PayrollLine, PayrollRun, PendingSignup, ProductionMaterial,
-    ProductionOrder, StockMovement, Voucher,
+    Company, CompanyLoan, CompanyPartner, CostCentre, CrmActivity, CrmLead, DocumentQueryFlag,
+    FinancialYear, FixedAsset, GLEntry, InventoryItem, InventoryLot, JobWorkMaterialEntry,
+    LoanRepayment, LotPiece, Membership, MonthlyStockCount, Party, PaymentAllocation, PayrollLine, PayrollRun,
+    PendingSignup, ProductionMaterial, ProductionOrder, StockMovement, Voucher,
     ProformaInvoice, VoucherLine, VoucherLotAllocation, default_company_features, default_party_print_prefs,
 )
 
@@ -218,6 +219,7 @@ DEFAULT_CHART = [
     ("4000", "Sales", "INCOME", False), ("4100", "Sales Returns", "INCOME", False),
     ("5000", "Purchases", "EXPENSE", False), ("5100", "Operating Expenses", "EXPENSE", False),
     ("5200", "Salaries & Wages", "EXPENSE", False), ("5300", "Cost of Goods Sold", "EXPENSE", False),
+    ("5400", "Interest & Finance Charges", "EXPENSE", False),
 ]
 
 
@@ -2759,6 +2761,7 @@ BACKUP_MODELS = [
     CostCentre, Account, FinancialYear, Membership, Party, InventoryItem, InventoryLot, LotPiece,
     MonthlyStockCount, JobWorkMaterialEntry,
     CompanyPartner, BillOfMaterials, BOMLine, Voucher, ProformaInvoice, CrmLead, CrmActivity,
+    CompanyLoan, LoanRepayment, DocumentQueryFlag, PaymentAllocation,
     CapitalContribution, FixedAsset,
     VoucherLine, GLEntry, VoucherLotAllocation,
     StockMovement, ProductionOrder, ProductionMaterial, PayrollRun, PayrollLine,
@@ -5545,10 +5548,12 @@ def aging_report(request, company_id):
 
     party_map = {}
     summary = {"b0_30": Decimal("0.00"), "b31_60": Decimal("0.00"), "b61_90": Decimal("0.00"), "b90_plus": Decimal("0.00"), "total": Decimal("0.00")}
-    for v in qs:
+    for v in qs.prefetch_related("incoming_allocations"):
         if v.number.startswith("TMP-") or "-SAL-" in v.number:
             continue
-        amt = v.gross_amount or Decimal("0.00")
+        gross = v.gross_amount or Decimal("0.00")
+        alloc_sum = sum((a.allocated_amount for a in v.incoming_allocations.all()), Decimal("0.00"))
+        amt = (gross - alloc_sum).quantize(Decimal("0.01"))
         if amt <= 0:
             continue
         due_raw = (v.metadata or {}).get("due_date") if isinstance(v.metadata, dict) else ""
@@ -5614,3 +5619,821 @@ def aging_report(request, company_id):
             for r in sorted(party_map.values(), key=lambda x: -x["total"])
         ],
     })
+
+
+# ---------------------------------------------------------------------------
+# Phase 1 (Universal Core): Loans & Borrowed Funds Tracker + Document Queries
+# ---------------------------------------------------------------------------
+
+def _serialize_loan(loan):
+    repayments = list(loan.repayments.select_related("voucher").order_by("-payment_date", "-id"))
+    principal_repaid = sum((r.principal_paid for r in repayments), Decimal("0.00"))
+    interest_paid = sum((r.interest_paid for r in repayments), Decimal("0.00"))
+    outstanding = max(Decimal("0.00"), (loan.principal_amount - principal_repaid).quantize(Decimal("0.01")))
+    return {
+        "id": loan.id,
+        "loan_code": loan.loan_code,
+        "lender_name": loan.lender_name,
+        "loan_type": loan.loan_type,
+        "loan_type_label": loan.get_loan_type_display(),
+        "principal_amount": str(loan.principal_amount.quantize(Decimal("0.01"))),
+        "principal_repaid": str(principal_repaid.quantize(Decimal("0.01"))),
+        "interest_paid": str(interest_paid.quantize(Decimal("0.01"))),
+        "outstanding": str(outstanding),
+        "interest_rate": str(loan.interest_rate.quantize(Decimal("0.01"))),
+        "start_date": loan.start_date.isoformat(),
+        "due_date": loan.due_date.isoformat() if loan.due_date else "",
+        "status": loan.status,
+        "notes": loan.notes,
+        "received_voucher_no": loan.received_voucher.number if loan.received_voucher else "",
+        "repayments": [
+            {
+                "id": r.id,
+                "payment_date": r.payment_date.isoformat(),
+                "principal_paid": str(r.principal_paid.quantize(Decimal("0.01"))),
+                "interest_paid": str(r.interest_paid.quantize(Decimal("0.01"))),
+                "total_paid": str((r.principal_paid + r.interest_paid).quantize(Decimal("0.01"))),
+                "bank_account_code": r.bank_account_code,
+                "payment_ref": r.payment_ref,
+                "notes": r.notes,
+                "voucher_no": r.voucher.number if r.voucher else "",
+            }
+            for r in repayments
+        ],
+    }
+
+
+@api_view(["GET", "POST"])
+@permission_classes([IsAuthenticated])
+def company_loans(request, company_id):
+    try:
+        membership = _membership(request.user, company_id)
+        if _is_factory_staff_only(membership):
+            return _error(PermissionDenied("Factory staff cannot access Loans & Borrowed Funds."))
+        if not (
+            _has_module_access(membership, "capital")
+            or _has_module_access(membership, "reports")
+            or _has_module_access(membership, "payments")
+        ):
+            return _error(PermissionDenied("You do not have access to Loans & Borrowed Funds."))
+
+        if request.method == "GET":
+            loans = list(
+                CompanyLoan.objects.filter(company=membership.company)
+                .select_related("received_voucher")
+                .prefetch_related("repayments__voucher")
+            )
+            serialized = [_serialize_loan(ln) for ln in loans]
+            total_borrowed = sum((Decimal(x["principal_amount"]) for x in serialized), Decimal("0.00"))
+            total_repaid = sum((Decimal(x["principal_repaid"]) for x in serialized), Decimal("0.00"))
+            total_interest = sum((Decimal(x["interest_paid"]) for x in serialized), Decimal("0.00"))
+            total_outstanding = sum((Decimal(x["outstanding"]) for x in serialized), Decimal("0.00"))
+            return Response({
+                "loans": serialized,
+                "summary": {
+                    "total_borrowed": str(total_borrowed.quantize(Decimal("0.01"))),
+                    "total_repaid": str(total_repaid.quantize(Decimal("0.01"))),
+                    "total_interest": str(total_interest.quantize(Decimal("0.01"))),
+                    "total_outstanding": str(total_outstanding.quantize(Decimal("0.01"))),
+                    "active_count": sum(1 for x in serialized if x["status"] == CompanyLoan.Status.ACTIVE),
+                },
+            })
+
+        if not _has_module_access(membership, "capital"):
+            return _error(PermissionDenied("Your role does not have Capital / Loans write permission."))
+        if membership.role == Membership.Role.STAFF:
+            return _error(PermissionDenied("Staff cannot post loan entries to the General Ledger."))
+        payload = _json(request)
+        lender_name = str(payload.get("lender_name", "")).strip()
+        if not lender_name:
+            raise ValidationError("Lender name is required.")
+        loan_type = str(payload.get("loan_type", CompanyLoan.LoanType.BANK_LOAN)).strip().upper()
+        if loan_type not in dict(CompanyLoan.LoanType.choices):
+            loan_type = CompanyLoan.LoanType.OTHER
+        principal = Decimal(str(payload.get("principal_amount", "0"))).quantize(Decimal("0.01"))
+        if not principal.is_finite() or principal <= 0:
+            raise ValidationError("Principal amount must be greater than zero.")
+        interest_rate = Decimal(str(payload.get("interest_rate") or "0")).quantize(Decimal("0.01"))
+        if not interest_rate.is_finite() or interest_rate < 0 or interest_rate > 100:
+            raise ValidationError("Interest rate must be between 0 and 100.")
+        start_dt = date.fromisoformat(str(payload.get("start_date") or date.today().isoformat())[:10])
+        due_raw = str(payload.get("due_date") or "").strip()
+        due_dt = date.fromisoformat(due_raw[:10]) if due_raw else None
+        bank_code = str(payload.get("bank_account_code") or "1000").strip()
+        notes = str(payload.get("notes") or "").strip()[:400]
+        post_to_gl = bool(payload.get("post_to_gl", True))
+
+        with transaction.atomic():
+            _check_fiscal_year(membership.company, start_dt)
+            existing_codes = CompanyLoan.objects.filter(company=membership.company).values_list("loan_code", flat=True)
+            max_num = 0
+            for c in existing_codes:
+                if c.startswith("LN-"):
+                    tail = c[3:]
+                    if tail.isdigit():
+                        max_num = max(max_num, int(tail))
+            loan_code = f"LN-{max_num + 1:04d}"
+
+            rec_voucher = None
+            if post_to_gl:
+                bank_acc = Account.objects.filter(company=membership.company, code=bank_code, is_cash_or_bank=True, active=True).first()
+                if not bank_acc:
+                    raise ValidationError(f"Cash / Bank account '{bank_code}' not found in this company.")
+                if bank_acc.is_restricted and not can_view_restricted_banks(membership):
+                    raise PermissionDenied("Your role cannot post to a restricted bank account.")
+                loan_acc, _ = Account.objects.get_or_create(
+                    company=membership.company,
+                    code="2000",
+                    defaults={"name": "Loans Payable", "account_type": Account.AccountType.LIABILITY, "is_cash_or_bank": False, "active": True},
+                )
+                cc = _cost_centre_for(membership, payload.get("cost_centre") or "HO")
+                draft = create_draft(
+                    company=membership.company,
+                    actor=request.user,
+                    voucher_type=Voucher.VoucherType.RECEIPT,
+                    voucher_date=start_dt,
+                    cost_centre=cc,
+                    narration=f"Loan received [{loan_code}] from {lender_name} ({loan_type}){' — ' + notes if notes else ''}",
+                    gross_amount=principal,
+                    base_amount=principal,
+                    payment_status="PAID",
+                    metadata={"loan_code": loan_code, "lender_name": lender_name, "loan_type": loan_type},
+                    lines=[
+                        {"account_code": bank_acc.code, "debit": str(principal), "credit": "0.00", "description": f"Loan received from {lender_name}"},
+                        {"account_code": loan_acc.code, "debit": "0.00", "credit": str(principal), "description": f"Loan payable — {loan_code} ({lender_name})"},
+                    ],
+                )
+                rec_voucher = post_voucher(voucher_id=draft.id, actor=request.user)
+
+            loan = CompanyLoan.objects.create(
+                company=membership.company,
+                loan_code=loan_code,
+                lender_name=lender_name,
+                loan_type=loan_type,
+                principal_amount=principal,
+                interest_rate=interest_rate,
+                start_date=start_dt,
+                due_date=due_dt,
+                status=CompanyLoan.Status.ACTIVE,
+                notes=notes,
+                received_voucher=rec_voucher,
+                created_by=request.user,
+            )
+            AuditLog.objects.create(
+                company=membership.company, actor=request.user, action="LOAN_CREATED",
+                entity_type="CompanyLoan", entity_id=str(loan.pk),
+                details={"loan_code": loan_code, "lender_name": lender_name, "principal": str(principal), "posted": bool(rec_voucher)},
+            )
+        return Response(_serialize_loan(loan), status=201)
+    except Membership.DoesNotExist:
+        return _error(PermissionDenied("You do not have access to this company."))
+    except (CostCentre.DoesNotExist, ValueError, TypeError, InvalidOperation, ValidationError, PermissionDenied) as exc:
+        return _error(exc if isinstance(exc, (ValidationError, PermissionDenied)) else ValidationError(str(exc)))
+
+
+@api_view(["POST"])
+@permission_classes([IsAuthenticated])
+def company_loan_repay(request, company_id, loan_id):
+    try:
+        membership = _membership(request.user, company_id)
+        if _is_factory_staff_only(membership):
+            return _error(PermissionDenied("Factory staff cannot post loan repayments."))
+        if not _has_module_access(membership, "capital") or membership.role == Membership.Role.STAFF:
+            return _error(PermissionDenied("Your role does not have permission to repay loans."))
+
+        payload = _json(request)
+        principal_paid = Decimal(str(payload.get("principal_paid") or "0")).quantize(Decimal("0.01"))
+        interest_paid = Decimal(str(payload.get("interest_paid") or "0")).quantize(Decimal("0.01"))
+        if not principal_paid.is_finite() or not interest_paid.is_finite():
+            raise ValidationError("Repayment amounts must be valid numbers.")
+        if principal_paid < 0 or interest_paid < 0 or (principal_paid + interest_paid) <= 0:
+            raise ValidationError("Enter a positive principal and/or interest repayment amount.")
+        pay_dt = date.fromisoformat(str(payload.get("payment_date") or date.today().isoformat())[:10])
+        bank_code = str(payload.get("bank_account_code") or "1000").strip()
+        payment_ref = str(payload.get("payment_ref") or "").strip()[:120]
+        notes = str(payload.get("notes") or "").strip()[:320]
+        total_out = (principal_paid + interest_paid).quantize(Decimal("0.01"))
+
+        with transaction.atomic():
+            _check_fiscal_year(membership.company, pay_dt)
+            loan = CompanyLoan.objects.select_for_update().get(company=membership.company, pk=loan_id)
+            already_repaid = sum((r.principal_paid for r in loan.repayments.all()), Decimal("0.00"))
+            outstanding = (loan.principal_amount - already_repaid).quantize(Decimal("0.01"))
+            if principal_paid > outstanding:
+                raise ValidationError(
+                    f"Principal payment ({principal_paid}) exceeds outstanding balance ({outstanding}) on {loan.loan_code}."
+                )
+            bank_acc = Account.objects.filter(company=membership.company, code=bank_code, is_cash_or_bank=True, active=True).first()
+            if not bank_acc:
+                raise ValidationError(f"Cash / Bank account '{bank_code}' not found in this company.")
+            if bank_acc.is_restricted and not can_view_restricted_banks(membership):
+                raise PermissionDenied("Your role cannot post from a restricted bank account.")
+
+            lines = []
+            if principal_paid > 0:
+                loan_acc, _ = Account.objects.get_or_create(
+                    company=membership.company,
+                    code="2000",
+                    defaults={"name": "Loans Payable", "account_type": Account.AccountType.LIABILITY, "is_cash_or_bank": False, "active": True},
+                )
+                lines.append({"account_code": loan_acc.code, "debit": str(principal_paid), "credit": "0.00", "description": f"Principal repayment — {loan.loan_code}"})
+            if interest_paid > 0:
+                int_acc, _ = Account.objects.get_or_create(
+                    company=membership.company,
+                    code="5400",
+                    defaults={"name": "Interest & Finance Charges", "account_type": Account.AccountType.EXPENSE, "is_cash_or_bank": False, "active": True},
+                )
+                lines.append({"account_code": int_acc.code, "debit": str(interest_paid), "credit": "0.00", "description": f"Interest & finance charge — {loan.loan_code}"})
+            lines.append({"account_code": bank_acc.code, "debit": "0.00", "credit": str(total_out), "description": f"Loan repayment to {loan.lender_name}"})
+
+            cc = _cost_centre_for(membership, payload.get("cost_centre") or "HO")
+            draft = create_draft(
+                company=membership.company,
+                actor=request.user,
+                voucher_type=Voucher.VoucherType.PAYMENT,
+                voucher_date=pay_dt,
+                cost_centre=cc,
+                narration=f"Loan repayment [{loan.loan_code}] to {loan.lender_name} (Principal {principal_paid}, Interest {interest_paid}){' — ' + notes if notes else ''}",
+                gross_amount=total_out,
+                base_amount=total_out,
+                payment_status="PAID",
+                utr_or_cheque=payment_ref,
+                metadata={"loan_code": loan.loan_code, "lender_name": loan.lender_name, "principal_paid": str(principal_paid), "interest_paid": str(interest_paid)},
+                lines=lines,
+            )
+            posted = post_voucher(voucher_id=draft.id, actor=request.user)
+            LoanRepayment.objects.create(
+                company=membership.company,
+                loan=loan,
+                payment_date=pay_dt,
+                principal_paid=principal_paid,
+                interest_paid=interest_paid,
+                bank_account_code=bank_acc.code,
+                payment_ref=payment_ref,
+                notes=notes,
+                voucher=posted,
+                created_by=request.user,
+            )
+            new_outstanding = (outstanding - principal_paid).quantize(Decimal("0.01"))
+            if new_outstanding <= Decimal("0.00"):
+                loan.status = CompanyLoan.Status.CLOSED
+                loan.save(update_fields=["status"])
+            AuditLog.objects.create(
+                company=membership.company, actor=request.user, action="LOAN_REPAID",
+                entity_type="CompanyLoan", entity_id=str(loan.pk),
+                details={"loan_code": loan.loan_code, "principal_paid": str(principal_paid), "interest_paid": str(interest_paid), "voucher": posted.number},
+            )
+        return Response(_serialize_loan(loan), status=200)
+    except CompanyLoan.DoesNotExist:
+        return JsonResponse({"error": "Loan not found."}, status=404)
+    except Membership.DoesNotExist:
+        return _error(PermissionDenied("You do not have access to this company."))
+    except (CostCentre.DoesNotExist, ValueError, TypeError, InvalidOperation, ValidationError, PermissionDenied) as exc:
+        return _error(exc if isinstance(exc, (ValidationError, PermissionDenied)) else ValidationError(str(exc)))
+
+
+def _serialize_doc_query(q):
+    return {
+        "id": q.id,
+        "voucher_id": q.voucher_id,
+        "voucher_number": q.voucher.number,
+        "voucher_type": q.voucher.voucher_type,
+        "question": q.question,
+        "status": q.status,
+        "resolution_note": q.resolution_note,
+        "raised_by": q.raised_by.username if q.raised_by_id else "",
+        "resolved_by": q.resolved_by.username if q.resolved_by_id else "",
+        "resolved_at": q.resolved_at.isoformat() if q.resolved_at else "",
+        "created_at": q.created_at.isoformat(),
+    }
+
+
+@api_view(["GET", "POST"])
+@permission_classes([IsAuthenticated])
+def voucher_queries(request, voucher_id):
+    try:
+        voucher = Voucher.objects.get(pk=voucher_id)
+        membership = _membership(request.user, voucher.company_id)
+        if _is_factory_staff_only(membership):
+            return _error(PermissionDenied("Factory staff cannot access voucher queries."))
+        if request.method == "GET":
+            qs = DocumentQueryFlag.objects.filter(company=membership.company, voucher=voucher).select_related("voucher", "raised_by", "resolved_by")
+            return Response([_serialize_doc_query(q) for q in qs])
+        payload = _json(request)
+        question = str(payload.get("question") or "").strip()[:500]
+        if not question:
+            raise ValidationError("Enter a query or review question.")
+        flag = DocumentQueryFlag.objects.create(
+            company=membership.company, voucher=voucher, question=question, raised_by=request.user,
+        )
+        AuditLog.objects.create(
+            company=membership.company, actor=request.user, action="DOC_QUERY_RAISED",
+            entity_type="Voucher", entity_id=str(voucher.pk),
+            details={"voucher_number": voucher.number, "question": question[:160]},
+        )
+        return Response(_serialize_doc_query(flag), status=201)
+    except Voucher.DoesNotExist:
+        return JsonResponse({"error": "Voucher not found."}, status=404)
+    except Membership.DoesNotExist:
+        return _error(PermissionDenied("You do not have access to this company."))
+    except ValidationError as exc:
+        return _error(exc)
+
+
+@api_view(["PATCH", "DELETE"])
+@permission_classes([IsAuthenticated])
+def voucher_query_detail(request, voucher_id, query_id):
+    try:
+        flag = DocumentQueryFlag.objects.select_related("voucher", "raised_by", "resolved_by").get(pk=query_id, voucher_id=voucher_id)
+        membership = _membership(request.user, flag.company_id)
+        if _is_factory_staff_only(membership):
+            return _error(PermissionDenied("Factory staff cannot update voucher queries."))
+        if request.method == "DELETE":
+            if flag.raised_by_id != request.user.id and not _has_module_access(membership, "approvals"):
+                return _error(PermissionDenied("Only the author or an approver can delete this query."))
+            flag.delete()
+            return Response({"deleted": True})
+        payload = _json(request)
+        new_status = str(payload.get("status") or DocumentQueryFlag.Status.RESOLVED).upper()
+        if new_status not in dict(DocumentQueryFlag.Status.choices):
+            raise ValidationError("Status must be OPEN or RESOLVED.")
+        flag.status = new_status
+        if "resolution_note" in payload:
+            flag.resolution_note = str(payload.get("resolution_note") or "").strip()[:500]
+        if new_status == DocumentQueryFlag.Status.RESOLVED:
+            flag.resolved_by = request.user
+            flag.resolved_at = timezone.now()
+        else:
+            flag.resolved_by = None
+            flag.resolved_at = None
+        flag.save(update_fields=["status", "resolution_note", "resolved_by", "resolved_at"])
+        AuditLog.objects.create(
+            company=membership.company, actor=request.user, action="DOC_QUERY_UPDATED",
+            entity_type="Voucher", entity_id=str(flag.voucher_id),
+            details={"voucher_number": flag.voucher.number, "status": flag.status, "note": flag.resolution_note[:160]},
+        )
+        return Response(_serialize_doc_query(flag))
+    except DocumentQueryFlag.DoesNotExist:
+        return JsonResponse({"error": "Query flag not found."}, status=404)
+    except Membership.DoesNotExist:
+        return _error(PermissionDenied("You do not have access to this company."))
+    except ValidationError as exc:
+        return _error(exc)
+
+
+@api_view(["GET"])
+@permission_classes([IsAuthenticated])
+def company_document_queries(request, company_id):
+    try:
+        membership = _membership(request.user, company_id)
+        if _is_factory_staff_only(membership):
+            return _error(PermissionDenied("Factory staff cannot access voucher queries."))
+        status_filter = str(request.query_params.get("status") or "").strip().upper()
+        qs = DocumentQueryFlag.objects.filter(company=membership.company).select_related("voucher", "raised_by", "resolved_by")
+        if status_filter in dict(DocumentQueryFlag.Status.choices):
+            qs = qs.filter(status=status_filter)
+        return Response([_serialize_doc_query(q) for q in qs[:200]])
+    except Membership.DoesNotExist:
+        return _error(PermissionDenied("You do not have access to this company."))
+
+
+# ---------------------------------------------------------------------------
+# Phase 2 (Universal Core): Bill-by-Bill Payment Allocation
+# ---------------------------------------------------------------------------
+
+def _recompute_invoice_payment_status(invoice):
+    total_alloc = sum(
+        (a.allocated_amount for a in PaymentAllocation.objects.filter(invoice_voucher=invoice)),
+        Decimal("0.00"),
+    ).quantize(Decimal("0.01"))
+    gross = (invoice.gross_amount or Decimal("0.00")).quantize(Decimal("0.01"))
+    if gross > 0 and total_alloc >= gross:
+        new_status = "PAID"
+    elif total_alloc > 0:
+        new_status = "PARTIAL"
+    else:
+        new_status = "UNPAID"
+    if invoice.payment_status != new_status:
+        invoice.payment_status = new_status
+        invoice.save(update_fields=["payment_status"])
+    return total_alloc, new_status
+
+
+@api_view(["GET", "POST"])
+@permission_classes([IsAuthenticated])
+def payment_allocations(request, company_id):
+    try:
+        membership = _membership(request.user, company_id)
+        if _is_factory_staff_only(membership):
+            return _error(PermissionDenied("Factory staff cannot access payment allocations."))
+        if not (
+            _has_module_access(membership, "payments")
+            or _has_module_access(membership, "reports")
+            or _has_module_access(membership, "selling")
+            or _has_module_access(membership, "buying")
+        ):
+            return _error(PermissionDenied("You do not have permission to access payment allocations."))
+
+        if request.method == "GET":
+            kind = str(request.GET.get("type") or "RECEIVABLE").strip().upper()
+            party_filter = request.GET.get("party_id")
+            inv_type = "SAL" if kind == "RECEIVABLE" else "PUR"
+            pay_type = "REC" if kind == "RECEIVABLE" else "PAY"
+
+            inv_qs = (
+                Voucher.objects.filter(company=membership.company, voucher_type=inv_type, status=Voucher.Status.POSTED)
+                .select_related("party")
+                .prefetch_related("incoming_allocations")
+                .order_by("voucher_date", "id")
+            )
+            pay_qs = (
+                Voucher.objects.filter(company=membership.company, voucher_type=pay_type, status=Voucher.Status.POSTED)
+                .select_related("party")
+                .prefetch_related("outgoing_allocations__invoice_voucher")
+                .order_by("-voucher_date", "-id")
+            )
+            if party_filter and str(party_filter).isdigit():
+                pid = int(party_filter)
+                inv_qs = inv_qs.filter(party_id=pid)
+                pay_qs = pay_qs.filter(party_id=pid)
+
+            invoices_out = []
+            open_total = Decimal("0.00")
+            for inv in inv_qs:
+                if inv.number.startswith("TMP-") or "-SAL-" in inv.number:
+                    continue
+                gross = (inv.gross_amount or Decimal("0.00")).quantize(Decimal("0.01"))
+                alloc = sum((a.allocated_amount for a in inv.incoming_allocations.all()), Decimal("0.00")).quantize(Decimal("0.01"))
+                due = max(Decimal("0.00"), (gross - alloc).quantize(Decimal("0.01")))
+                # Respect manually marked PAID invoices with zero allocation
+                if inv.payment_status == "PAID" and alloc == Decimal("0.00"):
+                    due = Decimal("0.00")
+                open_total += due
+                due_raw = (inv.metadata or {}).get("due_date") if isinstance(inv.metadata, dict) else ""
+                invoices_out.append({
+                    "id": inv.id,
+                    "number": inv.number,
+                    "date": inv.voucher_date.isoformat(),
+                    "due_date": str(due_raw)[:10] if due_raw else inv.voucher_date.isoformat(),
+                    "party_id": inv.party_id,
+                    "party_name": inv.party.name if inv.party_id else "Unassigned",
+                    "gross_amount": str(gross),
+                    "allocated_total": str(alloc),
+                    "balance_due": str(due),
+                    "payment_status": inv.payment_status,
+                })
+
+            payments_out = []
+            unalloc_total = Decimal("0.00")
+            for pv in pay_qs:
+                if not pv.party_id:
+                    continue
+                gross = (pv.gross_amount or Decimal("0.00")).quantize(Decimal("0.01"))
+                allocs = list(pv.outgoing_allocations.all())
+                alloc_sum = sum((a.allocated_amount for a in allocs), Decimal("0.00")).quantize(Decimal("0.01"))
+                unalloc = max(Decimal("0.00"), (gross - alloc_sum).quantize(Decimal("0.01")))
+                unalloc_total += unalloc
+                payments_out.append({
+                    "id": pv.id,
+                    "number": pv.number,
+                    "date": pv.voucher_date.isoformat(),
+                    "party_id": pv.party_id,
+                    "party_name": pv.party.name if pv.party_id else "Unassigned",
+                    "gross_amount": str(gross),
+                    "allocated_total": str(alloc_sum),
+                    "unallocated_amount": str(unalloc),
+                    "utr_or_cheque": pv.utr_or_cheque or "",
+                    "allocations": [
+                        {
+                            "id": a.id,
+                            "invoice_voucher_id": a.invoice_voucher_id,
+                            "invoice_number": a.invoice_voucher.number,
+                            "allocated_amount": str(a.allocated_amount.quantize(Decimal("0.01"))),
+                            "notes": a.notes,
+                            "created_at": a.created_at.isoformat(),
+                        }
+                        for a in allocs
+                    ],
+                })
+
+            return Response({
+                "type": kind,
+                "open_invoices": [i for i in invoices_out if Decimal(i["balance_due"]) > 0],
+                "all_invoices": invoices_out,
+                "payments": payments_out,
+                "summary": {
+                    "total_open_due": str(open_total.quantize(Decimal("0.01"))),
+                    "total_unallocated": str(unalloc_total.quantize(Decimal("0.01"))),
+                },
+            })
+
+        if not _has_module_access(membership, "payments") or membership.role == Membership.Role.STAFF:
+            return _error(PermissionDenied("Only authorized accounts/manager roles can allocate payments."))
+
+        payload = _json(request)
+        pv_id = int(payload.get("payment_voucher_id") or 0)
+        rows = payload.get("allocations")
+        if not pv_id or not isinstance(rows, list) or not rows:
+            raise ValidationError("Select a payment voucher and at least one invoice allocation.")
+
+        with transaction.atomic():
+            pv = Voucher.objects.select_for_update().get(
+                pk=pv_id, company=membership.company, status=Voucher.Status.POSTED
+            )
+            if pv.voucher_type not in {Voucher.VoucherType.RECEIPT, Voucher.VoucherType.PAYMENT}:
+                raise ValidationError("Only posted Receipt (REC) or Payment (PAY) vouchers can be allocated.")
+            if not pv.party_id:
+                raise ValidationError("Only party-linked receipts/payments can be allocated bill-by-bill.")
+            expected_inv_type = Voucher.VoucherType.SALES if pv.voucher_type == Voucher.VoucherType.RECEIPT else Voucher.VoucherType.PURCHASE
+
+            existing_out = sum(
+                (a.allocated_amount for a in PaymentAllocation.objects.filter(payment_voucher=pv)),
+                Decimal("0.00"),
+            ).quantize(Decimal("0.01"))
+            available_pay = (pv.gross_amount - existing_out).quantize(Decimal("0.01"))
+
+            total_new = Decimal("0.00")
+            parsed_rows = []
+            for row in rows:
+                if not isinstance(row, dict):
+                    continue
+                inv_id = int(row.get("invoice_voucher_id") or 0)
+                amt = Decimal(str(row.get("amount") or "0")).quantize(Decimal("0.01"))
+                note = str(row.get("notes") or "").strip()[:240]
+                if inv_id <= 0 or not amt.is_finite() or amt <= 0:
+                    continue
+                parsed_rows.append((inv_id, amt, note))
+            if not parsed_rows:
+                raise ValidationError("Enter at least one positive allocation amount.")
+
+            # Aggregate duplicate invoice rows in the same request
+            agg_map = {}
+            for inv_id, amt, note in parsed_rows:
+                prev_amt, prev_note = agg_map.get(inv_id, (Decimal("0.00"), ""))
+                agg_map[inv_id] = (prev_amt + amt, note or prev_note)
+            total_new = sum((v[0] for v in agg_map.values()), Decimal("0.00")).quantize(Decimal("0.01"))
+            if total_new > available_pay:
+                raise ValidationError(
+                    f"Allocation total ({total_new}) exceeds unallocated balance ({available_pay}) on {pv.number}."
+                )
+
+            results = []
+            for inv_id, (amt, note) in agg_map.items():
+                inv = Voucher.objects.select_for_update().get(
+                    pk=inv_id, company=membership.company, status=Voucher.Status.POSTED
+                )
+                if inv.voucher_type != expected_inv_type:
+                    raise ValidationError(f"{inv.number} is not a matching {expected_inv_type} invoice for {pv.number}.")
+                if inv.party_id != pv.party_id:
+                    raise ValidationError(f"{inv.number} belongs to a different party than {pv.number}.")
+                already_inv = sum(
+                    (a.allocated_amount for a in PaymentAllocation.objects.filter(invoice_voucher=inv)),
+                    Decimal("0.00"),
+                ).quantize(Decimal("0.01"))
+                inv_due = (inv.gross_amount - already_inv).quantize(Decimal("0.01"))
+                if amt > inv_due:
+                    raise ValidationError(
+                        f"Allocation ({amt}) exceeds remaining due ({inv_due}) on {inv.number}."
+                    )
+                existing_pair = PaymentAllocation.objects.filter(payment_voucher=pv, invoice_voucher=inv).first()
+                if existing_pair:
+                    existing_pair.allocated_amount = (existing_pair.allocated_amount + amt).quantize(Decimal("0.01"))
+                    if note:
+                        existing_pair.notes = note
+                    existing_pair.save(update_fields=["allocated_amount", "notes"])
+                    alloc_obj = existing_pair
+                else:
+                    alloc_obj = PaymentAllocation.objects.create(
+                        company=membership.company,
+                        payment_voucher=pv,
+                        invoice_voucher=inv,
+                        allocated_amount=amt,
+                        notes=note,
+                        created_by=request.user,
+                    )
+                _, new_st = _recompute_invoice_payment_status(inv)
+                results.append({"id": alloc_obj.id, "invoice_number": inv.number, "allocated": str(alloc_obj.allocated_amount), "invoice_status": new_st})
+
+            AuditLog.objects.create(
+                company=membership.company, actor=request.user, action="PAYMENT_ALLOCATED",
+                entity_type="Voucher", entity_id=str(pv.pk),
+                details={"payment_number": pv.number, "total_allocated": str(total_new), "count": len(results)},
+            )
+        return Response({"allocated": results, "total_new": str(total_new)}, status=201)
+    except Voucher.DoesNotExist:
+        return JsonResponse({"error": "Voucher not found."}, status=404)
+    except Membership.DoesNotExist:
+        return _error(PermissionDenied("You do not have access to this company."))
+    except (ValueError, TypeError, InvalidOperation, ValidationError, PermissionDenied) as exc:
+        return _error(exc if isinstance(exc, (ValidationError, PermissionDenied)) else ValidationError(str(exc)))
+
+
+@api_view(["DELETE"])
+@permission_classes([IsAuthenticated])
+def payment_allocation_detail(request, company_id, alloc_id):
+    try:
+        membership = _membership(request.user, company_id)
+        if _is_factory_staff_only(membership) or not _has_module_access(membership, "payments") or membership.role == Membership.Role.STAFF:
+            return _error(PermissionDenied("You do not have permission to unlink payment allocations."))
+        with transaction.atomic():
+            alloc = PaymentAllocation.objects.select_for_update().select_related("payment_voucher", "invoice_voucher").get(
+                pk=alloc_id, company=membership.company
+            )
+            inv = alloc.invoice_voucher
+            p_no = alloc.payment_voucher.number
+            i_no = inv.number
+            amt = alloc.allocated_amount
+            alloc.delete()
+            _, new_st = _recompute_invoice_payment_status(inv)
+            AuditLog.objects.create(
+                company=membership.company, actor=request.user, action="PAYMENT_ALLOCATION_REMOVED",
+                entity_type="Voucher", entity_id=str(inv.pk),
+                details={"payment_number": p_no, "invoice_number": i_no, "amount": str(amt), "invoice_status": new_st},
+            )
+        return Response({"deleted": True, "invoice_status": new_st})
+    except PaymentAllocation.DoesNotExist:
+        return JsonResponse({"error": "Allocation not found."}, status=404)
+    except Membership.DoesNotExist:
+        return _error(PermissionDenied("You do not have access to this company."))
+
+
+# ---------------------------------------------------------------------------
+# Phase 3 (Universal Core): GSTR-1 / Table-12 / GSTR-2B / GSTR-3B & VAT/HST
+# ---------------------------------------------------------------------------
+
+def _split_voucher_tax(v):
+    """Split a voucher's tax into CGST / SGST / IGST / Other (HST/VAT) accurately."""
+    meta = v.metadata if isinstance(v.metadata, dict) else {}
+    tax_amt = (v.tax_amount or Decimal("0.00")).quantize(Decimal("0.01"))
+    t_type = str(meta.get("tax_type") or "").upper()
+    cgst = sgst = igst = other = Decimal("0.00")
+    if tax_amt <= 0:
+        return cgst, sgst, igst, other
+    if "IGST" in t_type:
+        igst = tax_amt
+    elif "CGST" in t_type or "SGST" in t_type or "INTRA" in t_type:
+        cgst = (tax_amt / Decimal("2")).quantize(Decimal("0.01"))
+        sgst = (tax_amt - cgst).quantize(Decimal("0.01"))
+    elif v.company.tax_regime == "GST":
+        cgst = (tax_amt / Decimal("2")).quantize(Decimal("0.01"))
+        sgst = (tax_amt - cgst).quantize(Decimal("0.01"))
+    else:
+        other = tax_amt
+    return cgst, sgst, igst, other
+
+
+@api_view(["GET"])
+@permission_classes([IsAuthenticated])
+def tax_returns(request, company_id):
+    try:
+        membership = _membership(request.user, company_id)
+        if _is_factory_staff_only(membership):
+            return _error(PermissionDenied("Factory staff cannot access tax returns."))
+        if not any(_has_module_access(membership, m) for m in ("tax", "reports", "selling", "buying")):
+            return _error(PermissionDenied("Your role does not have access to tax returns."))
+
+        from_raw = str(request.GET.get("from") or "").strip()
+        to_raw = str(request.GET.get("to") or "").strip()
+        cc_code = str(request.GET.get("cost_centre") or "").strip().upper()
+
+        qs = Voucher.objects.filter(
+            company=membership.company,
+            voucher_type__in=[Voucher.VoucherType.SALES, Voucher.VoucherType.PURCHASE],
+            status=Voucher.Status.POSTED,
+        ).select_related("party", "cost_centre").order_by("voucher_date", "id")
+
+        if from_raw:
+            qs = qs.filter(voucher_date__gte=date.fromisoformat(from_raw[:10]))
+        if to_raw:
+            qs = qs.filter(voucher_date__lte=date.fromisoformat(to_raw[:10]))
+        if cc_code and cc_code != "ALL":
+            qs = qs.filter(cost_centre__code=cc_code)
+
+        item_hsn_map = {
+            it.id: (it.hsn_code or "").strip()
+            for it in InventoryItem.objects.filter(company=membership.company)
+        }
+
+        b2b_sales, b2c_sales, itc_purchases = [], [], []
+        hsn_map = {}
+        totals = {
+            "out_taxable": Decimal("0.00"), "out_cgst": Decimal("0.00"), "out_sgst": Decimal("0.00"),
+            "out_igst": Decimal("0.00"), "out_other": Decimal("0.00"), "out_total_tax": Decimal("0.00"),
+            "out_gross": Decimal("0.00"),
+            "in_taxable": Decimal("0.00"), "in_cgst": Decimal("0.00"), "in_sgst": Decimal("0.00"),
+            "in_igst": Decimal("0.00"), "in_other": Decimal("0.00"), "in_total_tax": Decimal("0.00"),
+            "in_gross": Decimal("0.00"),
+            "b2b_gross": Decimal("0.00"), "b2c_gross": Decimal("0.00"),
+        }
+
+        for v in qs:
+            if v.number.startswith("TMP-") or "-SAL-" in v.number:
+                continue
+            meta = v.metadata if isinstance(v.metadata, dict) else {}
+            base = (v.base_amount or Decimal("0.00")).quantize(Decimal("0.01"))
+            tax = (v.tax_amount or Decimal("0.00")).quantize(Decimal("0.01"))
+            gross = (v.gross_amount or (base + tax)).quantize(Decimal("0.01"))
+            cgst, sgst, igst, other = _split_voucher_tax(v)
+            tax_id = (v.party.tax_id if v.party_id else "") or ""
+            tax_rate = str(meta.get("tax_rate") or "0")
+            row = {
+                "id": v.id,
+                "number": v.number,
+                "date": v.voucher_date.isoformat(),
+                "party_name": v.party.name if v.party_id else "Walk-in / Cash",
+                "party_tax_id": tax_id.strip(),
+                "place_of_supply": (v.party.state if v.party_id and getattr(v.party, "state", "") else "") or (membership.company.state or ""),
+                "tax_rate": tax_rate,
+                "taxable_value": str(base),
+                "cgst": str(cgst),
+                "sgst": str(sgst),
+                "igst": str(igst),
+                "other_tax": str(other),
+                "total_tax": str(tax),
+                "gross_amount": str(gross),
+                "cost_centre": v.cost_centre.code,
+            }
+            if v.voucher_type == Voucher.VoucherType.SALES:
+                totals["out_taxable"] += base
+                totals["out_cgst"] += cgst
+                totals["out_sgst"] += sgst
+                totals["out_igst"] += igst
+                totals["out_other"] += other
+                totals["out_total_tax"] += tax
+                totals["out_gross"] += gross
+                if tax_id.strip():
+                    totals["b2b_gross"] += gross
+                    b2b_sales.append(row)
+                else:
+                    totals["b2c_gross"] += gross
+                    b2c_sales.append(row)
+                # HSN / SAC Table-12 aggregation from sales line_items
+                rate_dec = Decimal(str(meta.get("tax_rate") or "0")) if str(meta.get("tax_rate") or "").replace(".", "", 1).isdigit() else Decimal("0")
+                lines = meta.get("line_items") if isinstance(meta.get("line_items"), list) else []
+                for ln in lines:
+                    if not isinstance(ln, dict):
+                        continue
+                    iid = int(ln.get("item_id") or 0)
+                    hsn = (item_hsn_map.get(iid) or str(ln.get("hsn_code") or "")).strip() or "UNSPECIFIED"
+                    unit = str(ln.get("unit") or "Nos").strip()
+                    qty = Decimal(str(ln.get("quantity") or "0"))
+                    lt_val = Decimal(str(ln.get("line_total") or "0")).quantize(Decimal("0.01"))
+                    l_tax = (lt_val * rate_dec / Decimal("100")).quantize(Decimal("0.01"))
+                    key = (hsn, unit, str(rate_dec))
+                    rec = hsn_map.setdefault(key, {
+                        "hsn_code": hsn, "unit": unit, "tax_rate": str(rate_dec),
+                        "description": str(ln.get("item_name") or ""),
+                        "quantity": Decimal("0.000"), "taxable_value": Decimal("0.00"),
+                        "tax_amount": Decimal("0.00"), "total_value": Decimal("0.00"),
+                    })
+                    rec["quantity"] += qty
+                    rec["taxable_value"] += lt_val
+                    rec["tax_amount"] += l_tax
+                    rec["total_value"] += (lt_val + l_tax)
+            else:
+                totals["in_taxable"] += base
+                totals["in_cgst"] += cgst
+                totals["in_sgst"] += sgst
+                totals["in_igst"] += igst
+                totals["in_other"] += other
+                totals["in_total_tax"] += tax
+                totals["in_gross"] += gross
+                row["supplier_bill_no"] = str(meta.get("supplier_bill_no") or "")
+                itc_purchases.append(row)
+
+        net_payable = max(Decimal("0.00"), (totals["out_total_tax"] - totals["in_total_tax"]).quantize(Decimal("0.01")))
+        itc_cf = max(Decimal("0.00"), (totals["in_total_tax"] - totals["out_total_tax"]).quantize(Decimal("0.01")))
+
+        return Response({
+            "tax_regime": membership.company.tax_regime,
+            "currency": membership.company.currency,
+            "period": {"from": from_raw or "ALL", "to": to_raw or "ALL", "cost_centre": cc_code or "ALL"},
+            "summary": {
+                **{k: str(v.quantize(Decimal("0.01"))) for k, v in totals.items()},
+                "net_payable": str(net_payable),
+                "itc_carry_forward": str(itc_cf),
+                "b2b_count": len(b2b_sales),
+                "b2c_count": len(b2c_sales),
+                "itc_count": len(itc_purchases),
+            },
+            "b2b_sales": b2b_sales,
+            "b2c_sales": b2c_sales,
+            "hsn_summary": [
+                {
+                    "hsn_code": r["hsn_code"],
+                    "description": r["description"],
+                    "unit": r["unit"],
+                    "tax_rate": r["tax_rate"],
+                    "quantity": str(r["quantity"].quantize(Decimal("0.001"))),
+                    "taxable_value": str(r["taxable_value"].quantize(Decimal("0.01"))),
+                    "tax_amount": str(r["tax_amount"].quantize(Decimal("0.01"))),
+                    "total_value": str(r["total_value"].quantize(Decimal("0.01"))),
+                }
+                for r in sorted(hsn_map.values(), key=lambda x: (x["hsn_code"], x["unit"]))
+            ],
+            "itc_purchases": itc_purchases,
+        })
+    except Membership.DoesNotExist:
+        return _error(PermissionDenied("You do not have access to this company."))
+    except (ValueError, TypeError, InvalidOperation, PermissionDenied) as exc:
+        return _error(exc if isinstance(exc, PermissionDenied) else ValidationError(str(exc)))

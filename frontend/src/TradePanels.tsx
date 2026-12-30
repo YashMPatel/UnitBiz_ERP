@@ -14,6 +14,7 @@ import {
   LOT_CATEGORY_OPTIONS, PACK_TYPE_OPTIONS, QC_STATUS_OPTIONS, WORK_TYPE_OPTIONS,
 } from './StickerPrinterModal';
 import { SalesPurchaseChart } from './SalesPurchaseChart';
+import { PaymentAllocationPanel } from './PaymentAllocationPanel';
 import type { CompanyDetails, InventoryLotRecord, LotPieceRecord, PartyPrintPrefs } from './types';
 
 const newIdemKey = () => (typeof crypto !== 'undefined' && crypto.randomUUID
@@ -3336,6 +3337,13 @@ export function PaymentsPanel(props: PanelProps) {
         </div>
       )}
 
+      <PaymentAllocationPanel
+        company={props.company}
+        onMessage={props.onMessage}
+        onRefresh={async () => { await Promise.all([refresh(), props.onRefresh()]); }}
+        refreshKey={vouchers.length}
+      />
+
       {printPay && (
         <div className="print-preview">
           <button className="button secondary" onClick={() => setPrintPay(null)}>Close voucher preview</button>
@@ -3363,23 +3371,31 @@ export function PaymentsPanel(props: PanelProps) {
    5. GST / HST TAX COMPLIANCE & RETURNS PANEL (Module 15)
    ============================================================================ */
 export function TaxCompliancePanel({ company, costCentre }: { company: CompanyDetails; costCentre: string }) {
+  const isGst = company.tax_regime === 'GST';
   const fmt = new Intl.NumberFormat(company.currency === 'INR' ? 'en-IN' : undefined, {
     style: 'currency', currency: company.currency, minimumFractionDigits: 2,
   });
   const [from, setFrom] = useState('');
   const [to, setTo] = useState('');
   const [selectedMonth, setSelectedMonth] = useState('ALL');
-  const [subTab, setSubTab] = useState<'summary' | 'register'>('summary');
+  const [subTab, setSubTab] = useState<'summary' | 'gstr1' | 'hsn' | 'gstr2b' | 'register'>('summary');
   const [data, setData] = useState<any>(null);
+  const [retData, setRetData] = useState<any>(null);
   const [error, setError] = useState('');
 
   useEffect(() => {
     const params = new URLSearchParams({ view: 'tax' });
-    if (costCentre !== 'ALL') params.set('cost_centre', costCentre);
-    if (from) params.set('from', from);
-    if (to) params.set('to', to);
-    void request(`/companies/${company.id}/reports/?${params.toString()}`)
-      .then(setData).catch((r: unknown) => setError(r instanceof Error ? r.message : 'Could not load tax report.'));
+    const rParams = new URLSearchParams();
+    if (costCentre !== 'ALL') { params.set('cost_centre', costCentre); rParams.set('cost_centre', costCentre); }
+    if (from) { params.set('from', from); rParams.set('from', from); }
+    if (to) { params.set('to', to); rParams.set('to', to); }
+    setError('');
+    void Promise.all([
+      request(`/companies/${company.id}/reports/?${params.toString()}`),
+      request(`/companies/${company.id}/tax-returns/?${rParams.toString()}`),
+    ])
+      .then(([glRes, trRes]) => { setData(glRes); setRetData(trRes); })
+      .catch((r: unknown) => setError(r instanceof Error ? r.message : 'Could not load tax report.'));
   }, [company.id, costCentre, from, to]);
 
   if (error) return <section className="panel"><div className="error-box">{error}</div></section>;
@@ -3388,22 +3404,105 @@ export function TaxCompliancePanel({ company, costCentre }: { company: CompanyDe
   const activeMonths = selectedMonth === 'ALL' ? monthly : monthly.filter((m) => m.month === selectedMonth);
   const register: any[] = (data?.tax_register || []).filter((r: any) => selectedMonth === 'ALL' || String(r.date).startsWith(selectedMonth));
 
+  const filterByMonth = (arr: any[]) => arr.filter((r) => selectedMonth === 'ALL' || String(r.date || '').startsWith(selectedMonth));
+  const b2bSales: any[] = filterByMonth(retData?.b2b_sales || []);
+  const b2cSales: any[] = filterByMonth(retData?.b2c_sales || []);
+  const itcPurchases: any[] = filterByMonth(retData?.itc_purchases || []);
+  const hsnSummary: any[] = retData?.hsn_summary || [];
+  const sumR = retData?.summary || {};
+
   const sumKey = (k: string) => activeMonths.reduce((s, r) => s + Number(r[k] || 0), 0);
-  const outTax = monthly.length ? sumKey('output_tax') : Number(data?.tax_summary?.output_tax || 0);
-  const inTax = monthly.length ? sumKey('input_itc') : Number(data?.tax_summary?.input_itc || 0);
+  const outTax = monthly.length ? sumKey('output_tax') : Number(sumR.out_total_tax || data?.tax_summary?.output_tax || 0);
+  const inTax = monthly.length ? sumKey('input_itc') : Number(sumR.in_total_tax || data?.tax_summary?.input_itc || 0);
   const netPayable = Math.max(0, outTax - inTax);
   const itcCf = Math.max(0, inTax - outTax);
+
+  const safeCsvCell = (v: unknown) => {
+    const s = String(v ?? '');
+    const guarded = /^[=+\-@\t\r]/.test(s) ? `'${s}` : s;
+    return `"${guarded.replace(/"/g, '""')}"`;
+  };
+  const exportCurrentCsv = () => {
+    const rows = subTab === 'gstr1' ? [...b2bSales.map((r) => ({ bucket: 'B2B', ...r })), ...b2cSales.map((r) => ({ bucket: 'B2C', ...r }))]
+      : subTab === 'hsn' ? hsnSummary
+        : subTab === 'gstr2b' ? itcPurchases
+          : subTab === 'summary' ? activeMonths
+            : register;
+    if (!rows.length) return;
+    const keys = Object.keys(rows[0]);
+    const csv = [keys.join(','), ...rows.map((r) => keys.map((k) => safeCsvCell(r[k])).join(','))].join('\n');
+    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `UnitBiz_${subTab.toUpperCase()}_${company.code || company.id}.csv`;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
+  const esc = (v: unknown) => String(v ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  const printActiveReport = () => {
+    const win = window.open('', '_blank', 'width=1024,height=800');
+    if (!win) return;
+    const periodLabel = `${from || 'Start'} to ${to || 'Today'}${selectedMonth !== 'ALL' ? ` (Month: ${selectedMonth})` : ''}`;
+    let title = isGst ? 'GSTR-3B Monthly Summary' : 'Tax Return Summary (VAT / HST / Sales Tax)';
+    let head = '';
+    let body = '';
+    if (subTab === 'summary') {
+      head = '<th>Month</th><th>Out CGST</th><th>Out SGST</th><th>Out IGST/Other</th><th>Total Output</th><th>Input ITC</th><th>Net Payable</th><th>ITC C/F</th>';
+      body = activeMonths.map((m) => `<tr><td>${esc(m.month)}</td><td class="num">${esc(fmt.format(Number(m.output_cgst)))}</td><td class="num">${esc(fmt.format(Number(m.output_sgst)))}</td><td class="num">${esc(fmt.format(Number(m.output_igst) + Number(m.output_hst)))}</td><td class="num"><b>${esc(fmt.format(Number(m.output_tax)))}</b></td><td class="num">${esc(fmt.format(Number(m.input_itc)))}</td><td class="num"><b>${esc(fmt.format(Number(m.net_payable)))}</b></td><td class="num">${esc(fmt.format(Number(m.itc_carry_forward)))}</td></tr>`).join('');
+    } else if (subTab === 'gstr1') {
+      title = isGst ? 'GSTR-1 Sales Return (B2B / B2C)' : 'Sales Tax Register (B2B / B2C)';
+      const combined = [...b2bSales.map((r) => ({ ...r, bucket: 'B2B' })), ...b2cSales.map((r) => ({ ...r, bucket: 'B2C' }))];
+      head = '<th>Cat</th><th>Date</th><th>Invoice #</th><th>Customer</th><th>Tax ID</th><th>Taxable</th><th>Tax</th><th>Total</th>';
+      body = combined.map((r) => `<tr><td>${esc(r.bucket)}</td><td>${esc(r.date)}</td><td>${esc(r.number)}</td><td>${esc(r.party_name)}</td><td>${esc(r.party_tax_id || '—')}</td><td class="num">${esc(fmt.format(Number(r.taxable_value)))}</td><td class="num">${esc(fmt.format(Number(r.total_tax)))}</td><td class="num"><b>${esc(fmt.format(Number(r.gross_amount)))}</b></td></tr>`).join('');
+    } else if (subTab === 'hsn') {
+      title = isGst ? 'HSN / SAC Table-12 Summary' : 'Product / Tax Code Summary';
+      head = '<th>HSN/Code</th><th>Description</th><th>Unit</th><th>Rate %</th><th>Qty</th><th>Taxable</th><th>Tax</th><th>Total Value</th>';
+      body = hsnSummary.map((r) => `<tr><td><b>${esc(r.hsn_code)}</b></td><td>${esc(r.description)}</td><td>${esc(r.unit)}</td><td class="num">${esc(r.tax_rate)}%</td><td class="num">${esc(r.quantity)}</td><td class="num">${esc(fmt.format(Number(r.taxable_value)))}</td><td class="num">${esc(fmt.format(Number(r.tax_amount)))}</td><td class="num"><b>${esc(fmt.format(Number(r.total_value)))}</b></td></tr>`).join('');
+    } else if (subTab === 'gstr2b') {
+      title = isGst ? 'GSTR-2B Input Tax Credit (ITC) Register' : 'Input Tax / Purchase Register';
+      head = '<th>Date</th><th>Bill #</th><th>Supplier Bill</th><th>Supplier</th><th>Tax ID</th><th>Taxable</th><th>Tax (ITC)</th><th>Gross</th>';
+      body = itcPurchases.map((r) => `<tr><td>${esc(r.date)}</td><td>${esc(r.number)}</td><td>${esc(r.supplier_bill_no || '—')}</td><td>${esc(r.party_name)}</td><td>${esc(r.party_tax_id || '—')}</td><td class="num">${esc(fmt.format(Number(r.taxable_value)))}</td><td class="num">${esc(fmt.format(Number(r.total_tax)))}</td><td class="num"><b>${esc(fmt.format(Number(r.gross_amount)))}</b></td></tr>`).join('');
+    } else {
+      title = 'Taxable Voucher Register';
+      head = '<th>Date</th><th>Voucher</th><th>Type</th><th>Party</th><th>Tax ID</th><th>Base</th><th>Tax</th><th>Gross</th>';
+      body = register.map((r) => `<tr><td>${esc(r.date)}</td><td>${esc(r.number)}</td><td>${esc(r.type)}</td><td>${esc(r.party || '—')}</td><td>${esc(r.party_tax_id || '—')}</td><td class="num">${esc(fmt.format(Number(r.base)))}</td><td class="num">${esc(fmt.format(Number(r.tax)))}</td><td class="num"><b>${esc(fmt.format(Number(r.gross)))}</b></td></tr>`).join('');
+    }
+    win.document.write(`<!doctype html><html><head><title>${esc(title)}</title><style>
+      body{font-family:Arial,sans-serif;font-size:11px;color:#111;margin:18px;}
+      h1{font-size:16px;margin:0 0 2px;} .sub{font-size:11px;color:#444;margin-bottom:10px;}
+      table{width:100%;border-collapse:collapse;margin-top:8px;} th,td{border:1px solid #333;padding:5px 6px;text-align:left;}
+      th{background:#f1f5f9;font-size:10px;text-transform:uppercase;} .num{text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap;}
+      .sum{display:flex;gap:14px;margin:10px 0;padding:8px 10px;border:1px solid #333;background:#f8fafc;font-size:11px;}
+      .sig{margin-top:32px;display:flex;justify-content:space-between;font-size:11px;}
+      @media print{@page{size:A4 landscape;margin:10mm;}}
+    </style></head><body>
+      <h1>${esc(company.name)} — ${esc(title)}</h1>
+      <div class="sub">${company.gstin ? `Tax ID / GSTIN: ${esc(company.gstin)} · ` : ''}Regime: ${esc(company.tax_regime)} · Currency: ${esc(company.currency)} · Period: ${esc(periodLabel)}</div>
+      <div class="sum"><span><b>Output Tax:</b> ${esc(fmt.format(outTax))}</span><span><b>Input ITC:</b> ${esc(fmt.format(inTax))}</span><span><b>Net Payable:</b> ${esc(fmt.format(netPayable))}</span><span><b>ITC C/F:</b> ${esc(fmt.format(itcCf))}</span></div>
+      <table><thead><tr>${head}</tr></thead><tbody>${body || '<tr><td colspan="8">No records in selected period.</td></tr>'}</tbody></table>
+      <div class="sig"><span>Prepared By</span><span>Checked By (CA / Auditor)</span><span>Authorized Signatory</span></div>
+      <script>window.onload=()=>window.print();</script>
+    </body></html>`);
+    win.document.close();
+  };
 
   return (
     <section className="panel">
       <div className="panel-heading">
         <div>
-          <h3>{company.tax_regime === 'GST' ? 'GST Returns & Tax Compliance (GSTR-1 / 3B / ITC)' : 'HST / VAT Tax Returns & Register'}</h3>
-          <p>Computed directly from posted GL tax accounts (2210/2220/2230/2200 Output vs 1310/1320/1330/1300 ITC).</p>
+          <h3>{isGst ? 'GST Returns & Compliance (GSTR-1 / Table-12 / 2B / 3B)' : 'Global Tax Returns (VAT / HST / Sales Tax)'}</h3>
+          <p>Computed from posted General Ledger &amp; invoices — multi-country, multi-currency ready with A4 Print PDF &amp; formula-safe CSV export.</p>
         </div>
-        <button type="button" className="button secondary small-button" onClick={() => exportCsv(register, 'UnitBiz_Tax_Register')}>
-          <Download size={14} /> Export Tax CSV
-        </button>
+        <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+          <button type="button" className="button primary small-button" onClick={printActiveReport}>
+            <Printer size={14} /> Print Report (A4 PDF)
+          </button>
+          <button type="button" className="button secondary small-button" onClick={exportCurrentCsv}>
+            <Download size={14} /> Export CSV
+          </button>
+        </div>
       </div>
 
       <div className="form-grid" style={{ marginBottom: '14px' }}>
@@ -3440,12 +3539,21 @@ export function TaxCompliancePanel({ company, costCentre }: { company: CompanyDe
         </div>
       </div>
 
-      <div className="button-row" style={{ marginBottom: '12px' }}>
+      <div className="button-row" style={{ marginBottom: '12px', flexWrap: 'wrap' }}>
         <button type="button" className={subTab === 'summary' ? 'button primary small-button' : 'button secondary small-button'} onClick={() => setSubTab('summary')}>
-          <FileText size={13} /> Monthly Tax Return Summary ({activeMonths.length})
+          <FileText size={13} /> {isGst ? 'GSTR-3B Summary' : 'Tax Return Summary'} ({activeMonths.length})
+        </button>
+        <button type="button" className={subTab === 'gstr1' ? 'button primary small-button' : 'button secondary small-button'} onClick={() => setSubTab('gstr1')}>
+          {isGst ? 'GSTR-1 B2B / B2C' : 'Sales Tax (B2B / B2C)'} ({b2bSales.length + b2cSales.length})
+        </button>
+        <button type="button" className={subTab === 'hsn' ? 'button primary small-button' : 'button secondary small-button'} onClick={() => setSubTab('hsn')}>
+          {isGst ? 'HSN Table-12' : 'Tax Code Summary'} ({hsnSummary.length})
+        </button>
+        <button type="button" className={subTab === 'gstr2b' ? 'button primary small-button' : 'button secondary small-button'} onClick={() => setSubTab('gstr2b')}>
+          {isGst ? 'GSTR-2B ITC' : 'Input Tax Register'} ({itcPurchases.length})
         </button>
         <button type="button" className={subTab === 'register' ? 'button primary small-button' : 'button secondary small-button'} onClick={() => setSubTab('register')}>
-          <CheckCircle size={13} /> Taxable Voucher Register ({register.length})
+          <CheckCircle size={13} /> Voucher Register ({register.length})
         </button>
       </div>
 
@@ -3453,7 +3561,7 @@ export function TaxCompliancePanel({ company, costCentre }: { company: CompanyDe
         activeMonths.length === 0 ? <div className="empty-state"><span>No posted taxable periods yet.</span></div> : (
           <div className="table-scroll">
             <table>
-              <thead><tr><th>Month</th><th>Out CGST</th><th>Out SGST</th><th>Out IGST / HST</th><th>Total Output</th><th>Input CGST</th><th>Input SGST</th><th>Input IGST / HST</th><th>Total ITC</th><th>Net Payable</th><th>ITC C/F</th></tr></thead>
+              <thead><tr><th>Month</th><th>Out CGST</th><th>Out SGST</th><th>Out IGST / Other</th><th>Total Output</th><th>Input CGST</th><th>Input SGST</th><th>Input IGST / Other</th><th>Total ITC</th><th>Net Payable</th><th>ITC C/F</th></tr></thead>
               <tbody>
                 {activeMonths.map((m) => (
                   <tr key={m.month}>
@@ -3468,6 +3576,78 @@ export function TaxCompliancePanel({ company, costCentre }: { company: CompanyDe
                     <td style={{ fontWeight: 700, color: '#15803d' }}>{fmt.format(Number(m.input_itc))}</td>
                     <td style={{ fontWeight: 700, color: '#0369a1' }}>{fmt.format(Number(m.net_payable))}</td>
                     <td style={{ fontWeight: 700, color: '#7c3aed' }}>{fmt.format(Number(m.itc_carry_forward))}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )
+      ) : subTab === 'gstr1' ? (
+        (b2bSales.length + b2cSales.length) === 0 ? <div className="empty-state"><span>No posted sales invoices in selected period.</span></div> : (
+          <div className="table-scroll">
+            <table>
+              <thead><tr><th>Category</th><th>Date</th><th>Invoice #</th><th>Customer</th><th>Tax ID / GSTIN</th><th>Taxable Value</th><th>CGST</th><th>SGST</th><th>IGST / Other</th><th>Total Tax</th><th>Gross</th></tr></thead>
+              <tbody>
+                {[...b2bSales.map((r) => ({ ...r, _cat: 'B2B' })), ...b2cSales.map((r) => ({ ...r, _cat: 'B2C' }))].map((r) => (
+                  <tr key={r.id}>
+                    <td><span className={`status ${r._cat === 'B2B' ? 'posted' : 'draft'}`}>{r._cat}</span></td>
+                    <td>{r.date}</td>
+                    <td className="mono"><strong>{r.number}</strong></td>
+                    <td>{r.party_name}</td>
+                    <td className="mono">{r.party_tax_id || '—'}</td>
+                    <td className="mono">{fmt.format(Number(r.taxable_value))}</td>
+                    <td className="mono">{fmt.format(Number(r.cgst))}</td>
+                    <td className="mono">{fmt.format(Number(r.sgst))}</td>
+                    <td className="mono">{fmt.format(Number(r.igst) + Number(r.other_tax))}</td>
+                    <td className="mono">{fmt.format(Number(r.total_tax))}</td>
+                    <td className="mono"><strong>{fmt.format(Number(r.gross_amount))}</strong></td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )
+      ) : subTab === 'hsn' ? (
+        hsnSummary.length === 0 ? <div className="empty-state"><span>No HSN / Tax Code lines in selected period.</span></div> : (
+          <div className="table-scroll">
+            <table>
+              <thead><tr><th>{isGst ? 'HSN / SAC' : 'Tax / Item Code'}</th><th>Description</th><th>Unit</th><th>Rate %</th><th>Total Qty</th><th>Taxable Value</th><th>Est. Tax</th><th>Total Value</th></tr></thead>
+              <tbody>
+                {hsnSummary.map((r, i) => (
+                  <tr key={`${r.hsn_code}-${r.unit}-${i}`}>
+                    <td className="mono"><strong>{r.hsn_code}</strong></td>
+                    <td>{r.description || '—'}</td>
+                    <td>{r.unit}</td>
+                    <td className="mono">{r.tax_rate}%</td>
+                    <td className="mono">{r.quantity}</td>
+                    <td className="mono">{fmt.format(Number(r.taxable_value))}</td>
+                    <td className="mono">{fmt.format(Number(r.tax_amount))}</td>
+                    <td className="mono"><strong>{fmt.format(Number(r.total_value))}</strong></td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )
+      ) : subTab === 'gstr2b' ? (
+        itcPurchases.length === 0 ? <div className="empty-state"><span>No posted purchase bills in selected period.</span></div> : (
+          <div className="table-scroll">
+            <table>
+              <thead><tr><th>Date</th><th>Bill #</th><th>Supplier Ref</th><th>Supplier</th><th>Tax ID / GSTIN</th><th>Taxable Value</th><th>CGST</th><th>SGST</th><th>IGST / Other</th><th>Input Tax (ITC)</th><th>Gross</th></tr></thead>
+              <tbody>
+                {itcPurchases.map((r) => (
+                  <tr key={r.id}>
+                    <td>{r.date}</td>
+                    <td className="mono"><strong>{r.number}</strong></td>
+                    <td className="mono">{r.supplier_bill_no || '—'}</td>
+                    <td>{r.party_name}</td>
+                    <td className="mono">{r.party_tax_id || '—'}</td>
+                    <td className="mono">{fmt.format(Number(r.taxable_value))}</td>
+                    <td className="mono">{fmt.format(Number(r.cgst))}</td>
+                    <td className="mono">{fmt.format(Number(r.sgst))}</td>
+                    <td className="mono">{fmt.format(Number(r.igst) + Number(r.other_tax))}</td>
+                    <td className="mono" style={{ color: '#15803d', fontWeight: 700 }}>{fmt.format(Number(r.total_tax))}</td>
+                    <td className="mono"><strong>{fmt.format(Number(r.gross_amount))}</strong></td>
                   </tr>
                 ))}
               </tbody>

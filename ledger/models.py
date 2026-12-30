@@ -839,3 +839,126 @@ class JobWorkMaterialEntry(models.Model):
 
     def __str__(self):
         return f"{self.entry_no} · {self.party_name} [{self.entry_type}] {self.quantity} {self.unit}"
+
+
+class CompanyLoan(models.Model):
+    """Universal Loans & Borrowed Funds tracker (Bank, Equipment, Director, Private, Credit Line)."""
+    class LoanType(models.TextChoices):
+        BANK_LOAN = "BANK_LOAN", "Bank Term Loan"
+        PRIVATE_LOAN = "PRIVATE_LOAN", "Private / Unsecured Loan"
+        EQUIPMENT_FINANCE = "EQUIPMENT_FINANCE", "Equipment / Asset Finance"
+        DIRECTOR_LOAN = "DIRECTOR_LOAN", "Owner / Director Loan"
+        CREDIT_LINE = "CREDIT_LINE", "Working Capital / Credit Line"
+        OTHER = "OTHER", "Other Borrowed Fund"
+
+    class Status(models.TextChoices):
+        ACTIVE = "ACTIVE", "Active"
+        CLOSED = "CLOSED", "Closed / Settled"
+
+    company = models.ForeignKey(Company, on_delete=models.PROTECT, related_name="loans")
+    loan_code = models.CharField(max_length=32)
+    lender_name = models.CharField(max_length=180)
+    loan_type = models.CharField(max_length=24, choices=LoanType.choices, default=LoanType.BANK_LOAN)
+    principal_amount = models.DecimalField(
+        max_digits=16, decimal_places=2, validators=[MinValueValidator(Decimal("0.01"))]
+    )
+    interest_rate = models.DecimalField(
+        max_digits=6, decimal_places=2, default=Decimal("0.00"),
+        validators=[MinValueValidator(Decimal("0.00")), MaxValueValidator(Decimal("100.00"))],
+    )
+    start_date = models.DateField()
+    due_date = models.DateField(null=True, blank=True)
+    status = models.CharField(max_length=12, choices=Status.choices, default=Status.ACTIVE)
+    notes = models.CharField(max_length=400, blank=True, default="")
+    received_voucher = models.ForeignKey(
+        Voucher, on_delete=models.SET_NULL, null=True, blank=True, related_name="originating_loans"
+    )
+    created_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name="created_loans")
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=["company", "loan_code"], name="unique_company_loan_code"),
+        ]
+        ordering = ["-start_date", "-id"]
+
+    def __str__(self):
+        return f"{self.loan_code} · {self.lender_name} ({self.principal_amount})"
+
+
+class LoanRepayment(models.Model):
+    company = models.ForeignKey(Company, on_delete=models.PROTECT, related_name="loan_repayments")
+    loan = models.ForeignKey(CompanyLoan, on_delete=models.CASCADE, related_name="repayments")
+    payment_date = models.DateField()
+    principal_paid = models.DecimalField(
+        max_digits=16, decimal_places=2, default=Decimal("0.00"),
+        validators=[MinValueValidator(Decimal("0.00"))],
+    )
+    interest_paid = models.DecimalField(
+        max_digits=16, decimal_places=2, default=Decimal("0.00"),
+        validators=[MinValueValidator(Decimal("0.00"))],
+    )
+    bank_account_code = models.CharField(max_length=24, blank=True, default="1000")
+    payment_ref = models.CharField(max_length=120, blank=True, default="")
+    notes = models.CharField(max_length=320, blank=True, default="")
+    voucher = models.ForeignKey(
+        Voucher, on_delete=models.SET_NULL, null=True, blank=True, related_name="loan_repayments"
+    )
+    created_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["-payment_date", "-id"]
+
+
+class DocumentQueryFlag(models.Model):
+    """Maker-Checker query/review flags attached to any voucher without forcing hard rejection."""
+    class Status(models.TextChoices):
+        OPEN = "OPEN", "Open Query"
+        RESOLVED = "RESOLVED", "Resolved"
+
+    company = models.ForeignKey(Company, on_delete=models.PROTECT, related_name="document_queries")
+    voucher = models.ForeignKey(Voucher, on_delete=models.CASCADE, related_name="query_flags")
+    question = models.CharField(max_length=500)
+    status = models.CharField(max_length=12, choices=Status.choices, default=Status.OPEN)
+    resolution_note = models.CharField(max_length=500, blank=True, default="")
+    raised_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name="raised_doc_queries"
+    )
+    resolved_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name="resolved_doc_queries"
+    )
+    resolved_at = models.DateTimeField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["status", "-created_at", "-id"]
+
+
+class PaymentAllocation(models.Model):
+    """Bill-by-bill settlement linking a Receipt/Payment voucher to Sales/Purchase invoices."""
+    company = models.ForeignKey(Company, on_delete=models.PROTECT, related_name="payment_allocations")
+    payment_voucher = models.ForeignKey(
+        Voucher, on_delete=models.CASCADE, related_name="outgoing_allocations"
+    )
+    invoice_voucher = models.ForeignKey(
+        Voucher, on_delete=models.CASCADE, related_name="incoming_allocations"
+    )
+    allocated_amount = models.DecimalField(
+        max_digits=16, decimal_places=2, validators=[MinValueValidator(Decimal("0.01"))]
+    )
+    notes = models.CharField(max_length=240, blank=True, default="")
+    created_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=["payment_voucher", "invoice_voucher"],
+                name="unique_payment_invoice_alloc",
+            ),
+        ]
+        ordering = ["-created_at", "-id"]
+
+    def __str__(self):
+        return f"{self.payment_voucher.number} → {self.invoice_voucher.number}: {self.allocated_amount}"

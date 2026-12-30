@@ -19,6 +19,8 @@ import {
 } from './TradePanels';
 import { TreasuryPayrollPanel } from './TreasuryPayrollPanel';
 import { CrmPanel } from './CrmPanel';
+import { LoansPanel } from './LoansPanel';
+import { DocumentQueryModal } from './DocumentQueryPanel';
 import type { Company, CompanyDetails, FixedAssetRecord, ModuleKey, SessionUser } from './types';
 
 const ACQUISITION_MODE_LABELS: Record<string, string> = {
@@ -1019,6 +1021,7 @@ function Workspace(props: {
 }) {
   const [busy, setBusy] = useState(false);
   const [viewDraft, setViewDraft] = useState<any | null>(null);
+  const [queryVoucher, setQueryVoucher] = useState<{ id: number; number: string } | null>(null);
   const displayVouchers = useMemo(() => {
     if (props.costCentre === 'ALL' || props.staffLocked) return props.vouchers;
     return props.vouchers.filter((voucher) => voucher.cost_centre === props.costCentre);
@@ -1146,9 +1149,10 @@ function Workspace(props: {
         </div>
       )}
       {props.module === 'approvals' && (() => { const approvalDrafts = props.drafts.filter((d) => d.metadata?.doc_type !== 'PROFORMA' && d.metadata?.doc_type !== 'CHALLAN' && !String(d.narration || '').includes('[PROFORMA INVOICE]') && !String(d.narration || '').includes('[DELIVERY CHALLAN]')); return <section className="panel"><div className="panel-heading"><div><h3>Pending Maker-Checker Drafts</h3><p>Draft vouchers do not affect account balances until approved. (Proforma Estimates & Delivery Challans are excluded.)</p></div><span className="count-chip">{approvalDrafts.length} pending</span></div>
-        {approvalDrafts.length === 0 ? <EmptyState text="No pending drafts are available." /> : <div className="table-scroll"><table><thead><tr><th>Temporary No.</th><th>Date</th><th>Type</th><th>Cost Centre</th><th>Amount</th><th>Narration</th><th>Action</th></tr></thead><tbody>{approvalDrafts.map((voucher) => <tr key={voucher.id}><td className="mono">{voucher.number}</td><td>{voucher.date}</td><td>{voucher.type}</td><td>{voucher.cost_centre}</td><td>{formatter(props.company.currency).format(Number(voucher.gross || 0))}</td><td>{voucher.narration}</td><td><div className="button-row"><button className="button small-button" style={{ borderColor: '#dc2626', color: '#dc2626', background: '#fef2f2' }} onClick={() => setViewDraft(voucher)}>View Changes</button><button className="button primary small-button" disabled={busy || activeRole === 'STAFF'} onClick={() => void approve(voucher.id)}>Approve &amp; Post</button><button className="button danger small-button" disabled={busy || activeRole === 'STAFF'} onClick={() => void reject(voucher.id)}>Reject</button></div></td></tr>)}</tbody></table></div>}
+        {approvalDrafts.length === 0 ? <EmptyState text="No pending drafts are available." /> : <div className="table-scroll"><table><thead><tr><th>Temporary No.</th><th>Date</th><th>Type</th><th>Cost Centre</th><th>Amount</th><th>Narration</th><th>Action</th></tr></thead><tbody>{approvalDrafts.map((voucher) => <tr key={voucher.id}><td className="mono">{voucher.number}</td><td>{voucher.date}</td><td>{voucher.type}</td><td>{voucher.cost_centre}</td><td>{formatter(props.company.currency).format(Number(voucher.gross || 0))}</td><td>{voucher.narration}</td><td><div className="button-row"><button className="button small-button" style={{ borderColor: '#dc2626', color: '#dc2626', background: '#fef2f2' }} onClick={() => setViewDraft(voucher)}>View Changes</button><button className="button secondary small-button" onClick={() => setQueryVoucher({ id: voucher.id, number: voucher.number })}>Query Flag</button><button className="button primary small-button" disabled={busy || activeRole === 'STAFF'} onClick={() => void approve(voucher.id)}>Approve &amp; Post</button><button className="button danger small-button" disabled={busy || activeRole === 'STAFF'} onClick={() => void reject(voucher.id)}>Reject</button></div></td></tr>)}</tbody></table></div>}
+        {queryVoucher && <DocumentQueryModal voucherId={queryVoucher.id} voucherNumber={queryVoucher.number} onClose={() => setQueryVoucher(null)} onChanged={() => { void props.onRefresh(); }} />}
       </section>; })()}
-      {props.module === 'capital' && <OpeningForm company={props.company} costCentres={props.costCentres} costCentre={props.costCentre} staffLocked={props.staffLocked} onCostCentre={props.onCostCentre} onMessage={props.onMessage} onRefresh={props.onRefresh} />}
+      {props.module === 'capital' && <><OpeningForm company={props.company} costCentres={props.costCentres} costCentre={props.costCentre} staffLocked={props.staffLocked} onCostCentre={props.onCostCentre} onMessage={props.onMessage} onRefresh={props.onRefresh} /><LoansPanel company={props.company} costCentre={props.costCentre} onMessage={props.onMessage} onRefresh={props.onRefresh} /></>}
       {props.module === 'ledger' && <LedgerPanel company={props.company} costCentre={props.costCentre} onMessage={props.onMessage} />}
       {props.module === 'petty_cash' && <TreasuryPayrollPanel company={props.company} costCentres={props.costCentres} costCentre={props.costCentre} staffLocked={props.staffLocked} onCostCentre={props.onCostCentre} onMessage={props.onMessage} onRefresh={props.onRefresh} canPay={['ADMIN', 'OWNER', 'ACCOUNTANT', 'CA'].includes(props.company.role || '')} />}
       {props.module === 'crm' && <CrmPanel company={props.company} onMessage={props.onMessage} onRefresh={props.onRefresh} />}
@@ -1234,15 +1238,23 @@ function SettingsCapitalMergedWorkspace(props: {
           onRefreshCompany={props.onRefresh}
         />
       ) : (
-        <OpeningForm
-          company={props.company}
-          costCentres={props.costCentres}
-          costCentre={props.costCentre}
-          staffLocked={props.staffLocked}
-          onCostCentre={props.onCostCentre}
-          onMessage={props.onMessage}
-          onRefresh={props.onRefresh}
-        />
+        <>
+          <OpeningForm
+            company={props.company}
+            costCentres={props.costCentres}
+            costCentre={props.costCentre}
+            staffLocked={props.staffLocked}
+            onCostCentre={props.onCostCentre}
+            onMessage={props.onMessage}
+            onRefresh={props.onRefresh}
+          />
+          <LoansPanel
+            company={props.company}
+            costCentre={props.costCentre}
+            onMessage={props.onMessage}
+            onRefresh={props.onRefresh}
+          />
+        </>
       )}
     </div>
   );

@@ -392,6 +392,16 @@ def post_voucher(*, voucher_id, actor):
         raise ValidationError("Only draft vouchers can be approved; posted or rejected vouchers cannot be re-approved.")
     if voucher.created_by_id == actor.id and membership.role == Membership.Role.STAFF:
         raise PermissionDenied("Staff cannot approve their own drafts.")
+    v_meta = voucher.metadata or {}
+    if (
+        voucher.voucher_type == Voucher.VoucherType.SALES
+        and str(v_meta.get("doc_type") or "").upper() == "CHALLAN"
+        and voucher.cost_centre.code == "FACTORY"
+        and str(v_meta.get("dispatch_status") or "").upper() != "DISPATCHED"
+    ):
+        raise ValidationError(
+            "Factory dispatch not submitted yet. Submit Lot / Rack, Parcels & LR / Vehicle details in Production & BOM → Dispatch Queue before approving Tax Invoice."
+        )
     _check_fiscal_year(voucher.company, voucher.voucher_date)
     lines = list(voucher.lines.select_related("account"))
     if any(line.account.is_restricted for line in lines) and not can_view_restricted_banks(membership):
@@ -560,6 +570,26 @@ def post_voucher(*, voucher_id, actor):
         ).exists():
             payroll_line.run.status = PayrollRun.Status.PAID
             payroll_line.run.save(update_fields=["status"])
+    if voucher.voucher_type == Voucher.VoucherType.SALES:
+        from .models import ProformaInvoice
+
+        src_pi_id = v_meta.get("source_proforma_id")
+        src_pi_num = v_meta.get("source_proforma_number")
+        pi_qs = ProformaInvoice.objects.select_for_update().filter(company=voucher.company)
+        pi_obj = None
+        if src_pi_id:
+            pi_obj = pi_qs.filter(pk=src_pi_id).first()
+        if not pi_obj and src_pi_num:
+            pi_obj = pi_qs.filter(number=src_pi_num).first()
+        if pi_obj:
+            pi_obj.status = ProformaInvoice.Status.CONVERTED
+            pi_obj.converted_voucher = voucher
+            pi_obj.save(update_fields=["status", "converted_voucher", "updated_at"])
+        ProformaInvoice.objects.filter(
+            company=voucher.company, converted_voucher=voucher
+        ).exclude(status=ProformaInvoice.Status.CONVERTED).update(
+            status=ProformaInvoice.Status.CONVERTED
+        )
     AuditLog.objects.create(
         company=voucher.company, actor=actor, action="VOUCHER_POSTED",
         entity_type="Voucher", entity_id=str(voucher.pk),

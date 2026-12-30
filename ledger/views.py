@@ -799,6 +799,29 @@ def company_detail(request, company_id):
         return _error(PermissionDenied("You do not have access to this company."))
 
 
+def _is_factory_staff_only(membership):
+    return (
+        membership.role == Membership.Role.STAFF
+        and bool(membership.default_cost_centre_id)
+        and membership.default_cost_centre.code == "FACTORY"
+    )
+
+
+def _strip_challan_prices_for_factory(meta):
+    clean = dict(meta or {})
+    if isinstance(clean.get("line_items"), list):
+        clean["line_items"] = [
+            {
+                k: v for k, v in ln.items()
+                if k not in {"unit_price", "line_total", "discount_percentage", "gst_rate"}
+            } if isinstance(ln, dict) else ln
+            for ln in clean["line_items"]
+        ]
+    clean.pop("round_off", None)
+    clean["_prices_hidden"] = True
+    return clean
+
+
 @api_view(["GET", "POST"])
 @permission_classes([IsAuthenticated])
 def vouchers(request, company_id):
@@ -806,8 +829,15 @@ def vouchers(request, company_id):
         membership = _membership(request.user, company_id)
         if request.method == "GET":
             result = Voucher.objects.filter(company=membership.company)
+            factory_staff_only = _is_factory_staff_only(membership)
             if membership.role == Membership.Role.STAFF:
-                result = result.filter(created_by=request.user, cost_centre=membership.default_cost_centre)
+                if factory_staff_only:
+                    result = result.filter(
+                        Q(created_by=request.user, cost_centre=membership.default_cost_centre)
+                        | Q(voucher_type="SAL", cost_centre=membership.default_cost_centre, metadata__doc_type="CHALLAN")
+                    )
+                else:
+                    result = result.filter(created_by=request.user, cost_centre=membership.default_cost_centre)
             elif membership.role not in {Membership.Role.ADMIN, Membership.Role.OWNER}:
                 permitted_types = [
                     voucher_type for voucher_type, module in {
@@ -821,31 +851,41 @@ def vouchers(request, company_id):
                 )
             if not can_view_restricted_banks(membership):
                 result = result.exclude(lines__account__is_restricted=True)
-            return JsonResponse([{
-                "id": v.id, "number": v.number, "type": v.voucher_type,
-                "date": v.voucher_date.isoformat(), "status": v.status,
-                "narration": v.narration, "cost_centre": v.cost_centre.code,
-                "party_id": v.party_id,
-                "party": v.party.name if v.party_id else "",
-                "party_tax_id": v.party.tax_id if v.party_id else "",
-                "gross": str(v.gross_amount), "base": str(v.base_amount),
-                "tax": str(v.tax_amount), "other_cuts": str(v.other_cuts),
-                "payment_status": v.payment_status, "utr_or_cheque": v.utr_or_cheque,
-                "cleared_date": v.cleared_date.isoformat() if v.cleared_date else None,
-                "metadata": v.metadata or {},
-                "created_by": v.created_by.username if v.created_by_id else "",
-                "approved_by": v.approved_by.username if v.approved_by_id else "",
-                "lines": [{
-                    "account_code": ln.account.code, "account_name": ln.account.name,
-                    "debit": str(ln.debit), "credit": str(ln.credit), "description": ln.description,
-                } for ln in v.lines.all()],
-                "lot_allocations": [{
-                    "lot_id": alloc.lot_id,
-                    "item_id": alloc.lot.item_id,
-                    "quantity": str(alloc.quantity),
-                    "direction": alloc.direction,
-                } for alloc in v.lot_allocations.all()],
-            } for v in result.select_related("cost_centre", "party", "created_by", "approved_by").prefetch_related("lines__account", "lot_allocations__lot")], safe=False)
+            rows = []
+            for v in result.select_related("cost_centre", "party", "created_by", "approved_by").prefetch_related("lines__account", "lot_allocations__lot"):
+                hide_vals = factory_staff_only and v.voucher_type == "SAL"
+                meta_out = _strip_challan_prices_for_factory(v.metadata) if hide_vals else (v.metadata or {})
+                rows.append({
+                    "id": v.id, "number": v.number, "type": v.voucher_type,
+                    "date": v.voucher_date.isoformat(), "status": v.status,
+                    "narration": v.narration, "cost_centre": v.cost_centre.code,
+                    "party_id": v.party_id,
+                    "party": v.party.name if v.party_id else "",
+                    "party_tax_id": v.party.tax_id if v.party_id else "",
+                    "gross": "0.00" if hide_vals else str(v.gross_amount),
+                    "base": "0.00" if hide_vals else str(v.base_amount),
+                    "tax": "0.00" if hide_vals else str(v.tax_amount),
+                    "other_cuts": "0.00" if hide_vals else str(v.other_cuts),
+                    "payment_status": v.payment_status, "utr_or_cheque": v.utr_or_cheque,
+                    "cleared_date": v.cleared_date.isoformat() if v.cleared_date else None,
+                    "metadata": meta_out,
+                    "created_by": v.created_by.username if v.created_by_id else "",
+                    "approved_by": v.approved_by.username if v.approved_by_id else "",
+                    "lines": [] if hide_vals else [{
+                        "account_code": ln.account.code, "account_name": ln.account.name,
+                        "debit": str(ln.debit), "credit": str(ln.credit), "description": ln.description,
+                    } for ln in v.lines.all()],
+                    "lot_allocations": [{
+                        "lot_id": alloc.lot_id,
+                        "item_id": alloc.lot.item_id,
+                        "lot_number": alloc.lot.lot_number,
+                        "rack_location": alloc.lot.rack_location or "",
+                        "qc_status": alloc.lot.qc_status or "",
+                        "quantity": str(alloc.quantity),
+                        "direction": alloc.direction,
+                    } for alloc in v.lot_allocations.all()],
+                })
+            return JsonResponse(rows, safe=False)
         payload = _json(request)
         module_by_voucher = {
             "CAP": "capital", "PAY": "payments", "REC": "payments", "JRN": "ledger",
@@ -879,6 +919,18 @@ def vouchers(request, company_id):
             cleared_date=date.fromisoformat(payload["cleared_date"]) if payload.get("cleared_date") else None,
             lot_allocations=payload.get("lot_allocations", []),
         )
+        if voucher.voucher_type == "SAL" and isinstance(meta, dict):
+            src_pi_id = meta.get("source_proforma_id")
+            src_pi_num = meta.get("source_proforma_number")
+            if src_pi_id or src_pi_num:
+                pi_qs = ProformaInvoice.objects.filter(company=membership.company)
+                pi_obj = pi_qs.filter(pk=src_pi_id).first() if src_pi_id else None
+                if not pi_obj and src_pi_num:
+                    pi_obj = pi_qs.filter(number=src_pi_num).first()
+                if pi_obj and pi_obj.status != ProformaInvoice.Status.CONVERTED:
+                    pi_obj.status = ProformaInvoice.Status.SENT_TO_FACTORY if str(meta.get("doc_type") or "").upper() == "CHALLAN" else pi_obj.status
+                    pi_obj.converted_voucher = voucher
+                    pi_obj.save(update_fields=["status", "converted_voucher", "updated_at"])
         return JsonResponse({"id": voucher.id, "number": voucher.number, "status": voucher.status}, status=201)
     except (Membership.DoesNotExist, CostCentre.DoesNotExist, Party.DoesNotExist, KeyError, ValueError, ValidationError, PermissionDenied) as exc:
         return _error(exc if isinstance(exc, (ValidationError, PermissionDenied)) else ValidationError(str(exc)))
@@ -931,25 +983,128 @@ def delete_voucher_view(request, voucher_id):
                     not membership.default_cost_centre or membership.default_cost_centre.code != "FACTORY"
                 ):
                     return _error(PermissionDenied("Only Factory staff or managers can submit or update Factory Dispatch LR details."))
-                if "narration" in payload:
-                    voucher.narration = str(payload["narration"])
+                import re as _re
                 allowed_dispatch_keys = {
                     "vehicle_lr_no", "transport_ref", "receipt_mode", "dispatch_notes",
                     "vehicle_no", "lr_number", "lr_no", "transporter", "eway_bill_no",
                     "dispatch_date", "dispatch_status", "gross_weight", "tare_weight",
                     "net_weight", "transport_mode", "delivery_note", "total_parcels",
+                    "dispatched_from", "selected_pieces",
                 }
-                if isinstance(payload.get("metadata"), dict):
+                with transaction.atomic():
+                    voucher = Voucher.objects.select_for_update().get(pk=voucher_id)
                     merged_meta = dict(voucher.metadata or {})
-                    filtered = {k: v for k, v in payload["metadata"].items() if k in allowed_dispatch_keys}
+                    raw_meta_in = payload.get("metadata") if isinstance(payload.get("metadata"), dict) else {}
+                    filtered = {k: v for k, v in raw_meta_in.items() if k in allowed_dispatch_keys}
                     merged_meta.update(filtered)
+
+                    # Replace picked lots / pieces only while DRAFT (before Tax Invoice is posted)
+                    incoming_allocs = payload.get("lot_allocations")
+                    if voucher.status == Voucher.Status.DRAFT and isinstance(incoming_allocs, list) and len(incoming_allocs) > 0:
+                        from decimal import Decimal as _Dec
+                        from .models import LotPiece
+                        merged_alloc_map = {}
+                        for row in incoming_allocs:
+                            if not isinstance(row, dict) or not row.get("lot_id"):
+                                continue
+                            lid = int(row["lot_id"])
+                            qty = _Dec(str(row.get("quantity", "0"))).quantize(_Dec("0.001"))
+                            if not qty.is_finite() or qty <= 0:
+                                raise ValidationError("Dispatch lot quantities must be greater than zero.")
+                            merged_alloc_map[lid] = merged_alloc_map.get(lid, _Dec("0.000")) + qty
+                        if not merged_alloc_map:
+                            raise ValidationError("Select at least one lot with quantity > 0 to dispatch.")
+                        lot_objs = {
+                            lt.id: lt for lt in InventoryLot.objects.select_for_update().filter(
+                                company=membership.company, pk__in=list(merged_alloc_map.keys())
+                            )
+                        }
+                        if len(lot_objs) != len(merged_alloc_map):
+                            raise ValidationError("One or more selected dispatch lots do not belong to this company.")
+                        selected_pieces_in = merged_meta.get("selected_pieces") if isinstance(merged_meta.get("selected_pieces"), dict) else {}
+                        for lid, qty in merged_alloc_map.items():
+                            lt = lot_objs[lid]
+                            if lt.available_quantity < qty:
+                                raise ValidationError(
+                                    f"Insufficient stock in lot {lt.lot_number}; available {lt.available_quantity} {lt.item.unit}."
+                                )
+                            raw_pnos = selected_pieces_in.get(str(lid)) or selected_pieces_in.get(lid)
+                            if isinstance(raw_pnos, list) and raw_pnos:
+                                pnos = [int(p) for p in raw_pnos]
+                                pcs = list(LotPiece.objects.filter(lot=lt, piece_no__in=pnos))
+                                if len(pcs) != len(set(pnos)):
+                                    raise ValidationError(f"Some selected sticker/piece numbers do not exist in lot {lt.lot_number}.")
+                                bad_pcs = [p.piece_no for p in pcs if p.status != LotPiece.Status.IN_STOCK]
+                                if bad_pcs:
+                                    raise ValidationError(f"Pieces {bad_pcs} in lot {lt.lot_number} are already dispatched or void.")
+                                pc_sum = sum((p.quantity for p in pcs), _Dec("0.000"))
+                                if pc_sum != qty:
+                                    raise ValidationError(
+                                        f"Selected sticker qty ({pc_sum}) in lot {lt.lot_number} must equal allocated qty ({qty})."
+                                    )
+                        VoucherLotAllocation.objects.filter(voucher=voucher).delete()
+                        new_cogs = _Dec("0.00")
+                        item_lot_info = {}
+                        for lid, qty in merged_alloc_map.items():
+                            lt = lot_objs[lid]
+                            VoucherLotAllocation.objects.create(
+                                voucher=voucher, lot=lt, quantity=qty, direction=VoucherLotAllocation.Direction.OUT,
+                            )
+                            new_cogs += (qty * lt.unit_cost).quantize(_Dec("0.01"))
+                            raw_pnos = selected_pieces_in.get(str(lid)) or selected_pieces_in.get(lid) or []
+                            piece_tag = ""
+                            if isinstance(raw_pnos, list) and raw_pnos:
+                                piece_tag = f" [Pcs: {','.join(str(p) for p in sorted(set(int(x) for x in raw_pnos)))}]"
+                            rack_tag = f" @ {lt.rack_location}" if lt.rack_location else ""
+                            item_lot_info.setdefault(lt.item_id, []).append(f"{lt.lot_number}{rack_tag} ({qty:g}){piece_tag}")
+                            if raw_pnos:
+                                item_lot_info.setdefault(f"pcs_{lt.item_id}", []).extend([int(x) for x in raw_pnos])
+                        # Keep COGS GL lines (5300 / 1200) balanced with newly picked lots
+                        if new_cogs > 0:
+                            cogs_acc = Account.objects.filter(company=membership.company, code="5300").first()
+                            inv_acc = Account.objects.filter(company=membership.company, code="1200").first()
+                            if cogs_acc and inv_acc:
+                                VoucherLine.objects.filter(voucher=voucher, account__code__in=["5300", "1200"]).delete()
+                                VoucherLine.objects.create(voucher=voucher, account=cogs_acc, debit=new_cogs, credit=_Dec("0.00"), description="Cost of goods sold")
+                                VoucherLine.objects.create(voucher=voucher, account=inv_acc, debit=_Dec("0.00"), credit=new_cogs, description="Inventory cost")
+                        # Annotate line_items metadata without altering selling prices
+                        if isinstance(merged_meta.get("line_items"), list):
+                            updated_lines = []
+                            for ln in merged_meta["line_items"]:
+                                if not isinstance(ln, dict):
+                                    updated_lines.append(ln)
+                                    continue
+                                nl = dict(ln)
+                                iid = int(nl.get("item_id") or 0)
+                                if iid in item_lot_info:
+                                    nl["lot_summary"] = ", ".join(item_lot_info[iid])
+                                    p_list = sorted(set(item_lot_info.get(f"pcs_{iid}", [])))
+                                    if p_list:
+                                        nl["piece_nos"] = ", ".join(f"/{p}" for p in p_list)
+                                updated_lines.append(nl)
+                            merged_meta["line_items"] = updated_lines
+
+                    if "narration" in payload:
+                        base_narr = _re.sub(r"\s*\[DISPATCHED[^\]]*\]", "", str(payload["narration"])).strip()
+                    else:
+                        base_narr = _re.sub(r"\s*\[DISPATCHED[^\]]*\]", "", str(voucher.narration or "")).strip()
+                    lr_val = str(merged_meta.get("transport_ref") or "").strip()
+                    if lr_val and str(merged_meta.get("dispatch_status") or "").upper() == "DISPATCHED":
+                        voucher.narration = f"{base_narr} [DISPATCHED: {lr_val}]".strip()
+                    else:
+                        voucher.narration = base_narr
                     voucher.metadata = merged_meta
-                voucher.save(update_fields=["narration", "metadata"])
-                AuditLog.objects.create(
-                    company=membership.company, actor=request.user, action="DISPATCH_LR_UPDATED",
-                    entity_type="Voucher", entity_id=str(voucher.pk),
-                    details={"number": voucher.number, "updated_keys": list((payload.get("metadata") or {}).keys())},
-                )
+                    voucher.save(update_fields=["narration", "metadata"])
+                    AuditLog.objects.create(
+                        company=membership.company, actor=request.user, action="DISPATCH_LR_UPDATED",
+                        entity_type="Voucher", entity_id=str(voucher.pk),
+                        details={
+                            "number": voucher.number,
+                            "dispatch_status": merged_meta.get("dispatch_status"),
+                            "updated_lots": bool(isinstance(incoming_allocs, list) and len(incoming_allocs) > 0),
+                            "updated_keys": list(filtered.keys()),
+                        },
+                    )
                 return JsonResponse({"id": voucher.id, "number": voucher.number, "status": voucher.status})
             cost_centre = _cost_centre_for(membership, payload.get("cost_centre", voucher.cost_centre.code))
             party = voucher.party
@@ -4476,6 +4631,9 @@ def _serialize_proforma(p):
         "gross_amount": str(p.gross_amount),
         "status": p.status,
         "converted_voucher_id": p.converted_voucher_id,
+        "converted_voucher_number": p.converted_voucher.number if p.converted_voucher_id else "",
+        "converted_voucher_status": p.converted_voucher.status if p.converted_voucher_id else "",
+        "converted_dispatch_status": (p.converted_voucher.metadata or {}).get("dispatch_status", "") if p.converted_voucher_id else "",
         "created_at": p.created_at.isoformat() if p.created_at else "",
     }
 
@@ -4491,7 +4649,7 @@ def proformas(request, company_id):
         return _error(PermissionDenied("Your role does not have access to proforma invoices."))
 
     if request.method == "GET":
-        qs = ProformaInvoice.objects.filter(company=membership.company).select_related("party").order_by("-date", "-id")
+        qs = ProformaInvoice.objects.filter(company=membership.company).select_related("party", "converted_voucher").order_by("-date", "-id")
         if membership.role == Membership.Role.STAFF and membership.default_cost_centre_id:
             qs = qs.filter(cost_centre_id=membership.default_cost_centre_id)
         return Response([_serialize_proforma(p) for p in qs])

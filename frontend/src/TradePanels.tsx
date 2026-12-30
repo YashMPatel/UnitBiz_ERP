@@ -365,6 +365,7 @@ export function SellingPanel(props: PanelProps) {
   const [editingId, setEditingId] = useState<number | null>(null);
   const [editingNumber, setEditingNumber] = useState<string>('');
   const [editingOrigAllocs, setEditingOrigAllocs] = useState<Record<number, number>>({});
+  const [sourcePiRef, setSourcePiRef] = useState<{ id: number; number: string } | null>(null);
   const blankSaleForm = () => ({
     doc_type: 'TAX_INVOICE' as 'TAX_INVOICE' | 'PROFORMA' | 'CHALLAN' | 'JOB_WORK', transport_ref: '',
     date: today(), due_date: addDays(today(), 30), cost_centre: defaultCC,
@@ -380,6 +381,7 @@ export function SellingPanel(props: PanelProps) {
     setEditingId(null);
     setEditingNumber('');
     setEditingOrigAllocs({});
+    setSourcePiRef(null);
     setOpenPiecePicker(null);
     setError('');
   };
@@ -387,6 +389,7 @@ export function SellingPanel(props: PanelProps) {
     setEditingId(null);
     setEditingNumber('');
     setEditingOrigAllocs({});
+    setSourcePiRef(null);
     setForm(blankSaleForm());
     setLines([{ item_id: '', unit_price: '', is_foc: false, discount_percentage: '0', pkgs_text: '', selectedLots: {}, selectedPieces: {} }]);
     setOpenPiecePicker(null);
@@ -474,6 +477,10 @@ export function SellingPanel(props: PanelProps) {
             _is_proforma_table: true,
             _proforma_id: pi.id,
             _proforma_status: pi.status,
+            converted_voucher_id: pi.converted_voucher_id || null,
+            converted_voucher_number: pi.converted_voucher_number || '',
+            converted_voucher_status: pi.converted_voucher_status || '',
+            converted_dispatch_status: pi.converted_dispatch_status || '',
             doc_type: 'PROFORMA',
             due_date: pi.due_date || '',
             tax_rate: String(Number(pi.tax_rate ?? 18)),
@@ -640,6 +647,7 @@ export function SellingPanel(props: PanelProps) {
             tax_type: form.tax_type,
             round_off: roundOffNum.toFixed(2),
             doc_type: form.doc_type,
+            ...(sourcePiRef ? { source_proforma_id: sourcePiRef.id, source_proforma_number: sourcePiRef.number } : {}),
             transport_ref: form.transport_ref,
             delivery_note: form.delivery_note.trim(),
             payment_terms: form.payment_terms.trim(),
@@ -772,9 +780,43 @@ export function SellingPanel(props: PanelProps) {
                 </tr>
               </thead>
               <tbody>
-                {visibleVouchers.map((v) => (
-                  <tr key={v.id}>
-                    <td className="mono">{v.number}</td>
+                {visibleVouchers.map((v) => {
+                  const meta = (v.metadata || {}) as Record<string, any>;
+                  const isPiRow = Boolean(meta._is_proforma_table);
+                  const linkedVoucher = isPiRow
+                    ? vouchers.find((x) =>
+                        !((x.metadata as Record<string, any> | undefined)?._is_proforma_table) &&
+                        (Number((x.metadata as Record<string, any> | undefined)?.source_proforma_id) === Number(v.id) ||
+                          String((x.metadata as Record<string, any> | undefined)?.source_proforma_number || '') === v.number ||
+                          (meta.converted_voucher_id && Number(x.id) === Number(meta.converted_voucher_id)))
+                      )
+                    : undefined;
+                  const linkedNum = linkedVoucher?.number || String(meta.converted_voucher_number || '');
+                  const linkedStatus = linkedVoucher?.status || String(meta.converted_voucher_status || '');
+                  const linkedDispatch = String((linkedVoucher?.metadata as Record<string, any> | undefined)?.dispatch_status || meta.converted_dispatch_status || '');
+                  const piInvoiced = isPiRow && (meta._proforma_status === 'CONVERTED' || linkedStatus === 'POSTED');
+                  const piSentToFactory = isPiRow && !piInvoiced && (meta._proforma_status === 'SENT_TO_FACTORY' || Boolean(linkedNum));
+                  const piDispatched = piSentToFactory && linkedDispatch === 'DISPATCHED';
+                  const isWaitingFactoryDispatch = !isPiRow && v.status === 'DRAFT'
+                    && String(meta.doc_type || '').toUpperCase() === 'CHALLAN'
+                    && String(v.cost_centre || '').toUpperCase() === 'FACTORY'
+                    && String(meta.dispatch_status || '').toUpperCase() !== 'DISPATCHED';
+                  const srcPiNum = !isPiRow ? String(meta.source_proforma_number || '') : '';
+                  return (
+                  <tr key={`${isPiRow ? 'pi' : 'v'}-${v.id}`}>
+                    <td className="mono">
+                      <div>{v.number}</div>
+                      {srcPiNum && (
+                        <div style={{ fontSize: '10.5px', color: '#0369a1', fontWeight: 700 }}>
+                          {srcPiNum}
+                        </div>
+                      )}
+                      {isPiRow && linkedNum && (
+                        <div style={{ fontSize: '10.5px', color: piInvoiced ? '#15803d' : '#b45309', fontWeight: 700 }}>
+                          → {linkedNum}
+                        </div>
+                      )}
+                    </td>
                     <td>{v.party || 'Customer'}</td>
                     <td>{v.date}</td>
                     <td>{v.metadata?.due_date || v.date}</td>
@@ -783,7 +825,23 @@ export function SellingPanel(props: PanelProps) {
                     <td>{fmt.format(Number(v.tax || 0))}</td>
                     <td><strong>{fmt.format(Number(v.gross || 0))}</strong></td>
                     <td style={{ fontSize: '11.5px' }}>{v.created_by || '—'} / {v.approved_by || 'Pending'}</td>
-                    <td><span className={`status ${v.status.toLowerCase()}`}>{v.status}</span></td>
+                    <td>
+                      {isPiRow ? (
+                        piInvoiced ? (
+                          <span className="status posted">INVOICED{linkedNum ? ` · ${linkedNum}` : ''}</span>
+                        ) : piDispatched ? (
+                          <span className="status posted" style={{ background: '#e0f2fe', color: '#0369a1', borderColor: '#bae6fd' }}>DISPATCHED</span>
+                        ) : piSentToFactory ? (
+                          <span className="status draft">SENT TO FACTORY</span>
+                        ) : (
+                          <span className="status draft">OPEN</span>
+                        )
+                      ) : isWaitingFactoryDispatch ? (
+                        <span className="status draft">WAITING DISPATCH</span>
+                      ) : (
+                        <span className={`status ${v.status.toLowerCase()}`}>{v.status}</span>
+                      )}
+                    </td>
                     <td><span className={`status ${v.payment_status.toLowerCase()}`}>{v.payment_status}</span></td>
                     <td>
                       <div className="button-row">
@@ -888,11 +946,12 @@ export function SellingPanel(props: PanelProps) {
                             setBusy(false);
                           }
                         }}>Delete</button>
-                        {String((v.metadata as Record<string, unknown> | undefined)?.doc_type || '') === 'PROFORMA' && (
+                        {String((v.metadata as Record<string, unknown> | undefined)?.doc_type || '') === 'PROFORMA' && !piInvoiced && !piSentToFactory && (
                           <>
                           <button type="button" className="button primary small-button" onClick={() => {
                             const meta = (v.metadata || {}) as Record<string, any>;
                             const metaLines = Array.isArray(meta.line_items) ? meta.line_items : [];
+                            setSourcePiRef({ id: v.id, number: v.number });
                             setForm({
                               doc_type: 'TAX_INVOICE',
                               transport_ref: String(meta.transport_ref || ''),
@@ -1027,7 +1086,7 @@ export function SellingPanel(props: PanelProps) {
                                   },
                                 }),
                               });
-                              alert(`Sent to Factory! Challan ${res.number} created in Dispatch Queue.`);
+                              alert(`Sent ${v.number} to Factory! Challan ${res.number} created in Dispatch Queue (PENDING LR).`);
                               await refresh();
                               await props.onRefresh();
                             } catch (err: any) {
@@ -1038,16 +1097,25 @@ export function SellingPanel(props: PanelProps) {
                           }}>Send to Factory</button>
                           </>
                         )}
-                        {canApprove && v.status === 'DRAFT' && !(v.metadata as Record<string, unknown> | undefined)?._is_proforma_table && (
+                        {canApprove && v.status === 'DRAFT' && !isPiRow && (
                           <>
-                            <button type="button" className="button primary small-button" disabled={busy} onClick={() => void approveOrReject(v.id, 'approve')}>Approve</button>
+                            <button
+                              type="button"
+                              className="button primary small-button"
+                              disabled={busy || isWaitingFactoryDispatch}
+                              title={isWaitingFactoryDispatch ? 'Waiting for Factory Dispatch (Lot/Rack, Parcels & LR) in Production & BOM → Dispatch Queue' : 'Approve & generate Tax Invoice'}
+                              onClick={() => void approveOrReject(v.id, 'approve')}
+                            >
+                              {isWaitingFactoryDispatch ? 'Awaiting LR' : 'Approve'}
+                            </button>
                             <button type="button" className="button danger small-button" disabled={busy} onClick={() => void approveOrReject(v.id, 'reject')}>Reject</button>
                           </>
                         )}
                       </div>
                     </td>
                   </tr>
-                ))}
+                  );
+                })}
               </tbody>
             </table>
           </div>

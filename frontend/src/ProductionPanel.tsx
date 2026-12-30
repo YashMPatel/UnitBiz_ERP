@@ -1,11 +1,11 @@
 import { useEffect, useState } from 'react';
 import type { FormEvent } from 'react';
 import {
-  AlertTriangle, CheckCircle2, Edit2, Eye, Factory, Layers, Plus, Printer, RefreshCw, Trash2, X,
+  AlertTriangle, CheckCircle2, Download, Edit2, Eye, Factory, Layers, Plus, Printer, RefreshCw, Trash2, X,
 } from 'lucide-react';
 import { request } from './api';
 import { StickerPrinterModal } from './StickerPrinterModal';
-import type { CompanyDetails, InventoryLotRecord, StockItemRecord } from './types';
+import type { CompanyDetails, InventoryLotRecord, LotPieceRecord, StockItemRecord } from './types';
 
 type LotRecord = InventoryLotRecord;
 
@@ -165,6 +165,21 @@ export function ProductionPanel(props: {
   const [dispatches, setDispatches] = useState<any[]>([]);
   const [dispatchRefs, setDispatchRefs] = useState<Record<number, string>>({});
   const [dispatchParcels, setDispatchParcels] = useState<Record<number, string>>({});
+  const [viewDispatch, setViewDispatch] = useState<any | null>(null);
+  const [dispatchLotsDraft, setDispatchLotsDraft] = useState<Record<number, string>>({});
+  const [dispatchPiecesDraft, setDispatchPiecesDraft] = useState<Record<number, number[]>>({});
+  const [dispatchPiecesCache, setDispatchPiecesCache] = useState<Record<number, LotPieceRecord[]>>({});
+  const [dispatchOpenLotPiece, setDispatchOpenLotPiece] = useState<number | null>(null);
+  const [dispatchNotesDraft, setDispatchNotesDraft] = useState('');
+  const [dispatchModalError, setDispatchModalError] = useState('');
+  const [dispatchSubmitting, setDispatchSubmitting] = useState(false);
+
+  const isFactoryStaffOnly = roleUpper === 'STAFF' && props.company.default_cost_centre === 'FACTORY';
+  const canSeeDispatchPrices = (d: any) => !isFactoryStaffOnly && !d?.metadata?._prices_hidden;
+  const cleanDispatchNarr = (raw: unknown) => String(raw || '').replace(/(\s*\[DISPATCHED:[^\]]*\])+/g, (m) => {
+    const matches = m.match(/\[DISPATCHED:[^\]]*\]/g) || [];
+    return matches.length ? ` ${matches[matches.length - 1]}` : '';
+  }).trim();
 
   const fetchData = async () => {
     setLoading(true);
@@ -178,7 +193,7 @@ export function ProductionPanel(props: {
         request<any[]>(`/companies/${props.company.id}/vouchers/`).catch(() => []),
         request<any[]>(`/companies/${props.company.id}/parties/`).catch(() => []),
       ]);
-      const partyMap = Object.fromEntries((partyRows || []).map((pt: any) => [String(pt.id), pt.name]));
+      const partyObjMap = Object.fromEntries((partyRows || []).map((pt: any) => [String(pt.id), pt]));
       setItems(itemRows);
       setLots(lotRows);
       setBoms(bomRows);
@@ -192,12 +207,148 @@ export function ProductionPanel(props: {
             return (vType === 'SAL' || vType === 'SALES' || !vType) &&
               (docType === 'CHALLAN' || narr.includes('[FACTORY DISPATCH]') || narr.includes('[DELIVERY CHALLAN]'));
           })
-          .map((v: any) => ({ ...v, _partyName: partyMap[String(v.party_id || '')] || v.metadata?.party_name || '—' }))
+          .map((v: any) => {
+            const pObj = partyObjMap[String(v.party_id || '')] || null;
+            return {
+              ...v,
+              _partyObj: pObj,
+              _partyName: pObj?.name || v.party || v.metadata?.party_name || '—',
+            };
+          })
       );
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : 'Could not load manufacturing data.');
     } finally {
       setLoading(false);
+    }
+  };
+
+  const openDispatchModal = (d: any) => {
+    const allocs: any[] = Array.isArray(d.lot_allocations) ? d.lot_allocations.filter((a: any) => a.direction === 'OUT') : [];
+    const lotDraft: Record<number, string> = {};
+    allocs.forEach((a: any) => {
+      const prev = Number(lotDraft[a.lot_id] || 0);
+      lotDraft[a.lot_id] = String(Number((prev + Number(a.quantity || 0)).toFixed(3)));
+    });
+    const savedPieces = (d.metadata?.selected_pieces && typeof d.metadata.selected_pieces === 'object')
+      ? d.metadata.selected_pieces as Record<string, number[]>
+      : {};
+    const pieceDraft: Record<number, number[]> = {};
+    Object.entries(savedPieces).forEach(([k, arr]) => {
+      if (Array.isArray(arr)) pieceDraft[Number(k)] = arr.map((x) => Number(x)).filter((n) => Number.isFinite(n));
+    });
+    setDispatchLotsDraft(lotDraft);
+    setDispatchPiecesDraft(pieceDraft);
+    setDispatchOpenLotPiece(null);
+    setDispatchNotesDraft(String(d.metadata?.dispatch_notes || ''));
+    setDispatchModalError('');
+    setViewDispatch(d);
+  };
+
+  const toggleDispatchPiecePicker = async (lotId: number) => {
+    if (dispatchOpenLotPiece === lotId) {
+      setDispatchOpenLotPiece(null);
+      return;
+    }
+    setDispatchOpenLotPiece(lotId);
+    if (!dispatchPiecesCache[lotId]) {
+      try {
+        const rows = await request<LotPieceRecord[]>(`/companies/${props.company.id}/lots/${lotId}/pieces/`);
+        setDispatchPiecesCache((prev) => ({ ...prev, [lotId]: rows }));
+      } catch (reason) {
+        setDispatchModalError(reason instanceof Error ? reason.message : 'Could not load lot sticker pieces.');
+      }
+    }
+  };
+
+  const toggleDispatchPieceNo = (lotId: number, pieceNo: number) => {
+    const pieces = dispatchPiecesCache[lotId] || [];
+    const cur = dispatchPiecesDraft[lotId] || [];
+    const next = cur.includes(pieceNo) ? cur.filter((x) => x !== pieceNo) : [...cur, pieceNo].sort((a, b) => a - b);
+    const sumQty = pieces
+      .filter((p) => p.status === 'IN_STOCK' && next.includes(p.piece_no))
+      .reduce((s, p) => s + Number(p.quantity || 0), 0);
+    setDispatchPiecesDraft((prev) => ({ ...prev, [lotId]: next }));
+    setDispatchLotsDraft((prev) => ({ ...prev, [lotId]: sumQty > 0 ? Number(sumQty.toFixed(3)).toString() : '' }));
+  };
+
+  const submitFullDispatch = async (v: any) => {
+    const lrText = (dispatchRefs[v.id] ?? String(v.metadata?.transport_ref || '')).trim();
+    const parcelsText = (dispatchParcels[v.id] ?? String(v.metadata?.total_parcels || '')).trim();
+    if (!lrText) {
+      setDispatchModalError('Please enter LR No. / Tempo / Vehicle details before submitting dispatch.');
+      return;
+    }
+    const isDraft = v.status === 'DRAFT';
+    let lotAllocPayload: { lot_id: number; quantity: string; direction: 'OUT' }[] | undefined;
+    let selectedPiecesPayload: Record<string, number[]> | undefined;
+    if (isDraft) {
+      const entries = Object.entries(dispatchLotsDraft)
+        .map(([lid, q]) => ({ lot_id: Number(lid), qty: Number(q || 0) }))
+        .filter((e) => e.qty > 0);
+      if (entries.length === 0) {
+        setDispatchModalError('Please allocate at least one Lot / Rack with quantity > 0.');
+        return;
+      }
+      // Validate per-item total matches required line qty
+      const lineItems: any[] = Array.isArray(v.metadata?.line_items) ? v.metadata.line_items : [];
+      const reqByItem = new Map<number, number>();
+      lineItems.forEach((li: any) => {
+        const iid = Number(li.item_id || 0);
+        if (iid) reqByItem.set(iid, Number(((reqByItem.get(iid) || 0) + Number(li.quantity || 0)).toFixed(3)));
+      });
+      const allocByItem = new Map<number, number>();
+      entries.forEach((e) => {
+        const lt = lots.find((l) => l.id === e.lot_id);
+        if (lt) allocByItem.set(lt.item_id, Number(((allocByItem.get(lt.item_id) || 0) + e.qty).toFixed(3)));
+      });
+      for (const [iid, reqQty] of reqByItem.entries()) {
+        const gotQty = allocByItem.get(iid) || 0;
+        if (Math.abs(gotQty - reqQty) > 0.002) {
+          const itObj = items.find((i) => i.id === iid);
+          setDispatchModalError(
+            `${itObj?.name || `Item #${iid}`}: allocated ${gotQty} must match required ${reqQty} ${itObj?.unit || ''}.`
+          );
+          return;
+        }
+      }
+      lotAllocPayload = entries.map((e) => ({ lot_id: e.lot_id, quantity: e.qty.toFixed(3), direction: 'OUT' }));
+      selectedPiecesPayload = {};
+      entries.forEach((e) => {
+        const pnos = dispatchPiecesDraft[e.lot_id];
+        if (Array.isArray(pnos) && pnos.length > 0) selectedPiecesPayload![String(e.lot_id)] = pnos;
+      });
+    }
+    setDispatchSubmitting(true);
+    setDispatchModalError('');
+    try {
+      const bodyObj: Record<string, unknown> = {
+        dispatch_only: true,
+        metadata: {
+          doc_type: 'CHALLAN',
+          transport_ref: lrText,
+          total_parcels: parcelsText,
+          dispatch_notes: dispatchNotesDraft.trim(),
+          dispatch_status: 'DISPATCHED',
+          dispatched_from: 'FACTORY',
+          ...(selectedPiecesPayload ? { selected_pieces: selectedPiecesPayload } : {}),
+        },
+      };
+      if (lotAllocPayload) bodyObj.lot_allocations = lotAllocPayload;
+      await request(`/vouchers/${v.id}/`, {
+        method: 'PATCH',
+        body: JSON.stringify(bodyObj),
+      });
+      const label = v.metadata?.source_proforma_number
+        ? `${v.metadata.source_proforma_number} (${v.number})`
+        : v.number;
+      props.onMessage(`Dispatch submitted for ${label} — LR: ${lrText}${parcelsText ? ` · ${parcelsText}` : ''}. ${isDraft ? 'Ready for Accounts Tax Invoice approval!' : ''}`);
+      setViewDispatch(null);
+      await Promise.all([fetchData(), props.onRefresh()]);
+    } catch (reason) {
+      setDispatchModalError(reason instanceof Error ? reason.message : 'Could not submit dispatch.');
+    } finally {
+      setDispatchSubmitting(false);
     }
   };
 
@@ -213,11 +364,7 @@ export function ProductionPanel(props: {
         method: 'PATCH',
         body: JSON.stringify({
           dispatch_only: true,
-          narration: String(v.narration || '').includes('[DISPATCHED]')
-            ? v.narration
-            : `${v.narration || '[FACTORY DISPATCH]'} [DISPATCHED: ${lrText}]`,
           metadata: {
-            ...(v.metadata || {}),
             doc_type: 'CHALLAN',
             transport_ref: lrText,
             total_parcels: parcelsText,
@@ -226,7 +373,7 @@ export function ProductionPanel(props: {
           },
         }),
       });
-      props.onMessage(`Dispatch updated for ${v.number} (${lrText}${parcelsText ? ` · ${parcelsText}` : ''}). Ready for Sales Tax Invoice.`);
+      props.onMessage(`Dispatch updated for ${v.metadata?.source_proforma_number || v.number} (${lrText}${parcelsText ? ` · ${parcelsText}` : ''}). Ready for Sales Tax Invoice.`);
       await Promise.all([fetchData(), props.onRefresh()]);
     } catch (reason) {
       props.onMessage(reason instanceof Error ? reason.message : 'Could not update dispatch details.');
@@ -518,6 +665,284 @@ export function ProductionPanel(props: {
     const batchPreparedName = order.created_by_name || order.created_by_username || order.prepared_by || 'Factory Staff';
     const batchSigns = `<div class="signs" style="margin-top:auto;padding-top:20px;"><div><div style="font-weight:600;margin-bottom:6px;font-size:11px;color:#0f172a;min-height:15px;">${escHtml(batchPreparedName)}</div><div class="sign-line">Prepared By</div></div><div><div style="min-height:15px;margin-bottom:6px;"></div><div class="sign-line">Production Supervisor</div></div><div><div style="min-height:15px;margin-bottom:6px;"></div><div class="sign-line">QC / Approved By</div></div></div>`;
     openPrintWindow(`Batch-${order.order_number}`, html + '</div>' + batchSigns + '<div>');
+  };
+
+  const getDispatchLineWeightKg = (li: any): number => {
+    const q = Number(li?.quantity || 0);
+    if (!Number.isFinite(q) || q <= 0) return 0;
+    const itObj = items.find((it) => String(it.id) === String(li?.item_id || '') || (li?.sku && it.sku === li.sku));
+    const u = String(li?.unit || itObj?.unit || '').trim().toLowerCase();
+    if (['kg', 'kgs', 'kilogram', 'kilograms'].includes(u)) return q;
+    if (['g', 'gm', 'gms', 'gram', 'grams'].includes(u)) return q * 0.001;
+    if (['ton', 'tons', 'mt'].includes(u)) return q * 1000;
+    const au = String(itObj?.alt_unit || '').trim().toLowerCase();
+    const factor = Number(itObj?.alt_unit_factor || 0);
+    if (factor > 0) {
+      if (['kg', 'kgs', 'kilogram', 'kilograms'].includes(au)) return q * factor;
+      if (['g', 'gm', 'gms', 'gram', 'grams'].includes(au)) return q * factor * 0.001;
+      if (['ton', 'tons', 'mt'].includes(au)) return q * factor * 1000;
+    }
+    return 0;
+  };
+
+  const getDispatchTotalWeightKg = (d: any): number => {
+    const lineItems = Array.isArray(d?.metadata?.line_items) ? d.metadata.line_items : [];
+    return lineItems.reduce((sum: number, li: any) => sum + getDispatchLineWeightKg(li), 0);
+  };
+
+  const formatParcelsDisplay = (raw: unknown): string => {
+    const t = String(raw || '').trim();
+    if (!t) return '—';
+    if (/^\d+(\.\d+)?$/.test(t)) return Number(t) === 1 ? '1 Parcel' : `${t} Parcels`;
+    return t;
+  };
+
+  const getDispatchLiveRef = (d: any) => (dispatchRefs[d.id] ?? String(d.metadata?.transport_ref || '')).trim();
+  const getDispatchLiveParcels = (d: any) => (dispatchParcels[d.id] ?? String(d.metadata?.total_parcels || '')).trim();
+
+  const formatPartyAddress = (pObj: any): string => {
+    if (!pObj) return '';
+    const cleanAddr = String(pObj.address || '').replace(/\s+/g, ' ').replace(/,\s*,+/g, ', ').replace(/[\s,]+$/, '').trim();
+    const cleanCity = String(pObj.city || '').replace(/\s+/g, ' ').replace(/,\s*,+/g, ', ').replace(/[\s,]+$/, '').trim();
+    const cleanPin = String(pObj.postal_code || '').trim();
+    const cityPin = [
+      cleanCity && cleanAddr.toLowerCase().includes(cleanCity.toLowerCase()) ? '' : cleanCity,
+      cleanPin && cleanAddr.includes(cleanPin) ? '' : cleanPin,
+    ].filter(Boolean).join(' - ');
+    return [cleanAddr, cityPin].filter(Boolean).join(', ').replace(/,\s*,+/g, ', ');
+  };
+
+  const csvCell = (val: unknown): string => {
+    let s = String(val ?? '');
+    if (/^[=+\-@\t\r]/.test(s)) s = `'${s}`;
+    return `"${s.replace(/"/g, '""')}"`;
+  };
+
+  const triggerCsvDownload = (filename: string, headers: string[], rows: unknown[][]) => {
+    const csv = ['\uFEFF' + headers.map(csvCell).join(','), ...rows.map((r) => r.map(csvCell).join(','))].join('\r\n');
+    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  };
+
+  const getLotRackSummaryForItem = (d: any, itemId: number): string => {
+    const allocs: any[] = Array.isArray(d?.lot_allocations)
+      ? d.lot_allocations.filter((a: any) => a.direction === 'OUT' && Number(a.item_id) === Number(itemId))
+      : [];
+    const savedPieces = (d?.metadata?.selected_pieces && typeof d.metadata.selected_pieces === 'object')
+      ? d.metadata.selected_pieces as Record<string, number[]>
+      : {};
+    if (allocs.length > 0) {
+      return allocs.map((a: any) => {
+        const ltObj = lots.find((l) => l.id === a.lot_id);
+        const lotNo = a.lot_number || ltObj?.lot_number || `Lot#${a.lot_id}`;
+        const rack = a.rack_location || ltObj?.rack_location || '';
+        const pnos = savedPieces[String(a.lot_id)];
+        const pcsTxt = Array.isArray(pnos) && pnos.length > 0 ? ` [Pcs: ${pnos.map((p) => `/${p}`).join(',')}]` : '';
+        return `${lotNo}${rack ? ` @ ${rack}` : ''} (${Number(a.quantity || 0)})${pcsTxt}`;
+      }).join(', ');
+    }
+    const liMatch = (Array.isArray(d?.metadata?.line_items) ? d.metadata.line_items : [])
+      .find((li: any) => Number(li?.item_id) === Number(itemId));
+    return String(liMatch?.lot_summary || '');
+  };
+
+  const exportDispatchRegisterCsv = () => {
+    const cleanCo = String(props.company.name || 'Company').replace(/[^a-zA-Z0-9]+/g, '_').replace(/^_+|_+$/g, '');
+    const hideVals = isFactoryStaffOnly;
+    const headers = [
+      'Source PI #', 'Challan / Tax Inv #', 'Voucher Status', 'Date', 'Customer', 'Customer GSTIN',
+      'Items & Qty', 'Total Weight (Kg)', 'Total Parcels', 'LR No. / Vehicle Details',
+      'Dispatch Status',
+      ...(hideVals ? [] : ['Taxable Base', 'GST Tax', 'Total Amount']),
+    ];
+    const rows = dispatches.map((d: any) => {
+      const lineItems = Array.isArray(d.metadata?.line_items) ? d.metadata.line_items : [];
+      const itemsText = lineItems.length > 0
+        ? lineItems.map((it: any) => {
+            const lotInfo = getLotRackSummaryForItem(d, Number(it.item_id || 0));
+            return `${it.item_name || it.name || 'Item'} (${Number(it.quantity || 0)} ${it.unit || ''})${lotInfo ? ` [${lotInfo}]` : ''}`;
+          }).join('; ')
+        : cleanDispatchNarr(d.narration);
+      const wt = getDispatchTotalWeightKg(d);
+      const showMoney = !hideVals && !d.metadata?._prices_hidden;
+      return [
+        d.metadata?.source_proforma_number || '',
+        d.number || '',
+        d.status || '',
+        d.date || '',
+        d._partyName || '',
+        d._partyObj?.tax_id || d.party_tax_id || '',
+        itemsText,
+        wt > 0 ? Number(wt.toFixed(2)) : '',
+        formatParcelsDisplay(getDispatchLiveParcels(d)).replace(/^—$/, ''),
+        getDispatchLiveRef(d),
+        d.metadata?.dispatch_status === 'DISPATCHED' ? 'DISPATCHED' : 'PENDING LR',
+        ...(hideVals ? [] : showMoney ? [
+          Number(d.base || 0).toFixed(2),
+          Number(d.tax || 0).toFixed(2),
+          Number(d.gross || 0).toFixed(2),
+        ] : ['', '', '']),
+      ];
+    });
+    triggerCsvDownload(`Dispatch_Register_${cleanCo}_${today()}.csv`, headers, rows);
+  };
+
+  const exportSingleDispatchCsv = (d: any) => {
+    const refNo = String(d.metadata?.source_proforma_number || d.number || 'Challan').replace(/^#/, '').replace(/[^a-zA-Z0-9_-]+/g, '_');
+    const cleanParty = String(d._partyName || 'Customer').replace(/[^a-zA-Z0-9]+/g, '_').replace(/^_+|_+$/g, '');
+    const lineItems = Array.isArray(d.metadata?.line_items) ? d.metadata.line_items : [];
+    const showMoney = canSeeDispatchPrices(d);
+    const headers = [
+      'Source PI #', 'Challan / Tax Inv #', 'Date', 'Customer', 'LR / Vehicle', 'Total Parcels',
+      'Status', 'Sl No', 'SKU', 'Item Description', 'HSN/SAC', 'Lots & Rack',
+      'Qty', 'Unit', 'Weight (Kg)', 'Pkgs', 'Piece Nos',
+      ...(showMoney ? ['Rate', 'Disc %', 'Line Amount'] : []),
+    ];
+    const rows = (lineItems.length ? lineItems : [{ item_name: cleanDispatchNarr(d.narration) || 'Dispatch Items', quantity: 1, unit: '', unit_price: d.base, line_total: d.base }]).map((li: any, idx: number) => {
+      const itObj = items.find((it) => String(it.id) === String(li?.item_id || '') || (li?.sku && it.sku === li.sku));
+      const rawHsn = String(li.hsn_code || '').trim();
+      const masterHsn = String(itObj?.hsn_code || '').trim();
+      const bestHsn = masterHsn.length > rawHsn.length ? masterHsn : (rawHsn || masterHsn || '');
+      const wt = getDispatchLineWeightKg(li);
+      const lotRack = getLotRackSummaryForItem(d, Number(li.item_id || 0));
+      return [
+        d.metadata?.source_proforma_number || '',
+        d.number || '',
+        d.date || '',
+        d._partyName || '',
+        getDispatchLiveRef(d),
+        formatParcelsDisplay(getDispatchLiveParcels(d)).replace(/^—$/, ''),
+        d.metadata?.dispatch_status === 'DISPATCHED' ? 'DISPATCHED' : 'PENDING LR',
+        idx + 1,
+        li.sku || itObj?.sku || '',
+        li.item_name || li.name || '',
+        bestHsn,
+        lotRack,
+        Number(li.quantity || 0).toFixed(2),
+        li.unit || itObj?.unit || '',
+        wt > 0 ? Number(wt.toFixed(2)) : '',
+        li.pkgs_text || '',
+        li.piece_nos || '',
+        ...(showMoney ? [
+          Number(li.unit_price || 0).toFixed(2),
+          Number(li.discount_percentage || 0),
+          Number(li.line_total || 0).toFixed(2),
+        ] : []),
+      ];
+    });
+    triggerCsvDownload(`Dispatch_${refNo}_${cleanParty}.csv`, headers, rows);
+  };
+
+  const printDispatchChallan = (d: any) => {
+    const lineItems = Array.isArray(d.metadata?.line_items) ? d.metadata.line_items : [];
+    const lrText = getDispatchLiveRef(d);
+    const parcelsDisp = formatParcelsDisplay(getDispatchLiveParcels(d));
+    const totalWt = getDispatchTotalWeightKg(d);
+    const isDispatched = d.metadata?.dispatch_status === 'DISPATCHED';
+    const srcPi = String(d.metadata?.source_proforma_number || '').trim();
+    const pObj = d._partyObj;
+    const partyAddr = formatPartyAddress(pObj);
+    const hsnDigits = Number(props.company.features?.hsn_digits || 8);
+    const logoHtml = props.company.logo_data_url
+      ? `<img src="${escHtml(props.company.logo_data_url)}" alt="${escHtml(props.company.name)}" style="width:62px;height:62px;object-fit:contain;flex-shrink:0;" />`
+      : String(props.company.name || '').toLowerCase().includes('unitbiz')
+        ? `<svg xmlns="http://www.w3.org/2000/svg" viewBox="24 22 192 204" width="56" height="60" style="flex-shrink:0;display:block;"><rect width="240" height="240" fill="#fff"/><rect x="64" y="96" width="20" height="48" rx="4" fill="#bae6fd"/><rect x="92" y="74" width="20" height="70" rx="4" fill="#7dd3fc"/><rect x="120" y="52" width="20" height="92" rx="4" fill="#38bdf8"/><path d="M36 42 H66 V108 C66 130 80 142 98 142 C116 142 126 131 126 112 V42 H154 V114 C154 148 132 168 96 168 C58 168 36 146 36 110 Z" fill="#1e3a8a"/><path d="M122 42 H166 C192 42 206 54 206 74 C206 87 199 97 186 101 C202 105 212 117 212 134 C212 156 195 168 166 168 H122 V42 Z M150 66 V93 H164 C174 93 179 88 179 79 C179 71 174 66 164 66 H150 Z M150 115 V144 H166 C177 144 184 139 184 129 C184 120 177 115 166 115 H150 Z" fill="#0369a1"/><path d="M38 140 C78 132 126 98 176 44 L162 40 L204 28 L194 70 L185 56 C138 112 88 146 42 152 Z" fill="#0ea5e9" stroke="#fff" stroke-width="4" stroke-linejoin="round"/><text x="120" y="216" text-anchor="middle" font-family="Segoe UI, Arial, sans-serif" font-size="48" font-weight="900" font-style="italic" letter-spacing="-1"><tspan fill="#0f172a">Unit</tspan><tspan fill="#0284c7">Biz</tspan></text></svg>`
+        : '';
+    const rowsHtml = (lineItems.length ? lineItems : [{ item_name: cleanDispatchNarr(d.narration) || 'Dispatch', quantity: 1, unit: '' }]).map((li: any, idx: number) => {
+      const itObj = items.find((it) => String(it.id) === String(li?.item_id || '') || (li?.sku && it.sku === li.sku));
+      const rawHsn = String(li.hsn_code || '').trim();
+      const masterHsn = String(itObj?.hsn_code || '').trim();
+      const fullHsn = masterHsn.length > rawHsn.length ? masterHsn : (rawHsn || masterHsn || '-');
+      const dispHsn = fullHsn !== '-' && fullHsn.length > hsnDigits ? fullHsn.slice(0, hsnDigits) : fullHsn;
+      const wt = getDispatchLineWeightKg(li);
+      const lotRack = getLotRackSummaryForItem(d, Number(li.item_id || 0));
+      const extras = [
+        li.pkgs_text ? `Pkgs: ${li.pkgs_text}` : '',
+        li.piece_nos ? `Pcs: ${li.piece_nos}` : '',
+      ].filter(Boolean).join(' · ');
+      return `
+        <tr>
+          <td style="text-align:center">${idx + 1}</td>
+          <td>
+            <strong>${escHtml(li.item_name || li.name || 'Item')}</strong>
+            ${li.sku || itObj?.sku ? `<span style="font-size:10px;color:#475569;margin-left:5px;">(${escHtml(li.sku || itObj?.sku)})</span>` : ''}
+            ${lotRack ? `<div style="font-size:10.5px;color:#0369a1;font-weight:700;margin-top:2px;">Lot / Rack: ${escHtml(lotRack)}</div>` : ''}
+            ${extras ? `<div style="font-size:10.5px;color:#334155;margin-top:1px;">${escHtml(extras)}</div>` : ''}
+          </td>
+          <td style="text-align:center;font-family:monospace">${escHtml(dispHsn)}</td>
+          <td class="num" style="font-weight:700;white-space:nowrap;">${Number(li.quantity || 0).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} ${escHtml(li.unit || itObj?.unit || '')}</td>
+          <td class="num" style="white-space:nowrap;">${wt > 0 ? `${Number(wt.toFixed(2))} Kg` : '—'}</td>
+        </tr>`;
+    }).join('');
+
+    const html = `
+      <div class="hdr" style="align-items:center;">
+        <div style="display:flex;align-items:center;gap:12px;">
+          ${logoHtml}
+          <div>
+            <h1>${escHtml(props.company.name)}</h1>
+            <div class="sub">
+              ${props.company.address ? `${escHtml(props.company.address)}<br/>` : ''}
+              ${props.company.gstin ? `GSTIN: <strong>${escHtml(props.company.gstin)}</strong>` : ''}${props.company.phone ? ` · Ph: ${escHtml(props.company.phone)}` : ''}
+            </div>
+          </div>
+        </div>
+        <div style="text-align:right;flex-shrink:0;">
+          <div class="badge" style="background:#f0f9ff;border-color:#0284c7;color:#0369a1;">DISPATCH CHALLAN / GATE PASS</div>
+          <div style="margin-top:5px;font-weight:800;font-size:15px">${escHtml(srcPi || d.number)}</div>
+          <div class="sub">${srcPi ? `Ref: <strong>${escHtml(d.number)}</strong> · ` : ''}Status: <strong>${isDispatched ? 'DISPATCHED' : 'PENDING LR'}</strong></div>
+        </div>
+      </div>
+      <div class="grid">
+        <div class="card">
+          <div class="lbl">Customer / Consignee (Ship To)</div>
+          <div class="val">${escHtml(d._partyName || '—')}</div>
+          ${partyAddr ? `<div style="font-size:11px;color:#334155;margin-top:2px">${escHtml(partyAddr)}</div>` : ''}
+          ${pObj?.tax_id || d.party_tax_id ? `<div style="font-size:11px;margin-top:2px">GSTIN: <strong>${escHtml(pObj?.tax_id || d.party_tax_id)}</strong></div>` : ''}
+          ${pObj?.phone ? `<div style="font-size:11px">Contact: ${escHtml(pObj.phone)}</div>` : ''}
+        </div>
+        <div class="card">
+          <div class="lbl">Dispatch &amp; Transport Details</div>
+          <div style="font-size:11.5px;line-height:1.65;margin-top:2px">
+            ${srcPi ? `<div>Proforma (PI): <strong>${escHtml(srcPi)}</strong></div>` : ''}
+            <div>${d.status === 'POSTED' ? 'Tax Invoice #' : 'Challan Draft #'}: <strong>${escHtml(d.number)}</strong></div>
+            <div>Dispatch Date: <strong>${escHtml(d.date || '—')}</strong></div>
+            <div>LR No. / Vehicle: <strong>${escHtml(lrText || '—')}</strong></div>
+            <div>Total Parcels: <strong>${escHtml(parcelsDisp)}</strong></div>
+            <div>Total Net Weight: <strong>${totalWt > 0 ? `${Number(totalWt.toFixed(2))} Kg` : '—'}</strong></div>
+          </div>
+        </div>
+      </div>
+      <table>
+        <thead>
+          <tr>
+            <th style="width:36px;text-align:center">#</th>
+            <th>Item Description, Lot / Rack &amp; Sticker Details</th>
+            <th style="width:90px;text-align:center">HSN/SAC</th>
+            <th class="num" style="width:120px">Quantity</th>
+            <th class="num" style="width:90px">Weight (Kg)</th>
+          </tr>
+        </thead>
+        <tbody>
+          ${rowsHtml}
+        </tbody>
+      </table>
+      <div class="total-box">
+        <span>Total Packages &amp; Net Weight</span>
+        <span>${escHtml([parcelsDisp !== '—' ? parcelsDisp : '', totalWt > 0 ? `${Number(totalWt.toFixed(2))} Kg` : ''].filter(Boolean).join(' · ') || '—')}</span>
+      </div>
+      ${d.metadata?.dispatch_notes ? `<div class="remarks" style="margin-top:12px"><strong>Dispatch Notes:</strong> ${escHtml(d.metadata.dispatch_notes)}</div>` : ''}
+      ${d.narration ? `<div class="remarks" style="margin-top:8px"><strong>Ref:</strong> ${escHtml(cleanDispatchNarr(d.narration))}</div>` : ''}
+    `;
+    const signsHtml = `<div class="signs" style="margin-top:auto;padding-top:24px;"><div><div style="min-height:15px;margin-bottom:6px;"></div><div class="sign-line">Dispatched By (Factory)</div></div><div><div style="min-height:15px;margin-bottom:6px;"></div><div class="sign-line">Transporter / Driver Sign</div></div><div><div style="min-height:15px;margin-bottom:6px;"></div><div class="sign-line">Received By (Customer)</div></div></div>`;
+    openPrintWindow(`GatePass_${String(srcPi || d.number || '').replace(/^#/, '')}_${d._partyName || 'Customer'}`, html + '</div>' + signsHtml + '<div>');
   };
 
   const handleDeleteBom = async (bom: BomRecord) => {
@@ -1077,7 +1502,17 @@ export function ProductionPanel(props: {
                 Enter LR No. &amp; Tempo / Vehicle details and submit so Sales can convert to Tax Invoice.
               </p>
             </div>
-            <span className="count-chip">{dispatches.length} challans</span>
+            <div className="button-row" style={{ gap: '8px', alignItems: 'center' }}>
+              <button
+                type="button"
+                className="button secondary small-button"
+                disabled={dispatches.length === 0}
+                onClick={exportDispatchRegisterCsv}
+              >
+                <Download size={13} /> Export CSV
+              </button>
+              <span className="count-chip">{dispatches.length} challans</span>
+            </div>
           </div>
           {dispatches.length === 0 ? (
             <div className="empty-state">
@@ -1088,11 +1523,11 @@ export function ProductionPanel(props: {
               <table>
                 <thead>
                   <tr>
-                    <th>Challan #</th>
+                    <th>PI / Challan #</th>
                     <th>Date</th>
                     <th>Customer</th>
                     <th>Items &amp; Qty</th>
-                    <th>Amount</th>
+                    {!isFactoryStaffOnly && <th>Amount</th>}
                     <th>Status</th>
                     <th>LR No. / Tempo / Vehicle Details</th>
                     <th>Total Parcels</th>
@@ -1102,22 +1537,43 @@ export function ProductionPanel(props: {
                 <tbody>
                   {dispatches.map((d: any) => {
                     const isDispatched = d.metadata?.dispatch_status === 'DISPATCHED';
+                    const isPosted = d.status === 'POSTED';
+                    const srcPi = String(d.metadata?.source_proforma_number || '').trim();
                     const canSubmitDispatch = !props.staffLocked || props.company.default_cost_centre === 'FACTORY';
+                    const showRowMoney = canSeeDispatchPrices(d);
                     const lineItems = Array.isArray(d.metadata?.line_items) ? d.metadata.line_items : [];
                     const itemsText = lineItems.length > 0
-                      ? lineItems.map((it: any) => `${it.item_name || it.name || 'Item'} (${it.quantity || 0} ${it.unit || ''})`).join(', ')
-                      : (d.narration || '—');
+                      ? lineItems.map((it: any) => `${it.item_name || it.name || 'Item'} (${Number(it.quantity || 0)} ${it.unit || ''})`).join(', ')
+                      : cleanDispatchNarr(d.narration) || '—';
                     return (
                       <tr key={d.id}>
-                        <td className="mono">{d.number}</td>
+                        <td className="mono" style={{ whiteSpace: 'nowrap' }}>
+                          {srcPi ? (
+                            <>
+                              <div style={{ fontWeight: 800, color: '#0f172a' }}>{srcPi}</div>
+                              <div style={{ fontSize: '11px', fontWeight: 700, color: isPosted ? '#15803d' : '#b45309' }}>
+                                {isPosted ? `Tax Inv: ${d.number}` : d.number}
+                              </div>
+                            </>
+                          ) : (
+                            <div style={{ fontWeight: 700, color: isPosted ? '#15803d' : '#0f172a' }}>{d.number}</div>
+                          )}
+                        </td>
                         <td>{d.date}</td>
                         <td>{d._partyName || '—'}</td>
                         <td style={{ maxWidth: '240px', fontSize: '12.5px' }}>{itemsText}</td>
-                        <td>₹{Number(d.gross || 0).toLocaleString('en-IN', { minimumFractionDigits: 2 })}</td>
+                        {!isFactoryStaffOnly && (
+                          <td>{showRowMoney ? `₹${Number(d.gross || 0).toLocaleString('en-IN', { minimumFractionDigits: 2 })}` : '—'}</td>
+                        )}
                         <td>
                           <span className={`status ${isDispatched ? 'posted' : 'draft'}`}>
                             {isDispatched ? 'DISPATCHED' : 'PENDING LR'}
                           </span>
+                          {!isPosted && isDispatched && (
+                            <div style={{ fontSize: '10.5px', color: '#0369a1', fontWeight: 700, marginTop: '2px' }}>
+                              Awaiting Tax Inv
+                            </div>
+                          )}
                         </td>
                         <td>
                           <input
@@ -1138,21 +1594,29 @@ export function ProductionPanel(props: {
                             placeholder="e.g. 2 Parcels"
                             value={dispatchParcels[d.id] ?? String(d.metadata?.total_parcels || '')}
                             onChange={(e) => setDispatchParcels({ ...dispatchParcels, [d.id]: e.target.value })}
-                            style={{ width: '110px', padding: '5px 8px', fontSize: '12.5px', background: canSubmitDispatch ? '#ffffff' : '#f1f5f9' }}
+                            style={{ width: '100px', padding: '5px 8px', fontSize: '12.5px', background: canSubmitDispatch ? '#ffffff' : '#f1f5f9' }}
                           />
                         </td>
                         <td>
-                          {canSubmitDispatch ? (
+                          <div className="button-row" style={{ gap: '6px', flexWrap: 'nowrap' }}>
                             <button
                               type="button"
-                              className="button primary small-button"
-                              onClick={() => void submitFactoryDispatch(d)}
+                              className={`button small-button ${!isPosted && !isDispatched && canSubmitDispatch ? 'primary' : 'secondary'}`}
+                              title={isPosted ? 'View Lot/Rack, Print Gate Pass or Download CSV' : 'Pick Lots / Rack / Sticker Pieces & Submit Dispatch'}
+                              onClick={() => openDispatchModal(d)}
                             >
-                              {isDispatched ? 'Update LR' : 'Submit Dispatch'}
+                              <Eye size={13} /> {!isPosted && canSubmitDispatch ? (isDispatched ? 'Edit Lots' : 'Pick Lots & Dispatch') : 'View'}
                             </button>
-                          ) : (
-                            <span className="muted" style={{ fontSize: '12px', fontWeight: 600 }}>Factory Only</span>
-                          )}
+                            {canSubmitDispatch && (isPosted || isDispatched) && (
+                              <button
+                                type="button"
+                                className="button primary small-button"
+                                onClick={() => void submitFactoryDispatch(d)}
+                              >
+                                Update LR
+                              </button>
+                            )}
+                          </div>
                         </td>
                       </tr>
                     );
@@ -1842,6 +2306,294 @@ export function ProductionPanel(props: {
           </section>
         </div>
       )}
+      {/* DISPATCH CHALLAN VIEW / LOT PICKER / DOWNLOAD MODAL */}
+      {viewDispatch && (() => {
+        const d = viewDispatch;
+        const lineItems = Array.isArray(d.metadata?.line_items) ? d.metadata.line_items : [];
+        const isDispatched = d.metadata?.dispatch_status === 'DISPATCHED';
+        const isDraft = d.status === 'DRAFT';
+        const srcPi = String(d.metadata?.source_proforma_number || '').trim();
+        const canSubmitDispatch = !props.staffLocked || props.company.default_cost_centre === 'FACTORY';
+        const showMoney = canSeeDispatchPrices(d);
+        const lrText = getDispatchLiveRef(d);
+        const parcelsDisp = formatParcelsDisplay(getDispatchLiveParcels(d));
+        const totalWt = getDispatchTotalWeightKg(d);
+        const pObj = d._partyObj;
+        const partyAddr = formatPartyAddress(pObj);
+        const hsnDigits = Number(props.company.features?.hsn_digits || 8);
+        return (
+          <div
+            className="modal-backdrop"
+            style={{ position: 'fixed', inset: 0, background: 'rgba(15,23,42,0.55)', zIndex: 75, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '16px', overflowY: 'auto' }}
+            onClick={() => setViewDispatch(null)}
+          >
+            <section className="modal-card" style={{ width: '100%', maxWidth: '940px' }} onClick={(e) => e.stopPropagation()}>
+              <div className="dialog-heading">
+                <div>
+                  <p className="eyebrow">DISPATCH CHALLAN / GATE PASS RECORD</p>
+                  <h2 style={{ margin: 0, display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
+                    {srcPi ? `${srcPi} → ${d.number}` : d.number} · {d._partyName || '—'}
+                    <span className={`status ${isDispatched ? 'posted' : 'draft'}`}>
+                      {isDispatched ? 'DISPATCHED' : 'PENDING LR'}
+                    </span>
+                    {d.status === 'POSTED' && (
+                      <span className="status posted">TAX INV POSTED</span>
+                    )}
+                  </h2>
+                </div>
+                <button type="button" className="icon-button" aria-label="Close dispatch details" onClick={() => setViewDispatch(null)}>
+                  <X size={16} />
+                </button>
+              </div>
+
+              {dispatchModalError && (
+                <div className="error-box" style={{ marginBottom: '12px' }}>
+                  <AlertTriangle size={15} /> {dispatchModalError}
+                </div>
+              )}
+
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(250px, 1fr))', gap: '12px', marginBottom: '14px' }}>
+                <div style={{ padding: '12px', background: '#f8fafc', border: '1px solid #e2e8f0', borderRadius: '10px', fontSize: '13px', lineHeight: 1.5 }}>
+                  <div className="muted" style={{ fontSize: '11px', fontWeight: 700, marginBottom: '3px' }}>CUSTOMER / CONSIGNEE</div>
+                  <div style={{ fontWeight: 800, color: '#0f172a' }}>{d._partyName || '—'}</div>
+                  {partyAddr && <div style={{ color: '#334155', fontSize: '12.5px' }}>{partyAddr}</div>}
+                  {(pObj?.tax_id || d.party_tax_id) && <div>GSTIN: <strong>{pObj?.tax_id || d.party_tax_id}</strong></div>}
+                  {pObj?.phone && <div>Contact: {pObj.phone}</div>}
+                </div>
+                <div style={{ padding: '12px', background: '#f0f9ff', border: '1px solid #bae6fd', borderRadius: '10px', fontSize: '13px', lineHeight: 1.55 }}>
+                  <div className="muted" style={{ fontSize: '11px', fontWeight: 700, color: '#0369a1', marginBottom: '3px' }}>DISPATCH &amp; TRANSPORT</div>
+                  {srcPi && <div>Proforma (PI): <strong>{srcPi}</strong></div>}
+                  <div>{d.status === 'POSTED' ? 'Tax Invoice #:' : 'Challan Draft #:'} <strong>{d.number}</strong></div>
+                  <div>Date: <strong>{d.date || '—'}</strong></div>
+                  <div>Total Net Weight: <strong>{totalWt > 0 ? `${Number(totalWt.toFixed(2))} Kg` : '—'}</strong></div>
+                  {!isDraft && <div>LR / Vehicle: <strong>{lrText || '—'}</strong> · Parcels: <strong>{parcelsDisp}</strong></div>}
+                </div>
+              </div>
+
+              {isDraft && canSubmitDispatch && (
+                <div style={{ display: 'grid', gridTemplateColumns: '1.4fr 0.7fr 1fr', gap: '10px', marginBottom: '14px', padding: '12px', background: '#fffbeb', border: '1px solid #fde68a', borderRadius: '10px' }}>
+                  <label style={{ fontSize: '12px', fontWeight: 700 }}>
+                    LR No. / Tempo / Vehicle Details *
+                    <input
+                      type="text"
+                      placeholder="e.g. VRL-LR-8841 GJ-01-AB-1234"
+                      value={dispatchRefs[d.id] ?? String(d.metadata?.transport_ref || '')}
+                      onChange={(e) => setDispatchRefs({ ...dispatchRefs, [d.id]: e.target.value })}
+                    />
+                  </label>
+                  <label style={{ fontSize: '12px', fontWeight: 700 }}>
+                    Total Parcels
+                    <input
+                      type="text"
+                      placeholder="e.g. 5"
+                      value={dispatchParcels[d.id] ?? String(d.metadata?.total_parcels || '')}
+                      onChange={(e) => setDispatchParcels({ ...dispatchParcels, [d.id]: e.target.value })}
+                    />
+                  </label>
+                  <label style={{ fontSize: '12px', fontWeight: 700 }}>
+                    Dispatch / Loading Notes
+                    <input
+                      type="text"
+                      placeholder="Optional note for Accounts / Driver"
+                      value={dispatchNotesDraft}
+                      onChange={(e) => setDispatchNotesDraft(e.target.value)}
+                    />
+                  </label>
+                </div>
+              )}
+
+              <div className="table-scroll" style={{ marginBottom: '14px', border: '1px solid #e2e8f0', borderRadius: '10px' }}>
+                <table>
+                  <thead>
+                    <tr>
+                      <th>#</th>
+                      <th>Item Description &amp; Lot / Rack Selection</th>
+                      <th>HSN/SAC</th>
+                      <th style={{ textAlign: 'right' }}>Qty</th>
+                      <th style={{ textAlign: 'right' }}>Weight</th>
+                      {showMoney && <th style={{ textAlign: 'right' }}>Rate</th>}
+                      {showMoney && <th style={{ textAlign: 'right' }}>Amount</th>}
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {lineItems.length > 0 ? lineItems.map((li: any, idx: number) => {
+                      const itObj = items.find((it) => String(it.id) === String(li?.item_id || '') || (li?.sku && it.sku === li.sku));
+                      const itemIdNum = Number(li.item_id || itObj?.id || 0);
+                      const rawHsn = String(li.hsn_code || '').trim();
+                      const masterHsn = String(itObj?.hsn_code || '').trim();
+                      const fullHsn = masterHsn.length > rawHsn.length ? masterHsn : (rawHsn || masterHsn || '-');
+                      const dispHsn = fullHsn !== '-' && fullHsn.length > hsnDigits ? fullHsn.slice(0, hsnDigits) : fullHsn;
+                      const wt = getDispatchLineWeightKg(li);
+                      const lotRackReadonly = getLotRackSummaryForItem(d, itemIdNum);
+                      const availLots = lots.filter((lt) => lt.item_id === itemIdNum && Number(lt.available_quantity) > 0);
+                      const allocForItem = availLots.reduce((s, lt) => s + Number(dispatchLotsDraft[lt.id] || 0), 0);
+                      const reqQty = Number(li.quantity || 0);
+                      return (
+                        <tr key={idx}>
+                          <td>{idx + 1}</td>
+                          <td>
+                            <strong>{li.item_name || li.name || 'Item'}</strong>
+                            {(li.sku || itObj?.sku) && <span className="muted" style={{ fontSize: '11.5px', marginLeft: '6px' }}>({li.sku || itObj?.sku})</span>}
+                            {(li.pkgs_text || li.piece_nos) && (
+                              <div style={{ fontSize: '11.5px', color: '#0369a1' }}>
+                                {[li.pkgs_text ? `Pkgs: ${li.pkgs_text}` : '', li.piece_nos ? `Pcs: ${li.piece_nos}` : ''].filter(Boolean).join(' · ')}
+                              </div>
+                            )}
+                            {!isDraft || !canSubmitDispatch ? (
+                              lotRackReadonly && (
+                                <div style={{ fontSize: '11.5px', color: '#0369a1', fontWeight: 700, marginTop: '3px' }}>
+                                  Lot / Rack: {lotRackReadonly}
+                                </div>
+                              )
+                            ) : (
+                              <div style={{ marginTop: '6px', padding: '7px 9px', background: '#f8fafc', border: '1px solid #cbd5e1', borderRadius: '8px' }}>
+                                <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '11px', fontWeight: 700, marginBottom: '5px', color: Math.abs(allocForItem - reqQty) < 0.002 ? '#15803d' : '#b45309' }}>
+                                  <span>Select Lot / Rack / Sticker Piece:</span>
+                                  <span>Allocated: {Number(allocForItem.toFixed(3))} / {reqQty} {li.unit || itObj?.unit || ''}</span>
+                                </div>
+                                {availLots.length === 0 ? (
+                                  <div style={{ fontSize: '11.5px', color: '#b91c1c' }}>No available stock lots for this item.</div>
+                                ) : availLots.map((lt, ltIdx) => {
+                                  const pickedNos = dispatchPiecesDraft[lt.id] || [];
+                                  const pcsOpen = dispatchOpenLotPiece === lt.id;
+                                  const pcsList = dispatchPiecesCache[lt.id] || [];
+                                  return (
+                                    <div key={lt.id} style={{ padding: '4px 0', borderTop: ltIdx > 0 ? '1px dashed #cbd5e1' : 'none' }}>
+                                      <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap', fontSize: '11.5px' }}>
+                                        <span className="mono" style={{ fontWeight: 800, color: '#0f172a' }}>{lt.lot_number}</span>
+                                        {lt.rack_location && (
+                                          <span style={{ background: '#e0f2fe', color: '#0369a1', padding: '1px 6px', borderRadius: '5px', fontWeight: 700, fontSize: '10.5px' }}>
+                                            Rack: {lt.rack_location}
+                                          </span>
+                                        )}
+                                        {ltIdx === 0 && availLots.length > 1 && (
+                                          <span style={{ background: '#fef3c7', color: '#92400e', padding: '1px 6px', borderRadius: '999px', fontWeight: 800, fontSize: '10px' }}>
+                                            FIFO
+                                          </span>
+                                        )}
+                                        <span className="muted" style={{ fontSize: '11px' }}>
+                                          Avail: {Number(lt.available_quantity)} {lt.unit}
+                                        </span>
+                                        <input
+                                          type="number"
+                                          min="0"
+                                          step="0.001"
+                                          max={lt.available_quantity}
+                                          placeholder="Qty"
+                                          value={dispatchLotsDraft[lt.id] ?? ''}
+                                          onChange={(e) => {
+                                            setDispatchLotsDraft((prev) => ({ ...prev, [lt.id]: e.target.value }));
+                                            if (pickedNos.length > 0) setDispatchPiecesDraft((prev) => ({ ...prev, [lt.id]: [] }));
+                                          }}
+                                          style={{ width: '92px', marginLeft: 'auto', minHeight: '28px', padding: '3px 6px', fontSize: '12px' }}
+                                        />
+                                        {(lt.pieces_in_stock || 0) > 0 && (
+                                          <button
+                                            type="button"
+                                            className="button secondary small-button"
+                                            style={{ padding: '2px 7px', fontSize: '10.5px' }}
+                                            onClick={() => void toggleDispatchPiecePicker(lt.id)}
+                                          >
+                                            {pcsOpen ? 'Hide Pcs' : `Stickers (${pickedNos.length}/${lt.pieces_in_stock})`}
+                                          </button>
+                                        )}
+                                      </div>
+                                      {pcsOpen && (
+                                        <div style={{ display: 'flex', flexWrap: 'wrap', gap: '5px', marginTop: '6px', padding: '6px', background: '#fff', border: '1px solid #e2e8f0', borderRadius: '6px' }}>
+                                          {pcsList.filter((p) => p.status === 'IN_STOCK').map((p) => {
+                                            const active = pickedNos.includes(p.piece_no);
+                                            return (
+                                              <button
+                                                key={p.piece_no}
+                                                type="button"
+                                                onClick={() => toggleDispatchPieceNo(lt.id, p.piece_no)}
+                                                style={{
+                                                  padding: '3px 8px', borderRadius: '6px', fontSize: '11px', fontWeight: 700, cursor: 'pointer',
+                                                  border: active ? '1.5px solid #0284c7' : '1px solid #cbd5e1',
+                                                  background: active ? '#e0f2fe' : '#f8fafc',
+                                                  color: active ? '#0369a1' : '#334155',
+                                                }}
+                                              >
+                                                /{p.piece_no} ({Number(p.quantity)})
+                                              </button>
+                                            );
+                                          })}
+                                          {pcsList.filter((p) => p.status === 'IN_STOCK').length === 0 && (
+                                            <span className="muted" style={{ fontSize: '11px' }}>No in-stock sticker pieces found.</span>
+                                          )}
+                                        </div>
+                                      )}
+                                    </div>
+                                  );
+                                })}
+                              </div>
+                            )}
+                          </td>
+                          <td className="mono">{dispHsn}</td>
+                          <td style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>
+                            <strong>{reqQty.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</strong> {li.unit || itObj?.unit || ''}
+                          </td>
+                          <td style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>{wt > 0 ? `${Number(wt.toFixed(2))} Kg` : '—'}</td>
+                          {showMoney && (
+                            <>
+                              <td style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>{symbol}{Number(li.unit_price || 0).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</td>
+                              <td style={{ textAlign: 'right', whiteSpace: 'nowrap', fontWeight: 700 }}>{symbol}{Number(li.line_total || 0).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</td>
+                            </>
+                          )}
+                        </tr>
+                      );
+                    }) : (
+                      <tr><td colSpan={showMoney ? 7 : 5} style={{ textAlign: 'center', color: '#64748b' }}>No line items stored on this challan.</td></tr>
+                    )}
+                  </tbody>
+                </table>
+              </div>
+
+              {showMoney ? (
+                <div style={{ display: 'flex', justifyContent: 'space-between', flexWrap: 'wrap', gap: '12px', padding: '12px 14px', background: '#f8fafc', border: '1px solid #cbd5e1', borderRadius: '10px', marginBottom: '12px', fontSize: '13.5px' }}>
+                  <span>Taxable Value: <strong>{fmt.format(Number(d.base || 0))}</strong></span>
+                  <span>GST Tax: <strong>{fmt.format(Number(d.tax || 0))}</strong></span>
+                  <span style={{ color: '#0369a1' }}>Total Value: <strong style={{ fontSize: '15px' }}>{fmt.format(Number(d.gross || 0))}</strong></span>
+                </div>
+              ) : (
+                <div style={{ display: 'flex', justifyContent: 'space-between', flexWrap: 'wrap', gap: '12px', padding: '10px 14px', background: '#f0f9ff', border: '1px solid #bae6fd', borderRadius: '10px', marginBottom: '12px', fontSize: '13px', color: '#0369a1', fontWeight: 700 }}>
+                  <span>Factory Gate Pass Mode (Selling prices hidden)</span>
+                  <span>{[parcelsDisp !== '—' ? parcelsDisp : '', totalWt > 0 ? `${Number(totalWt.toFixed(2))} Kg` : ''].filter(Boolean).join(' · ') || '—'}</span>
+                </div>
+              )}
+
+              {d.narration && (
+                <div style={{ padding: '9px 12px', background: '#f8fafc', border: '1px solid #e2e8f0', borderRadius: '8px', fontSize: '12px', color: '#334155', marginBottom: '14px' }}>
+                  <strong>Ref:</strong> {cleanDispatchNarr(d.narration)}
+                </div>
+              )}
+
+              <div className="dialog-actions" style={{ flexWrap: 'wrap' }}>
+                {isDraft && canSubmitDispatch && (
+                  <button
+                    type="button"
+                    className="button primary"
+                    disabled={dispatchSubmitting}
+                    onClick={() => void submitFullDispatch(d)}
+                  >
+                    <CheckCircle2 size={14} /> {dispatchSubmitting ? 'Saving…' : isDispatched ? 'Update Dispatch & Lots' : 'Submit Dispatch'}
+                  </button>
+                )}
+                <button type="button" className="button secondary" onClick={() => printDispatchChallan(d)}>
+                  <Printer size={14} /> Print Dispatch Gate Pass (No Rates)
+                </button>
+                <button type="button" className="button secondary" onClick={() => exportSingleDispatchCsv(d)}>
+                  <Download size={14} /> Download CSV
+                </button>
+                <button type="button" className="button secondary" onClick={() => setViewDispatch(null)}>
+                  Close
+                </button>
+              </div>
+            </section>
+          </div>
+        );
+      })()}
+
       {stickerLot && (
         <StickerPrinterModal
           company={props.company}

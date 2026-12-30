@@ -26,8 +26,8 @@ from rest_framework_simplejwt.tokens import RefreshToken
 
 from .models import (
     Account, AuditLog, BankReconciliation, BillOfMaterials, BOMLine, CapitalContribution,
-    Company, CompanyPartner, CostCentre, FinancialYear, FixedAsset, GLEntry, InventoryItem, InventoryLot, LotPiece, Membership,
-    Party, PayrollLine, PayrollRun, PendingSignup, ProductionMaterial,
+    Company, CompanyPartner, CostCentre, CrmActivity, CrmLead, FinancialYear, FixedAsset, GLEntry, InventoryItem, InventoryLot, JobWorkMaterialEntry, LotPiece, Membership,
+    MonthlyStockCount, Party, PayrollLine, PayrollRun, PendingSignup, ProductionMaterial,
     ProductionOrder, StockMovement, Voucher,
     ProformaInvoice, VoucherLine, VoucherLotAllocation, default_company_features, default_party_print_prefs,
 )
@@ -44,12 +44,28 @@ def _normalize_company_features(raw):
         "packing_details", "qc_and_month_color", "sub_lot_pieces", "a4_stickers",
         "inv_show_logo", "inv_show_phone_email", "inv_show_factory_address",
         "inv_show_pan", "inv_show_msme", "inv_show_cin", "inv_show_bank_qr", "inv_show_hsn_summary",
+        "crm_enabled",
     ):
         if key in raw:
             out[key] = bool(raw[key])
+    if "crm_sources" in raw and isinstance(raw["crm_sources"], list):
+        seen_src = set()
+        clean_src = []
+        for s in raw["crm_sources"]:
+            txt = str(s or "").strip()[:60]
+            if txt and txt.lower() not in seen_src:
+                seen_src.add(txt.lower())
+                clean_src.append(txt)
+            if len(clean_src) >= 40:
+                break
+        if clean_src:
+            out["crm_sources"] = clean_src
     if "invoice_style" in raw:
         style = str(raw["invoice_style"] or "classic").strip().lower()
         out["invoice_style"] = style if style in {"classic", "modern"} else "classic"
+    if "business_preset" in raw:
+        preset = str(raw["business_preset"] or "custom").strip().lower()
+        out["business_preset"] = preset if preset in {"trading", "manufacturing", "jobwork", "services", "custom"} else "custom"
     if "hsn_digits" in raw:
         try:
             hd = int(raw["hsn_digits"])
@@ -180,7 +196,7 @@ from .services import (
 )
 
 MODULE_PERMISSIONS = {
-    "approvals", "petty_cash", "selling", "buying", "customers", "suppliers",
+    "approvals", "petty_cash", "crm", "selling", "buying", "customers", "suppliers",
     "returns", "stock", "stock_ledger", "production", "payments", "capital",
     "ledger", "reports", "tax", "users", "settings",
 }
@@ -834,7 +850,7 @@ def vouchers(request, company_id):
                 if factory_staff_only:
                     result = result.filter(
                         Q(created_by=request.user, cost_centre=membership.default_cost_centre)
-                        | Q(voucher_type="SAL", cost_centre=membership.default_cost_centre, metadata__doc_type="CHALLAN")
+                        | Q(voucher_type="SAL", metadata__doc_type="CHALLAN")
                     )
                 else:
                     result = result.filter(created_by=request.user, cost_centre=membership.default_cost_centre)
@@ -989,7 +1005,7 @@ def delete_voucher_view(request, voucher_id):
                     "vehicle_no", "lr_number", "lr_no", "transporter", "eway_bill_no",
                     "dispatch_date", "dispatch_status", "gross_weight", "tare_weight",
                     "net_weight", "transport_mode", "delivery_note", "total_parcels",
-                    "dispatched_from", "selected_pieces",
+                    "dispatched_from", "selected_pieces", "line_pack_notes",
                 }
                 with transaction.atomic():
                     voucher = Voucher.objects.select_for_update().get(pk=voucher_id)
@@ -2720,7 +2736,9 @@ def inventory_lot_pieces(request, company_id, lot_id):
 
 BACKUP_MODELS = [
     CostCentre, Account, FinancialYear, Membership, Party, InventoryItem, InventoryLot, LotPiece,
-    CompanyPartner, BillOfMaterials, BOMLine, Voucher, ProformaInvoice, CapitalContribution, FixedAsset,
+    MonthlyStockCount, JobWorkMaterialEntry,
+    CompanyPartner, BillOfMaterials, BOMLine, Voucher, ProformaInvoice, CrmLead, CrmActivity,
+    CapitalContribution, FixedAsset,
     VoucherLine, GLEntry, VoucherLotAllocation,
     StockMovement, ProductionOrder, ProductionMaterial, PayrollRun, PayrollLine,
     BankReconciliation, PendingSignup, AuditLog,
@@ -2869,9 +2887,13 @@ def company_restore(request, company_id):
                 VoucherLotAllocation.objects.filter(voucher__company=company).delete()
                 GLEntry.objects.filter(company=company).delete()
                 VoucherLine.objects.filter(voucher__company=company).delete()
+                CrmActivity.objects.filter(company=company).delete()
+                CrmLead.objects.filter(company=company).delete()
                 ProformaInvoice.objects.filter(company=company).delete()
                 Voucher.objects.filter(company=company).delete()
                 LotPiece.objects.filter(company=company).delete()
+                MonthlyStockCount.objects.filter(company=company).delete()
+                JobWorkMaterialEntry.objects.filter(company=company).delete()
                 InventoryLot.objects.filter(company=company).delete()
                 InventoryItem.objects.filter(company=company).delete()
                 Party.objects.filter(company=company).delete()
@@ -4819,3 +4841,755 @@ def proforma_detail(request, company_id, proforma_id):
             pi.converted_voucher = None
     pi.save()
     return Response(_serialize_proforma(pi))
+
+
+def _has_crm_access(membership):
+    if membership.role in {Membership.Role.ADMIN, Membership.Role.OWNER, Membership.Role.CA, Membership.Role.ACCOUNTANT, Membership.Role.CEO, Membership.Role.GM, Membership.Role.MANAGER}:
+        return True
+    if _has_module_access(membership, "crm"):
+        return True
+    if membership.role == Membership.Role.STAFF and membership.default_cost_centre and membership.default_cost_centre.code in {"TRADING", "HO"}:
+        return True
+    return False
+
+
+def _serialize_crm_lead(lead, include_activities=False):
+    out = {
+        "id": lead.id,
+        "lead_no": lead.lead_no,
+        "name": lead.name,
+        "contact_person": lead.contact_person,
+        "phone": lead.phone,
+        "email": lead.email,
+        "city": lead.city,
+        "state": lead.state,
+        "address": lead.address,
+        "gstin": lead.gstin,
+        "source": lead.source,
+        "source_ref": lead.source_ref,
+        "product_interest": lead.product_interest,
+        "estimated_value": str(lead.estimated_value),
+        "status": lead.status,
+        "priority": lead.priority,
+        "next_followup_date": lead.next_followup_date.isoformat() if lead.next_followup_date else "",
+        "assigned_to": lead.assigned_to.username if lead.assigned_to_id else "",
+        "notes": lead.notes,
+        "converted_party_id": lead.converted_party_id,
+        "converted_party_name": lead.converted_party.name if lead.converted_party_id else "",
+        "converted_proforma_id": lead.converted_proforma_id,
+        "converted_proforma_number": lead.converted_proforma.number if lead.converted_proforma_id else "",
+        "created_by": lead.created_by.username if lead.created_by_id else "",
+        "created_at": lead.created_at.isoformat() if lead.created_at else "",
+        "updated_at": lead.updated_at.isoformat() if lead.updated_at else "",
+    }
+    if include_activities:
+        out["activities"] = [
+            {
+                "id": act.id,
+                "activity_type": act.activity_type,
+                "summary": act.summary,
+                "created_by": act.created_by.username if act.created_by_id else "",
+                "created_at": act.created_at.isoformat() if act.created_at else "",
+            }
+            for act in lead.activities.select_related("created_by").all()[:50]
+        ]
+    return out
+
+
+@api_view(["GET", "POST"])
+@permission_classes([IsAuthenticated])
+def crm_leads(request, company_id):
+    try:
+        membership = _membership(request.user, company_id)
+    except Membership.DoesNotExist:
+        return _error(PermissionDenied("You do not have access to this company."))
+    if not _has_crm_access(membership):
+        return _error(PermissionDenied("Your role does not have access to CRM."))
+
+    if request.method == "GET":
+        qs = CrmLead.objects.filter(company=membership.company).select_related(
+            "assigned_to", "created_by", "converted_party", "converted_proforma"
+        )
+        status_f = str(request.GET.get("status") or "").strip().upper()
+        if status_f and status_f != "ALL":
+            qs = qs.filter(status=status_f)
+        source_f = str(request.GET.get("source") or "").strip()
+        if source_f and source_f.upper() != "ALL":
+            qs = qs.filter(source__iexact=source_f)
+        q = str(request.GET.get("q") or "").strip()
+        if q:
+            qs = qs.filter(
+                Q(lead_no__icontains=q) | Q(name__icontains=q) | Q(contact_person__icontains=q)
+                | Q(phone__icontains=q) | Q(email__icontains=q) | Q(source__icontains=q)
+                | Q(source_ref__icontains=q) | Q(product_interest__icontains=q) | Q(city__icontains=q)
+            )
+        followup_f = str(request.GET.get("followup") or "").strip().lower()
+        today_dt = date.today()
+        if followup_f == "today":
+            qs = qs.filter(next_followup_date=today_dt).exclude(status__in=["WON", "LOST"])
+        elif followup_f == "overdue":
+            qs = qs.filter(next_followup_date__lt=today_dt).exclude(status__in=["WON", "LOST"])
+        return Response([_serialize_crm_lead(lead) for lead in qs])
+
+    data = _json(request)
+    name = str(data.get("name") or "").strip()[:180]
+    if not name:
+        return _error(ValidationError("Lead / Company name is required."))
+    raw_val = data.get("estimated_value", "0")
+    try:
+        est_val = Decimal(str(raw_val or "0")).quantize(Decimal("0.01"))
+    except (ValueError, TypeError, InvalidOperation):
+        return _error(ValidationError("Estimated value must be a valid number."))
+    if not est_val.is_finite() or est_val < 0:
+        return _error(ValidationError("Estimated value must be finite and non-negative."))
+    fu_raw = str(data.get("next_followup_date") or "").strip()
+    fu_date = None
+    if fu_raw:
+        try:
+            fu_date = date.fromisoformat(fu_raw)
+        except ValueError:
+            return _error(ValidationError("Follow-up date must be YYYY-MM-DD."))
+    source = str(data.get("source") or "IndiaMART").strip()[:60] or "Other"
+    status_val = str(data.get("status") or CrmLead.Status.NEW).strip().upper()
+    if status_val not in set(CrmLead.Status.values):
+        status_val = CrmLead.Status.NEW
+    prio_val = str(data.get("priority") or CrmLead.Priority.MEDIUM).strip().upper()
+    if prio_val not in set(CrmLead.Priority.values):
+        prio_val = CrmLead.Priority.MEDIUM
+
+    with transaction.atomic():
+        Company.objects.select_for_update().get(pk=membership.company_id)
+        max_n = 0
+        for ln in CrmLead.objects.filter(company=membership.company).values_list("lead_no", flat=True):
+            if ln and ln.startswith("LEAD-"):
+                try:
+                    max_n = max(max_n, int(ln.split("-", 1)[1]))
+                except (ValueError, IndexError):
+                    pass
+        lead_no = f"LEAD-{max_n + 1:04d}"
+        lead = CrmLead.objects.create(
+            company=membership.company,
+            lead_no=lead_no,
+            name=name,
+            contact_person=str(data.get("contact_person") or "").strip()[:120],
+            phone=str(data.get("phone") or "").strip()[:40],
+            email=str(data.get("email") or "").strip()[:254],
+            city=str(data.get("city") or "").strip()[:80],
+            state=str(data.get("state") or "").strip()[:80],
+            address=str(data.get("address") or "").strip()[:320],
+            gstin=str(data.get("gstin") or "").strip().upper()[:32],
+            source=source,
+            source_ref=str(data.get("source_ref") or "").strip()[:120],
+            product_interest=str(data.get("product_interest") or "").strip()[:240],
+            estimated_value=est_val,
+            status=status_val,
+            priority=prio_val,
+            next_followup_date=fu_date,
+            assigned_to=request.user,
+            notes=str(data.get("notes") or "").strip(),
+            created_by=request.user,
+        )
+        feats = _normalize_company_features(membership.company.features)
+        sources = list(feats.get("crm_sources") or [])
+        if source.lower() not in {s.lower() for s in sources} and len(sources) < 40:
+            sources.append(source)
+            feats["crm_sources"] = sources
+            membership.company.features = feats
+            membership.company.save(update_fields=["features"])
+        CrmActivity.objects.create(
+            company=membership.company,
+            lead=lead,
+            activity_type=CrmActivity.ActivityType.NOTE,
+            summary=f"Lead created from {source}" + (f" (Ref: {lead.source_ref})" if lead.source_ref else ""),
+            created_by=request.user,
+        )
+    return Response(_serialize_crm_lead(lead, include_activities=True), status=201)
+
+
+@api_view(["GET", "PATCH", "DELETE"])
+@permission_classes([IsAuthenticated])
+def crm_lead_detail(request, company_id, lead_id):
+    try:
+        membership = _membership(request.user, company_id)
+    except Membership.DoesNotExist:
+        return _error(PermissionDenied("You do not have access to this company."))
+    if not _has_crm_access(membership):
+        return _error(PermissionDenied("Your role does not have access to CRM."))
+    try:
+        lead = CrmLead.objects.select_related(
+            "assigned_to", "created_by", "converted_party", "converted_proforma"
+        ).get(company=membership.company, pk=lead_id)
+    except CrmLead.DoesNotExist:
+        return Response({"detail": "Lead not found."}, status=404)
+
+    if request.method == "GET":
+        return Response(_serialize_crm_lead(lead, include_activities=True))
+
+    if request.method == "DELETE":
+        if membership.role not in {Membership.Role.ADMIN, Membership.Role.OWNER, Membership.Role.MANAGER, Membership.Role.GM, Membership.Role.CEO}:
+            return _error(PermissionDenied("Only managers or admins can delete CRM leads."))
+        lead.delete()
+        return Response({"deleted": True})
+
+    data = _json(request)
+    old_status = lead.status
+    for field, max_len in (
+        ("name", 180), ("contact_person", 120), ("phone", 40), ("email", 254),
+        ("city", 80), ("state", 80), ("address", 320), ("gstin", 32),
+        ("source", 60), ("source_ref", 120), ("product_interest", 240),
+    ):
+        if field in data:
+            val = str(data.get(field) or "").strip()[:max_len]
+            if field == "gstin":
+                val = val.upper()
+            if field == "name" and not val:
+                return _error(ValidationError("Lead name cannot be empty."))
+            setattr(lead, field, val)
+    if "notes" in data:
+        lead.notes = str(data.get("notes") or "").strip()
+    if "estimated_value" in data:
+        try:
+            est_val = Decimal(str(data.get("estimated_value") or "0")).quantize(Decimal("0.01"))
+        except (ValueError, TypeError, InvalidOperation):
+            return _error(ValidationError("Estimated value must be a valid number."))
+        if not est_val.is_finite() or est_val < 0:
+            return _error(ValidationError("Estimated value must be finite and non-negative."))
+        lead.estimated_value = est_val
+    if "status" in data:
+        st = str(data.get("status") or "").strip().upper()
+        if st in set(CrmLead.Status.values):
+            lead.status = st
+    if "priority" in data:
+        pr = str(data.get("priority") or "").strip().upper()
+        if pr in set(CrmLead.Priority.values):
+            lead.priority = pr
+    if "next_followup_date" in data:
+        fu_raw = str(data.get("next_followup_date") or "").strip()
+        if not fu_raw:
+            lead.next_followup_date = None
+        else:
+            try:
+                lead.next_followup_date = date.fromisoformat(fu_raw)
+            except ValueError:
+                return _error(ValidationError("Follow-up date must be YYYY-MM-DD."))
+    lead.save()
+    if lead.status != old_status:
+        CrmActivity.objects.create(
+            company=membership.company,
+            lead=lead,
+            activity_type=CrmActivity.ActivityType.STAGE_CHANGE,
+            summary=f"Stage changed: {old_status} → {lead.status}",
+            created_by=request.user,
+        )
+    return Response(_serialize_crm_lead(lead, include_activities=True))
+
+
+@api_view(["POST"])
+@permission_classes([IsAuthenticated])
+def crm_lead_activities(request, company_id, lead_id):
+    try:
+        membership = _membership(request.user, company_id)
+    except Membership.DoesNotExist:
+        return _error(PermissionDenied("You do not have access to this company."))
+    if not _has_crm_access(membership):
+        return _error(PermissionDenied("Your role does not have access to CRM."))
+    try:
+        lead = CrmLead.objects.get(company=membership.company, pk=lead_id)
+    except CrmLead.DoesNotExist:
+        return Response({"detail": "Lead not found."}, status=404)
+    data = _json(request)
+    act_type = str(data.get("activity_type") or CrmActivity.ActivityType.NOTE).strip().upper()
+    if act_type not in set(CrmActivity.ActivityType.values):
+        act_type = CrmActivity.ActivityType.NOTE
+    summary = str(data.get("summary") or "").strip()[:500]
+    if not summary:
+        return _error(ValidationError("Activity summary is required."))
+    CrmActivity.objects.create(
+        company=membership.company,
+        lead=lead,
+        activity_type=act_type,
+        summary=summary,
+        created_by=request.user,
+    )
+    update_fields = ["updated_at"]
+    if "next_followup_date" in data:
+        fu_raw = str(data.get("next_followup_date") or "").strip()
+        if not fu_raw:
+            lead.next_followup_date = None
+        else:
+            try:
+                lead.next_followup_date = date.fromisoformat(fu_raw)
+            except ValueError:
+                return _error(ValidationError("Follow-up date must be YYYY-MM-DD."))
+        update_fields.append("next_followup_date")
+    if data.get("status"):
+        st = str(data.get("status")).strip().upper()
+        if st in set(CrmLead.Status.values) and st != lead.status:
+            old_st = lead.status
+            lead.status = st
+            update_fields.append("status")
+            CrmActivity.objects.create(
+                company=membership.company,
+                lead=lead,
+                activity_type=CrmActivity.ActivityType.STAGE_CHANGE,
+                summary=f"Stage changed: {old_st} → {st}",
+                created_by=request.user,
+            )
+    if act_type in {"CALL", "WHATSAPP", "EMAIL", "VISIT"} and lead.status == CrmLead.Status.NEW:
+        lead.status = CrmLead.Status.CONTACTED
+        if "status" not in update_fields:
+            update_fields.append("status")
+    lead.save(update_fields=update_fields)
+    lead.refresh_from_db()
+    return Response(_serialize_crm_lead(lead, include_activities=True), status=201)
+
+
+@api_view(["POST"])
+@permission_classes([IsAuthenticated])
+def crm_lead_convert(request, company_id, lead_id):
+    try:
+        membership = _membership(request.user, company_id)
+    except Membership.DoesNotExist:
+        return _error(PermissionDenied("You do not have access to this company."))
+    if not _has_crm_access(membership):
+        return _error(PermissionDenied("Your role does not have access to CRM."))
+    try:
+        with transaction.atomic():
+            lead = CrmLead.objects.select_for_update().get(company=membership.company, pk=lead_id)
+            if lead.converted_party_id:
+                party = lead.converted_party
+                created_new = False
+            else:
+                party = None
+                if lead.gstin:
+                    party = Party.objects.filter(company=membership.company, party_type=Party.PartyType.CUSTOMER, tax_id__iexact=lead.gstin).first()
+                if not party:
+                    party = Party.objects.filter(company=membership.company, party_type=Party.PartyType.CUSTOMER, name__iexact=lead.name).first()
+                if party:
+                    created_new = False
+                else:
+                    party = Party.objects.create(
+                        company=membership.company,
+                        party_type=Party.PartyType.CUSTOMER,
+                        name=lead.name,
+                        contact_person=lead.contact_person or "",
+                        phone=lead.phone or "",
+                        email=lead.email or "",
+                        city=lead.city or "",
+                        state=lead.state or "",
+                        address=lead.address or "",
+                        tax_id=lead.gstin or "",
+                        entity_type="B2B" if lead.gstin else "INDIVIDUAL",
+                        gst_category="REGISTERED_REGULAR" if lead.gstin else "UNREGISTERED",
+                    )
+                    created_new = True
+                old_status = lead.status
+                lead.converted_party = party
+                lead.status = CrmLead.Status.WON
+                lead.save(update_fields=["converted_party", "status", "updated_at"])
+                CrmActivity.objects.create(
+                    company=membership.company,
+                    lead=lead,
+                    activity_type=CrmActivity.ActivityType.STAGE_CHANGE,
+                    summary=f"Converted to Customer '{party.name}' ({'New' if created_new else 'Linked existing'}) · {old_status} → WON",
+                    created_by=request.user,
+                )
+        return Response({
+            "party_id": party.id,
+            "party_name": party.name,
+            "created_new": created_new,
+            "lead": _serialize_crm_lead(lead, include_activities=True),
+        })
+    except CrmLead.DoesNotExist:
+        return Response({"detail": "Lead not found."}, status=404)
+
+
+def _compute_monthly_book_map(company, month_str):
+    """Compute Opening, Inward, Outward, Closing from StockMovement for YYYY-MM."""
+    import calendar
+    y_s, m_s = month_str.split("-", 1)
+    y, m = int(y_s), int(m_s)
+    start_dt = date(y, m, 1)
+    end_dt = date(y, m, calendar.monthrange(y, m)[1])
+    book = {}
+    mvs = StockMovement.objects.filter(company=company).select_related("lot", "voucher")
+    for mv in mvs:
+        iid = mv.lot.item_id
+        rec = book.setdefault(iid, {
+            "opening": Decimal("0.000"),
+            "inward": Decimal("0.000"),
+            "outward": Decimal("0.000"),
+            "closing": Decimal("0.000"),
+        })
+        mv_date = mv.voucher.voucher_date if mv.voucher_id else mv.lot.received_date
+        qin = mv.quantity_in or Decimal("0.000")
+        qout = mv.quantity_out or Decimal("0.000")
+        if mv_date < start_dt:
+            rec["opening"] += (qin - qout)
+        elif mv_date <= end_dt:
+            rec["inward"] += qin
+            rec["outward"] += qout
+    for rec in book.values():
+        rec["closing"] = rec["opening"] + rec["inward"] - rec["outward"]
+    return book
+
+
+@api_view(["GET", "POST"])
+@permission_classes([IsAuthenticated])
+def monthly_stock_counts(request, company_id):
+    try:
+        membership = _membership(request.user, company_id)
+    except Membership.DoesNotExist:
+        return _error(PermissionDenied("You do not have access to this company."))
+    if not any(_has_module_access(membership, m) for m in ("stock", "stock_ledger", "production", "reports")):
+        return _error(PermissionDenied("Your role does not have stock audit access."))
+
+    if request.method == "GET":
+        month_str = str(request.GET.get("month") or date.today().strftime("%Y-%m")).strip()
+        try:
+            parts = month_str.split("-")
+            if len(parts) != 2 or not (1 <= int(parts[1]) <= 12):
+                raise ValueError()
+        except ValueError:
+            return _error(ValidationError("Month must be in YYYY-MM format."))
+        book_map = _compute_monthly_book_map(membership.company, month_str)
+        saved_map = {
+            c.item_id: c
+            for c in MonthlyStockCount.objects.filter(company=membership.company, month=month_str).select_related("counted_by")
+        }
+        items_qs = InventoryItem.objects.filter(company=membership.company).order_by("sku")
+        rows = []
+        for it in items_qs:
+            b = book_map.get(it.id, {
+                "opening": Decimal("0.000"), "inward": Decimal("0.000"),
+                "outward": Decimal("0.000"), "closing": Decimal("0.000"),
+            })
+            sc = saved_map.get(it.id)
+            phys = str(sc.physical_count) if (sc and sc.physical_count is not None) else ""
+            var = str((sc.physical_count - b["closing"]).quantize(Decimal("0.001"))) if (sc and sc.physical_count is not None) else ""
+            rows.append({
+                "item_id": it.id,
+                "sku": it.sku,
+                "name": it.name,
+                "category": it.category,
+                "unit": it.unit,
+                "opening": str(b["opening"].quantize(Decimal("0.001"))),
+                "inward": str(b["inward"].quantize(Decimal("0.001"))),
+                "outward": str(b["outward"].quantize(Decimal("0.001"))),
+                "closing": str(b["closing"].quantize(Decimal("0.001"))),
+                "physical_count": phys,
+                "variance": var,
+                "notes": sc.notes if sc else "",
+                "counted_by": sc.counted_by.username if (sc and sc.counted_by_id) else "",
+                "updated_at": sc.updated_at.isoformat() if (sc and sc.updated_at) else "",
+            })
+        return Response({"month": month_str, "rows": rows})
+
+    data = _json(request)
+    month_str = str(data.get("month") or "").strip()
+    try:
+        parts = month_str.split("-")
+        if len(parts) != 2 or not (1 <= int(parts[1]) <= 12):
+            raise ValueError()
+    except ValueError:
+        return _error(ValidationError("Month must be in YYYY-MM format."))
+    counts = data.get("counts")
+    if not isinstance(counts, list):
+        return _error(ValidationError("Counts list is required."))
+    book_map = _compute_monthly_book_map(membership.company, month_str)
+    valid_items = {it.id: it for it in InventoryItem.objects.filter(company=membership.company)}
+    saved = 0
+    with transaction.atomic():
+        for row in counts:
+            if not isinstance(row, dict):
+                continue
+            iid = int(row.get("item_id") or 0)
+            if iid not in valid_items:
+                continue
+            raw_phys = str(row.get("physical_count") if row.get("physical_count") is not None else "").strip()
+            b = book_map.get(iid, {
+                "opening": Decimal("0.000"), "inward": Decimal("0.000"),
+                "outward": Decimal("0.000"), "closing": Decimal("0.000"),
+            })
+            if raw_phys == "":
+                MonthlyStockCount.objects.filter(company=membership.company, month=month_str, item_id=iid).delete()
+                continue
+            try:
+                phys = Decimal(raw_phys).quantize(Decimal("0.001"))
+            except (ValueError, TypeError, InvalidOperation):
+                return _error(ValidationError(f"Invalid physical count for {valid_items[iid].sku}."))
+            if not phys.is_finite() or phys < 0:
+                return _error(ValidationError(f"Physical count must be non-negative for {valid_items[iid].sku}."))
+            var = (phys - b["closing"]).quantize(Decimal("0.001"))
+            MonthlyStockCount.objects.update_or_create(
+                company=membership.company, month=month_str, item_id=iid,
+                defaults={
+                    "book_opening": b["opening"].quantize(Decimal("0.001")),
+                    "book_inward": b["inward"].quantize(Decimal("0.001")),
+                    "book_outward": b["outward"].quantize(Decimal("0.001")),
+                    "book_closing": b["closing"].quantize(Decimal("0.001")),
+                    "physical_count": phys,
+                    "variance": var,
+                    "notes": str(row.get("notes") or "").strip()[:320],
+                    "counted_by": request.user,
+                },
+            )
+            saved += 1
+    AuditLog.objects.create(
+        company=membership.company, actor=request.user, action="MONTHLY_STOCK_COUNT_SAVED",
+        entity_type="MonthlyStockCount", entity_id=month_str,
+        details={"month": month_str, "items_saved": saved},
+    )
+    return Response({"month": month_str, "saved": saved})
+
+
+@api_view(["GET", "POST"])
+@permission_classes([IsAuthenticated])
+def jobwork_materials(request, company_id):
+    try:
+        membership = _membership(request.user, company_id)
+    except Membership.DoesNotExist:
+        return _error(PermissionDenied("You do not have access to this company."))
+    if not any(_has_module_access(membership, m) for m in ("production", "stock", "stock_ledger")):
+        return _error(PermissionDenied("Your role does not have Job Work material access."))
+
+    def _build_payload():
+        entries = list(
+            JobWorkMaterialEntry.objects.filter(company=membership.company)
+            .select_related("party", "created_by")
+            .order_by("-date", "-id")
+        )
+        bal_map = {}
+        for e in entries:
+            key = (e.party_name.strip().lower(), e.item_name.strip().lower(), e.unit.strip().lower())
+            rec = bal_map.setdefault(key, {
+                "party_name": e.party_name,
+                "item_name": e.item_name,
+                "unit": e.unit,
+                "inward": Decimal("0.000"),
+                "dispatch": Decimal("0.000"),
+                "wastage": Decimal("0.000"),
+                "returned": Decimal("0.000"),
+            })
+            if e.entry_type == JobWorkMaterialEntry.EntryType.INWARD:
+                rec["inward"] += e.quantity
+            elif e.entry_type == JobWorkMaterialEntry.EntryType.DISPATCH:
+                rec["dispatch"] += e.quantity
+            elif e.entry_type == JobWorkMaterialEntry.EntryType.WASTAGE:
+                rec["wastage"] += e.quantity
+            elif e.entry_type == JobWorkMaterialEntry.EntryType.RETURN:
+                rec["returned"] += e.quantity
+        balances = [
+            {
+                "party_name": r["party_name"],
+                "item_name": r["item_name"],
+                "unit": r["unit"],
+                "inward": str(r["inward"].quantize(Decimal("0.001"))),
+                "dispatch": str(r["dispatch"].quantize(Decimal("0.001"))),
+                "wastage": str(r["wastage"].quantize(Decimal("0.001"))),
+                "returned": str(r["returned"].quantize(Decimal("0.001"))),
+                "balance": str((r["inward"] - r["dispatch"] - r["wastage"] - r["returned"]).quantize(Decimal("0.001"))),
+            }
+            for r in sorted(bal_map.values(), key=lambda x: (x["party_name"].lower(), x["item_name"].lower()))
+        ]
+        return {
+            "entries": [
+                {
+                    "id": e.id,
+                    "entry_no": e.entry_no,
+                    "date": e.date.isoformat(),
+                    "entry_type": e.entry_type,
+                    "party_id": e.party_id,
+                    "party_name": e.party_name,
+                    "challan_no": e.challan_no,
+                    "item_name": e.item_name,
+                    "unit": e.unit,
+                    "quantity": str(e.quantity),
+                    "lot_ref": e.lot_ref,
+                    "notes": e.notes,
+                    "created_by": e.created_by.username if e.created_by_id else "",
+                }
+                for e in entries
+            ],
+            "balances": balances,
+        }
+
+    if request.method == "GET":
+        return Response(_build_payload())
+
+    data = _json(request)
+    party_name = str(data.get("party_name") or "").strip()[:180]
+    item_name = str(data.get("item_name") or "").strip()[:180]
+    unit = str(data.get("unit") or "Kg").strip()[:24] or "Kg"
+    entry_type = str(data.get("entry_type") or JobWorkMaterialEntry.EntryType.INWARD).strip().upper()
+    if entry_type not in set(JobWorkMaterialEntry.EntryType.values):
+        return _error(ValidationError("Invalid entry type."))
+    if not party_name or not item_name:
+        return _error(ValidationError("Party name and Item name are required."))
+    try:
+        entry_date = date.fromisoformat(str(data.get("date") or date.today().isoformat()).strip())
+    except ValueError:
+        return _error(ValidationError("Date must be YYYY-MM-DD."))
+    try:
+        qty = Decimal(str(data.get("quantity") or "0")).quantize(Decimal("0.001"))
+    except (ValueError, TypeError, InvalidOperation):
+        return _error(ValidationError("Quantity must be a valid decimal."))
+    if not qty.is_finite() or qty <= 0:
+        return _error(ValidationError("Quantity must be greater than zero."))
+
+    party_obj = None
+    if data.get("party_id"):
+        party_obj = Party.objects.filter(company=membership.company, pk=data["party_id"]).first()
+        if party_obj and not party_name:
+            party_name = party_obj.name
+
+    with transaction.atomic():
+        Company.objects.select_for_update().get(pk=membership.company_id)
+        if entry_type != JobWorkMaterialEntry.EntryType.INWARD:
+            prior = JobWorkMaterialEntry.objects.filter(
+                company=membership.company,
+                party_name__iexact=party_name,
+                item_name__iexact=item_name,
+                unit__iexact=unit,
+            )
+            cur_in = sum((e.quantity for e in prior if e.entry_type == JobWorkMaterialEntry.EntryType.INWARD), Decimal("0.000"))
+            cur_out = sum((e.quantity for e in prior if e.entry_type != JobWorkMaterialEntry.EntryType.INWARD), Decimal("0.000"))
+            bal = cur_in - cur_out
+            if qty > bal:
+                return _error(ValidationError(
+                    f"Cannot record {qty} {unit} {entry_type}: only {bal} {unit} of '{item_name}' held for '{party_name}'."
+                ))
+        max_n = 0
+        for en in JobWorkMaterialEntry.objects.filter(company=membership.company).values_list("entry_no", flat=True):
+            if en and en.startswith("JWM-"):
+                try:
+                    max_n = max(max_n, int(en.split("-", 1)[1]))
+                except (ValueError, IndexError):
+                    pass
+        entry_no = f"JWM-{max_n + 1:04d}"
+        JobWorkMaterialEntry.objects.create(
+            company=membership.company,
+            entry_no=entry_no,
+            date=entry_date,
+            entry_type=entry_type,
+            party=party_obj,
+            party_name=party_name,
+            challan_no=str(data.get("challan_no") or "").strip()[:80],
+            item_name=item_name,
+            unit=unit,
+            quantity=qty,
+            lot_ref=str(data.get("lot_ref") or "").strip()[:80],
+            notes=str(data.get("notes") or "").strip()[:320],
+            created_by=request.user,
+        )
+    return Response(_build_payload(), status=201)
+
+
+@api_view(["DELETE"])
+@permission_classes([IsAuthenticated])
+def jobwork_material_detail(request, company_id, entry_id):
+    try:
+        membership = _membership(request.user, company_id)
+    except Membership.DoesNotExist:
+        return _error(PermissionDenied("You do not have access to this company."))
+    if membership.role not in {Membership.Role.ADMIN, Membership.Role.OWNER, Membership.Role.MANAGER, Membership.Role.GM, Membership.Role.CEO}:
+        return _error(PermissionDenied("Only managers or admins can delete Job Work material entries."))
+    entry = JobWorkMaterialEntry.objects.filter(company=membership.company, pk=entry_id).first()
+    if not entry:
+        return Response({"detail": "Entry not found."}, status=404)
+    entry.delete()
+    return Response({"deleted": True})
+
+
+@api_view(["GET"])
+@permission_classes([IsAuthenticated])
+def aging_report(request, company_id):
+    try:
+        membership = _membership(request.user, company_id)
+    except Membership.DoesNotExist:
+        return _error(PermissionDenied("You do not have access to this company."))
+    if not any(_has_module_access(membership, m) for m in ("reports", "selling", "buying", "payments", "customers", "suppliers")):
+        return _error(PermissionDenied("Your role does not have access to aging reports."))
+
+    kind = str(request.GET.get("type") or "RECEIVABLE").strip().upper()
+    v_type = "SAL" if kind == "RECEIVABLE" else "PUR"
+    today_dt = date.today()
+    qs = Voucher.objects.filter(
+        company=membership.company,
+        voucher_type=v_type,
+        status=Voucher.Status.POSTED,
+    ).exclude(payment_status="PAID").select_related("party").order_by("voucher_date", "id")
+    if _is_factory_staff_only(membership):
+        return _error(PermissionDenied("Aging reports are hidden for Factory Staff."))
+
+    party_map = {}
+    summary = {"b0_30": Decimal("0.00"), "b31_60": Decimal("0.00"), "b61_90": Decimal("0.00"), "b90_plus": Decimal("0.00"), "total": Decimal("0.00")}
+    for v in qs:
+        if v.number.startswith("TMP-") or "-SAL-" in v.number:
+            continue
+        amt = v.gross_amount or Decimal("0.00")
+        if amt <= 0:
+            continue
+        due_raw = (v.metadata or {}).get("due_date") if isinstance(v.metadata, dict) else ""
+        ref_dt = v.voucher_date
+        if due_raw:
+            try:
+                ref_dt = date.fromisoformat(str(due_raw)[:10])
+            except ValueError:
+                ref_dt = v.voucher_date
+        days_overdue = (today_dt - ref_dt).days
+        if days_overdue <= 30:
+            bucket = "b0_30"
+        elif days_overdue <= 60:
+            bucket = "b31_60"
+        elif days_overdue <= 90:
+            bucket = "b61_90"
+        else:
+            bucket = "b90_plus"
+        summary[bucket] += amt
+        summary["total"] += amt
+        pk = v.party_id or 0
+        rec = party_map.setdefault(pk, {
+            "party_id": v.party_id,
+            "party_name": v.party.name if v.party_id else "Unassigned",
+            "phone": v.party.phone if v.party_id else "",
+            "email": v.party.email if v.party_id else "",
+            "b0_30": Decimal("0.00"),
+            "b31_60": Decimal("0.00"),
+            "b61_90": Decimal("0.00"),
+            "b90_plus": Decimal("0.00"),
+            "total": Decimal("0.00"),
+            "invoices": [],
+        })
+        rec[bucket] += amt
+        rec["total"] += amt
+        rec["invoices"].append({
+            "id": v.id,
+            "number": v.number,
+            "date": v.voucher_date.isoformat(),
+            "due_date": ref_dt.isoformat(),
+            "days_overdue": max(0, days_overdue),
+            "amount": str(amt.quantize(Decimal("0.01"))),
+            "bucket": bucket,
+        })
+
+    return Response({
+        "type": kind,
+        "as_of": today_dt.isoformat(),
+        "summary": {k: str(v.quantize(Decimal("0.01"))) for k, v in summary.items()},
+        "parties": [
+            {
+                "party_id": r["party_id"],
+                "party_name": r["party_name"],
+                "phone": r["phone"],
+                "email": r["email"],
+                "b0_30": str(r["b0_30"].quantize(Decimal("0.01"))),
+                "b31_60": str(r["b31_60"].quantize(Decimal("0.01"))),
+                "b61_90": str(r["b61_90"].quantize(Decimal("0.01"))),
+                "b90_plus": str(r["b90_plus"].quantize(Decimal("0.01"))),
+                "total": str(r["total"].quantize(Decimal("0.01"))),
+                "invoices": r["invoices"],
+            }
+            for r in sorted(party_map.values(), key=lambda x: -x["total"])
+        ],
+    })

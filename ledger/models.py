@@ -32,6 +32,12 @@ def default_company_features():
         "inv_show_bank_qr": True,
         "inv_show_hsn_summary": True,
         "hsn_digits": 8,
+        "business_preset": "custom",
+        "crm_enabled": True,
+        "crm_sources": [
+            "IndiaMART", "TradeIndia", "Justdial", "WhatsApp", "Email",
+            "Website", "Walk-in", "Reference", "Exhibition", "Cold Call",
+        ],
     }
 
 
@@ -693,3 +699,143 @@ class ProformaInvoice(models.Model):
 
     def __str__(self):
         return f"{self.number} ({self.party.name})"
+
+
+class CrmLead(models.Model):
+    class Status(models.TextChoices):
+        NEW = "NEW", "New Inquiry"
+        CONTACTED = "CONTACTED", "Contacted"
+        QUOTED = "QUOTED", "Quoted / PI Sent"
+        NEGOTIATION = "NEGOTIATION", "Negotiation"
+        WON = "WON", "Won / Converted"
+        LOST = "LOST", "Lost"
+
+    class Priority(models.TextChoices):
+        LOW = "LOW", "Low"
+        MEDIUM = "MEDIUM", "Medium"
+        HIGH = "HIGH", "High"
+
+    company = models.ForeignKey(Company, on_delete=models.PROTECT, related_name="crm_leads")
+    lead_no = models.CharField(max_length=32)
+    name = models.CharField(max_length=180)
+    contact_person = models.CharField(max_length=120, blank=True, default="")
+    phone = models.CharField(max_length=40, blank=True, default="")
+    email = models.EmailField(blank=True, default="")
+    city = models.CharField(max_length=80, blank=True, default="")
+    state = models.CharField(max_length=80, blank=True, default="")
+    address = models.CharField(max_length=320, blank=True, default="")
+    gstin = models.CharField(max_length=32, blank=True, default="")
+    source = models.CharField(max_length=60, default="IndiaMART")
+    source_ref = models.CharField(max_length=120, blank=True, default="")
+    product_interest = models.CharField(max_length=240, blank=True, default="")
+    estimated_value = models.DecimalField(
+        max_digits=16, decimal_places=2, default=Decimal("0.00"), validators=[MinValueValidator(Decimal("0.00"))]
+    )
+    status = models.CharField(max_length=16, choices=Status.choices, default=Status.NEW)
+    priority = models.CharField(max_length=10, choices=Priority.choices, default=Priority.MEDIUM)
+    next_followup_date = models.DateField(null=True, blank=True)
+    assigned_to = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name="assigned_crm_leads"
+    )
+    notes = models.TextField(blank=True, default="")
+    converted_party = models.ForeignKey(
+        Party, on_delete=models.SET_NULL, null=True, blank=True, related_name="source_crm_leads"
+    )
+    converted_proforma = models.ForeignKey(
+        ProformaInvoice, on_delete=models.SET_NULL, null=True, blank=True, related_name="source_crm_leads"
+    )
+    created_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name="created_crm_leads")
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=["company", "lead_no"], name="unique_company_crm_lead_no"),
+        ]
+        ordering = ["-created_at", "-id"]
+
+    def __str__(self):
+        return f"{self.lead_no} — {self.name} ({self.source})"
+
+
+class CrmActivity(models.Model):
+    class ActivityType(models.TextChoices):
+        NOTE = "NOTE", "Note"
+        CALL = "CALL", "Phone Call"
+        WHATSAPP = "WHATSAPP", "WhatsApp"
+        EMAIL = "EMAIL", "Email"
+        VISIT = "VISIT", "Meeting / Visit"
+        QUOTE = "QUOTE", "Quotation / PI"
+        STAGE_CHANGE = "STAGE_CHANGE", "Stage Change"
+
+    company = models.ForeignKey(Company, on_delete=models.PROTECT, related_name="crm_activities")
+    lead = models.ForeignKey(CrmLead, on_delete=models.CASCADE, related_name="activities")
+    activity_type = models.CharField(max_length=16, choices=ActivityType.choices, default=ActivityType.NOTE)
+    summary = models.CharField(max_length=500)
+    created_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["-created_at", "-id"]
+
+    def __str__(self):
+        return f"{self.lead.lead_no} [{self.activity_type}]: {self.summary[:40]}"
+
+
+class MonthlyStockCount(models.Model):
+    company = models.ForeignKey(Company, on_delete=models.CASCADE, related_name="monthly_stock_counts")
+    month = models.CharField(max_length=7)  # YYYY-MM
+    item = models.ForeignKey(InventoryItem, on_delete=models.CASCADE, related_name="monthly_counts")
+    book_opening = models.DecimalField(max_digits=16, decimal_places=3, default=Decimal("0.000"))
+    book_inward = models.DecimalField(max_digits=16, decimal_places=3, default=Decimal("0.000"))
+    book_outward = models.DecimalField(max_digits=16, decimal_places=3, default=Decimal("0.000"))
+    book_closing = models.DecimalField(max_digits=16, decimal_places=3, default=Decimal("0.000"))
+    physical_count = models.DecimalField(max_digits=16, decimal_places=3, null=True, blank=True)
+    variance = models.DecimalField(max_digits=16, decimal_places=3, null=True, blank=True)
+    notes = models.CharField(max_length=320, blank=True, default="")
+    counted_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=["company", "month", "item"], name="unique_company_month_item_count"),
+        ]
+        ordering = ["-month", "item__sku"]
+
+    def __str__(self):
+        return f"{self.month} · {self.item.sku}: phys={self.physical_count}"
+
+
+class JobWorkMaterialEntry(models.Model):
+    """Tracks customer/party-owned material for Job Work separately from own stock & GL."""
+    class EntryType(models.TextChoices):
+        INWARD = "INWARD", "Received from Party (Inward)"
+        DISPATCH = "DISPATCH", "Returned / Finished Dispatch"
+        WASTAGE = "WASTAGE", "Process Wastage / Scrap"
+        RETURN = "RETURN", "Raw Material Returned Unused"
+
+    company = models.ForeignKey(Company, on_delete=models.PROTECT, related_name="jobwork_materials")
+    entry_no = models.CharField(max_length=32)
+    date = models.DateField()
+    entry_type = models.CharField(max_length=12, choices=EntryType.choices, default=EntryType.INWARD)
+    party = models.ForeignKey(Party, on_delete=models.SET_NULL, null=True, blank=True, related_name="jobwork_materials")
+    party_name = models.CharField(max_length=180)
+    challan_no = models.CharField(max_length=80, blank=True, default="")
+    item_name = models.CharField(max_length=180)
+    unit = models.CharField(max_length=24, default="Kg")
+    quantity = models.DecimalField(
+        max_digits=16, decimal_places=3, validators=[MinValueValidator(Decimal("0.001"))]
+    )
+    lot_ref = models.CharField(max_length=80, blank=True, default="")
+    notes = models.CharField(max_length=320, blank=True, default="")
+    created_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=["company", "entry_no"], name="unique_company_jwm_entry_no"),
+        ]
+        ordering = ["-date", "-id"]
+
+    def __str__(self):
+        return f"{self.entry_no} · {self.party_name} [{self.entry_type}] {self.quantity} {self.unit}"

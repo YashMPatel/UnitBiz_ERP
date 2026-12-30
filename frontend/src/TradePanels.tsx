@@ -1,9 +1,12 @@
 import { useEffect, useState } from 'react';
 import type { FormEvent } from 'react';
 import {
-  CheckCircle, Download, FileText, Landmark, Plus, Printer, Search, Trash2, X, XCircle,
+  CheckCircle, Download, FileText, Landmark, Mail, MessageCircle, Plus, Printer, Search, Trash2, X, XCircle,
 } from 'lucide-react';
 import { request } from './api';
+import {
+  buildMailtoUrl, buildPaymentReminderMsg, buildQuotationMsg, buildWhatsAppUrl, type CommLang,
+} from './commTemplates';
 import {
   PaymentVoucherPrint, PurchaseBillPrint, ReturnNotePrint, SalesInvoicePrint,
 } from './PrintSuite';
@@ -398,6 +401,9 @@ export function SellingPanel(props: PanelProps) {
   };
   const [newItemRowIdx, setNewItemRowIdx] = useState<number | null>(null);
   const [printVoucher, setPrintVoucher] = useState<VoucherRow | null>(null);
+  const [shareRow, setShareRow] = useState<VoucherRow | null>(null);
+  const [shareKind, setShareKind] = useState<'QUOTE' | 'PAYMENT'>('QUOTE');
+  const [shareLang, setShareLang] = useState<CommLang>('gu');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [idemKey, setIdemKey] = useState(() => newIdemKey());
@@ -821,9 +827,9 @@ export function SellingPanel(props: PanelProps) {
                     <td>{v.date}</td>
                     <td>{v.metadata?.due_date || v.date}</td>
                     <td>{v.cost_centre}</td>
-                    <td>{fmt.format(Number(v.base || 0))}</td>
-                    <td>{fmt.format(Number(v.tax || 0))}</td>
-                    <td><strong>{fmt.format(Number(v.gross || 0))}</strong></td>
+                    <td>{meta._prices_hidden ? '—' : fmt.format(Number(v.base || 0))}</td>
+                    <td>{meta._prices_hidden ? '—' : fmt.format(Number(v.tax || 0))}</td>
+                    <td><strong>{meta._prices_hidden ? '—' : fmt.format(Number(v.gross || 0))}</strong></td>
                     <td style={{ fontSize: '11.5px' }}>{v.created_by || '—'} / {v.approved_by || 'Pending'}</td>
                     <td>
                       {isPiRow ? (
@@ -845,9 +851,31 @@ export function SellingPanel(props: PanelProps) {
                     <td><span className={`status ${v.payment_status.toLowerCase()}`}>{v.payment_status}</span></td>
                     <td>
                       <div className="button-row">
+                        {!meta._prices_hidden && (
+                        <>
                         <button type="button" className="button secondary small-button" onClick={() => setPrintVoucher(v)}>
                           <Printer size={12} /> Print
                         </button>
+                        <button
+                          type="button"
+                          className="button secondary small-button"
+                          title="Send on WhatsApp / Email (₹0 Free)"
+                          onClick={() => {
+                            const isPi = Boolean((v.metadata as any)?._is_proforma_table || String((v.metadata as any)?.doc_type || '').toUpperCase() === 'PROFORMA');
+                            setShareKind(isPi ? 'QUOTE' : 'PAYMENT');
+                            setShareLang('gu');
+                            setShareRow(v);
+                          }}
+                        >
+                          <MessageCircle size={12} color="#16a34a" /> WA / Email
+                        </button>
+                        </>
+                        )}
+                        {meta._prices_hidden && (
+                          <span className="muted" style={{ fontSize: '11px', fontWeight: 700 }} title="Selling prices hidden for Factory Staff. Use Production & BOM → Dispatch Queue for Gate Pass & WA LR.">
+                            Gate Pass Only
+                          </span>
+                        )}
                         <button type="button" className="button secondary small-button" onClick={() => {
                           const meta = (v.metadata || {}) as Record<string, any>;
                           const allocs = Array.isArray(v.lot_allocations) ? v.lot_allocations.filter((a) => a.direction === 'OUT') : [];
@@ -1466,6 +1494,71 @@ export function SellingPanel(props: PanelProps) {
           }}
         />
       )}
+
+      {shareRow && (() => {
+        const custObj = customers.find((c) => c.id === shareRow.party_id || c.name === shareRow.party);
+        const isPi = Boolean((shareRow.metadata as any)?._is_proforma_table || String((shareRow.metadata as any)?.doc_type || '').toUpperCase() === 'PROFORMA');
+        const amtTxt = fmt.format(Number(shareRow.gross || 0));
+        const tpl = shareKind === 'PAYMENT'
+          ? buildPaymentReminderMsg(shareLang, {
+              companyName: props.company.name,
+              partyName: shareRow.party || custObj?.name || 'Customer',
+              docNumber: shareRow.number,
+              dueDate: String(shareRow.metadata?.due_date || ''),
+              amountText: amtTxt,
+              upiId: props.company.upi_id,
+            })
+          : buildQuotationMsg(shareLang, {
+              companyName: props.company.name,
+              partyName: shareRow.party || custObj?.name || 'Customer',
+              docNumber: shareRow.number,
+              date: shareRow.date,
+              amountText: amtTxt,
+              isProforma: isPi,
+            });
+        return (
+          <div className="modal-backdrop" onClick={() => setShareRow(null)}>
+            <section className="modal-card" style={{ maxWidth: '580px' }} onClick={(e) => e.stopPropagation()}>
+              <div className="dialog-heading">
+                <div>
+                  <p className="eyebrow">₹0 FREE WHATSAPP &amp; EMAIL</p>
+                  <h2 style={{ margin: 0 }}>{shareRow.number} · {shareRow.party || 'Customer'}</h2>
+                </div>
+                <button type="button" className="icon-button" onClick={() => setShareRow(null)}><X size={16} /></button>
+              </div>
+              <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap', marginBottom: '10px' }}>
+                <button type="button" className={`button small-button ${shareKind === 'QUOTE' ? 'primary' : 'secondary'}`} onClick={() => setShareKind('QUOTE')}>
+                  {isPi ? 'Quotation / PI' : 'Invoice Summary'}
+                </button>
+                <button type="button" className={`button small-button ${shareKind === 'PAYMENT' ? 'primary' : 'secondary'}`} onClick={() => setShareKind('PAYMENT')}>
+                  Payment Reminder
+                </button>
+                <span style={{ width: '10px' }} />
+                {(['gu', 'en', 'hi'] as CommLang[]).map((lc) => (
+                  <button key={lc} type="button" className={`button small-button ${shareLang === lc ? 'primary' : 'secondary'}`} onClick={() => setShareLang(lc)}>
+                    {lc === 'gu' ? 'ગુજરાતી' : lc === 'hi' ? 'हिन्दी' : 'English'}
+                  </button>
+                ))}
+              </div>
+              <div style={{ padding: '10px 12px', background: '#f8fafc', border: '1px solid #e2e8f0', borderRadius: '8px', fontSize: '12.5px', whiteSpace: 'pre-wrap', lineHeight: 1.5, marginBottom: '10px' }}>
+                <strong>Subject:</strong> {tpl.subject}{'\n\n'}{tpl.body}
+              </div>
+              <div className="muted" style={{ fontSize: '11.5px', marginBottom: '8px' }}>
+                Phone: <strong>{custObj?.phone || 'Not set'}</strong> · Email: <strong>{custObj?.email || 'Not set'}</strong>
+              </div>
+              <div className="dialog-actions">
+                <button type="button" className="button primary" disabled={!custObj?.phone} style={{ background: '#16a34a' }} onClick={() => { window.open(buildWhatsAppUrl(custObj?.phone, tpl.body), '_blank', 'noopener,noreferrer'); setShareRow(null); }}>
+                  <MessageCircle size={15} /> Open WhatsApp (Free)
+                </button>
+                <button type="button" className="button secondary" disabled={!custObj?.email} onClick={() => { window.open(buildMailtoUrl(custObj?.email, tpl.subject, tpl.body), '_self'); setShareRow(null); }}>
+                  <Mail size={15} /> Open Email
+                </button>
+                <button type="button" className="button secondary" onClick={() => setShareRow(null)}>Close</button>
+              </div>
+            </section>
+          </div>
+        );
+      })()}
 
       {printVoucher && (
         <div className="print-preview">

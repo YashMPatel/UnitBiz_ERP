@@ -3,7 +3,7 @@ import type { ChangeEvent, CSSProperties, FormEvent, ReactNode } from 'react';
 import {
   ArrowLeft, ArrowRight, Bell, BookOpen, Building2, CheckCircle2, ChevronDown,
   ClipboardCheck, CornerUpLeft, Download, Factory, FileText, KeyRound, Landmark, Layers3, Lock,
-  LogOut, Package, PlusCircle, QrCode, ReceiptText, Settings, ShoppingBag, ShoppingCart,
+  LogOut, Megaphone, Package, PlusCircle, QrCode, ReceiptText, Settings, ShoppingBag, ShoppingCart,
   Truck, Upload, UserCheck, Users, Wallet, X,
 } from 'lucide-react';
 import type { LucideIcon } from 'lucide-react';
@@ -18,6 +18,7 @@ import {
   BuyingPanel, PaymentsPanel, ReturnsPanel, SellingPanel, TaxCompliancePanel,
 } from './TradePanels';
 import { TreasuryPayrollPanel } from './TreasuryPayrollPanel';
+import { CrmPanel } from './CrmPanel';
 import type { Company, CompanyDetails, FixedAssetRecord, ModuleKey, SessionUser } from './types';
 
 const ACQUISITION_MODE_LABELS: Record<string, string> = {
@@ -32,6 +33,7 @@ const groups: { title: string; modules: [ModuleKey, string, string, LucideIcon, 
     ['petty_cash', 'Petty Cash, Advances & Salary', 'Requests, salary payouts and cash counter.', Wallet, '#8b5cf6'],
   ] },
   { title: '1. Sales & Purchase', modules: [
+    ['crm', 'CRM (Leads, Follow-ups, WA & Email)', 'IndiaMART, TradeIndia, Justdial & custom inquiries with ₹0 WhatsApp/Email.', Megaphone, '#e11d48'],
     ['selling', 'Selling (Challan & Invoice)', 'Sales challans, dispatch and customer invoices.', ShoppingCart, '#0284c7'],
     ['buying', 'Buying (Bills & Inward Lots)', 'Supplier bills and incoming inventory lots.', ShoppingBag, '#0ea5e9'],
     ['customers', 'Customers (Debtors)', 'Customer directory and unified receivables.', Users, '#2563eb'],
@@ -60,17 +62,24 @@ const formatter = (currency: string) => new Intl.NumberFormat(currency === 'INR'
 });
 const getToken = () => localStorage.getItem('unitbiz_access') || '';
 function canAccessModule(user: SessionUser, company: CompanyDetails, module: ModuleKey): boolean {
+  const preset = company.features?.business_preset || 'custom';
+  if (module === 'crm' && company.features?.crm_enabled === false) return false;
+  if (preset === 'services' && ['stock', 'stock_ledger', 'production'].includes(module)) return false;
+  if (preset === 'trading' && module === 'production') return false;
   const membership = user.companies.find((item) => item.id === company.id);
   const role = company.role || membership?.role;
+  const cc = company.default_cost_centre || membership?.default_cost_centre;
+  if (module === 'crm' && role === 'STAFF' && cc === 'FACTORY') return false;
   if (role === 'ADMIN' || role === 'OWNER') return true;
   const permissions = Array.isArray(company.permissions) ? company.permissions : membership?.permissions;
+  if (module === 'crm' && ['ACCOUNTANT', 'CA', 'CEO', 'GM', 'MANAGER'].includes(String(role || ''))) return true;
   if (Array.isArray(permissions)) return permissions.includes(module);
   if (role === 'ACCOUNTANT' || role === 'CA') return !['users', 'settings'].includes(module);
   if (role === 'STAFF') return [
-    'petty_cash', 'selling', 'buying', 'customers', 'suppliers', 'returns',
+    'petty_cash', 'crm', 'selling', 'buying', 'customers', 'suppliers', 'returns',
     'stock', 'stock_ledger', 'production',
   ].includes(module);
-  return ['approvals', 'ledger', 'reports', 'tax'].includes(module);
+  return ['approvals', 'crm', 'ledger', 'reports', 'tax'].includes(module);
 }
 
 export default function App() {
@@ -1142,6 +1151,7 @@ function Workspace(props: {
       {props.module === 'capital' && <OpeningForm company={props.company} costCentres={props.costCentres} costCentre={props.costCentre} staffLocked={props.staffLocked} onCostCentre={props.onCostCentre} onMessage={props.onMessage} onRefresh={props.onRefresh} />}
       {props.module === 'ledger' && <LedgerPanel company={props.company} costCentre={props.costCentre} onMessage={props.onMessage} />}
       {props.module === 'petty_cash' && <TreasuryPayrollPanel company={props.company} costCentres={props.costCentres} costCentre={props.costCentre} staffLocked={props.staffLocked} onCostCentre={props.onCostCentre} onMessage={props.onMessage} onRefresh={props.onRefresh} canPay={['ADMIN', 'OWNER', 'ACCOUNTANT', 'CA'].includes(props.company.role || '')} />}
+      {props.module === 'crm' && <CrmPanel company={props.company} onMessage={props.onMessage} onRefresh={props.onRefresh} />}
       {props.module === 'selling' && <SellingPanel company={props.company} costCentres={props.costCentres} costCentre={props.costCentre} staffLocked={props.staffLocked} onCostCentre={props.onCostCentre} onMessage={props.onMessage} onRefresh={props.onRefresh} />}
       {props.module === 'buying' && <BuyingPanel company={props.company} costCentres={props.costCentres} costCentre={props.costCentre} staffLocked={props.staffLocked} onCostCentre={props.onCostCentre} onMessage={props.onMessage} onRefresh={props.onRefresh} />}
       {props.module === 'returns' && <ReturnsPanel company={props.company} costCentres={props.costCentres} costCentre={props.costCentre} staffLocked={props.staffLocked} onCostCentre={props.onCostCentre} onMessage={props.onMessage} onRefresh={props.onRefresh} />}

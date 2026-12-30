@@ -1,9 +1,12 @@
 import { useEffect, useState } from 'react';
 import type { FormEvent } from 'react';
 import {
-  AlertTriangle, CheckCircle2, Download, Edit2, Eye, Factory, Layers, Plus, Printer, RefreshCw, Trash2, X,
+  AlertTriangle, CheckCircle2, Download, Edit2, Eye, Factory, Layers, Mail, MessageCircle, Plus, Printer, QrCode, RefreshCw, Trash2, X,
 } from 'lucide-react';
 import { request } from './api';
+import { BarcodeLookupModal } from './BarcodeLookupModal';
+import { JobWorkMaterialPanel } from './JobWorkMaterialPanel';
+import { buildDispatchAlertMsg, buildMailtoUrl, buildWhatsAppUrl } from './commTemplates';
 import { StickerPrinterModal } from './StickerPrinterModal';
 import type { CompanyDetails, InventoryLotRecord, LotPieceRecord, StockItemRecord } from './types';
 
@@ -159,6 +162,7 @@ export function ProductionPanel(props: {
   const [picked, setPicked] = useState<Record<number, string>>({});
   const [viewOrder, setViewOrder] = useState<ProductionOrderRecord | null>(null);
   const [stickerLot, setStickerLot] = useState<LotRecord | null>(null);
+  const [showBarcodeModal, setShowBarcodeModal] = useState(false);
   const findOutputLot = (order: ProductionOrderRecord): LotRecord | null => (
     lots.find((lt) => lt.lot_number === order.output_lot) || null
   );
@@ -171,6 +175,7 @@ export function ProductionPanel(props: {
   const [dispatchPiecesCache, setDispatchPiecesCache] = useState<Record<number, LotPieceRecord[]>>({});
   const [dispatchOpenLotPiece, setDispatchOpenLotPiece] = useState<number | null>(null);
   const [dispatchNotesDraft, setDispatchNotesDraft] = useState('');
+  const [dispatchLinePacks, setDispatchLinePacks] = useState<Record<number, { pkgs_text: string; piece_nos: string }>>({});
   const [dispatchModalError, setDispatchModalError] = useState('');
   const [dispatchSubmitting, setDispatchSubmitting] = useState(false);
 
@@ -241,6 +246,18 @@ export function ProductionPanel(props: {
     setDispatchPiecesDraft(pieceDraft);
     setDispatchOpenLotPiece(null);
     setDispatchNotesDraft(String(d.metadata?.dispatch_notes || ''));
+    const savedLinePackNotes = (d.metadata?.line_pack_notes && typeof d.metadata.line_pack_notes === 'object')
+      ? d.metadata.line_pack_notes as Record<string, { pkgs_text?: string; piece_nos?: string }>
+      : {};
+    const lpDraft: Record<number, { pkgs_text: string; piece_nos: string }> = {};
+    (Array.isArray(d.metadata?.line_items) ? d.metadata.line_items : []).forEach((li: any, idx: number) => {
+      const ov = savedLinePackNotes[String(idx)] || {};
+      lpDraft[idx] = {
+        pkgs_text: String(ov.pkgs_text ?? li.pkgs_text ?? ''),
+        piece_nos: String(ov.piece_nos ?? li.piece_nos ?? ''),
+      };
+    });
+    setDispatchLinePacks(lpDraft);
     setDispatchModalError('');
     setViewDispatch(d);
   };
@@ -331,6 +348,9 @@ export function ProductionPanel(props: {
           dispatch_notes: dispatchNotesDraft.trim(),
           dispatch_status: 'DISPATCHED',
           dispatched_from: 'FACTORY',
+          line_pack_notes: Object.fromEntries(
+            Object.entries(dispatchLinePacks).map(([k, val]) => [k, { pkgs_text: val.pkgs_text.trim(), piece_nos: val.piece_nos.trim() }])
+          ),
           ...(selectedPiecesPayload ? { selected_pieces: selectedPiecesPayload } : {}),
         },
       };
@@ -840,10 +860,88 @@ export function ProductionPanel(props: {
     triggerCsvDownload(`Dispatch_${refNo}_${cleanParty}.csv`, headers, rows);
   };
 
+  const getDispatchLinePackInfo = (d: any, li: any, idx?: number): { count: number; packType: string; summary: string; stickerText: string } => {
+    const itemIdNum = Number(li?.item_id || 0);
+    const allocs: any[] = Array.isArray(d?.lot_allocations)
+      ? d.lot_allocations.filter((a: any) => a.direction === 'OUT' && Number(a.item_id) === itemIdNum)
+      : [];
+    const savedPieces = (d?.metadata?.selected_pieces && typeof d.metadata.selected_pieces === 'object')
+      ? d.metadata.selected_pieces as Record<string, number[]>
+      : {};
+    const savedLP = (d?.metadata?.line_pack_notes && typeof d.metadata.line_pack_notes === 'object' && idx !== undefined)
+      ? d.metadata.line_pack_notes[String(idx)]
+      : undefined;
+    const manualPkgs = String(savedLP?.pkgs_text ?? li?.pkgs_text ?? '').trim();
+    const manualStickers = String(savedLP?.piece_nos ?? li?.piece_nos ?? '').trim();
+
+    let totalCount = 0;
+    const parts: string[] = [];
+    const stickerParts: string[] = [];
+    let primaryType = '';
+
+    allocs.forEach((a: any) => {
+      const lt = lots.find((l) => l.id === a.lot_id);
+      const qty = Number(a.quantity || 0);
+      if (qty <= 0) return;
+      const pType = String(lt?.pack_type || '').trim();
+      const qpp = Number(lt?.qty_per_pack || 0);
+      const pnos = savedPieces[String(a.lot_id)];
+      if (Array.isArray(pnos) && pnos.length > 0) {
+        totalCount += pnos.length;
+        if (!primaryType) primaryType = pType || 'Pc';
+        parts.push(`${pnos.length} ${pType || 'Pc'}`);
+        stickerParts.push(pnos.map((p) => `/${p}`).join(', '));
+      } else if (pType && qpp > 0) {
+        const full = Math.floor((qty + 1e-6) / qpp);
+        const rem = Number((qty - full * qpp).toFixed(3));
+        const cnt = full + (rem > 0.001 ? 1 : 0);
+        totalCount += cnt;
+        if (!primaryType) primaryType = pType;
+        if (rem > 0.001) {
+          parts.push(`${full} ${pType} + ${rem} Loose (${cnt} ${pType})`);
+        } else {
+          parts.push(`${full} ${pType} × ${qpp} ${lt?.unit || li?.unit || ''}`.trim());
+        }
+      }
+    });
+
+    if (manualPkgs && parts.length === 0) {
+      const m = /^(\d+)/.exec(manualPkgs);
+      if (m) totalCount = Number(m[1]);
+      parts.push(manualPkgs);
+    }
+    const finalStickers = manualStickers || stickerParts.join(', ');
+    return {
+      count: totalCount,
+      packType: primaryType || 'Pkg',
+      summary: parts.join(' + ') || manualPkgs,
+      stickerText: finalStickers,
+    };
+  };
+
+  const getDispatchTotalPackSummary = (d: any): { totalCount: number; breakdown: string; byType: Record<string, number> } => {
+    const lineItems: any[] = Array.isArray(d?.metadata?.line_items) ? d.metadata.line_items : [];
+    let totalCount = 0;
+    const byType: Record<string, number> = {};
+    lineItems.forEach((li: any, idx: number) => {
+      const info = getDispatchLinePackInfo(d, li, idx);
+      if (info.count > 0) {
+        totalCount += info.count;
+        const key = info.packType || 'Pkg';
+        byType[key] = (byType[key] || 0) + info.count;
+      }
+    });
+    const typeParts = Object.entries(byType).map(([k, v]) => `${v} ${k}`);
+    const breakdown = totalCount > 0 ? `${totalCount} Pkgs${typeParts.length > 0 ? ` (${typeParts.join(' · ')})` : ''}` : '';
+    return { totalCount, breakdown, byType };
+  };
+
   const printDispatchChallan = (d: any) => {
     const lineItems = Array.isArray(d.metadata?.line_items) ? d.metadata.line_items : [];
     const lrText = getDispatchLiveRef(d);
-    const parcelsDisp = formatParcelsDisplay(getDispatchLiveParcels(d));
+    const parcelsRaw = getDispatchLiveParcels(d);
+    const parcelsDisp = formatParcelsDisplay(parcelsRaw);
+    const packTot = getDispatchTotalPackSummary(d);
     const totalWt = getDispatchTotalWeightKg(d);
     const isDispatched = d.metadata?.dispatch_status === 'DISPATCHED';
     const srcPi = String(d.metadata?.source_proforma_number || '').trim();
@@ -863,24 +961,33 @@ export function ProductionPanel(props: {
       const dispHsn = fullHsn !== '-' && fullHsn.length > hsnDigits ? fullHsn.slice(0, hsnDigits) : fullHsn;
       const wt = getDispatchLineWeightKg(li);
       const lotRack = getLotRackSummaryForItem(d, Number(li.item_id || 0));
-      const extras = [
-        li.pkgs_text ? `Pkgs: ${li.pkgs_text}` : '',
-        li.piece_nos ? `Pcs: ${li.piece_nos}` : '',
-      ].filter(Boolean).join(' · ');
+      const pkInfo = getDispatchLinePackInfo(d, li, idx);
       return `
         <tr>
           <td style="text-align:center">${idx + 1}</td>
           <td>
             <strong>${escHtml(li.item_name || li.name || 'Item')}</strong>
             ${li.sku || itObj?.sku ? `<span style="font-size:10px;color:#475569;margin-left:5px;">(${escHtml(li.sku || itObj?.sku)})</span>` : ''}
-            ${lotRack ? `<div style="font-size:10.5px;color:#0369a1;font-weight:700;margin-top:2px;">Lot / Rack: ${escHtml(lotRack)}</div>` : ''}
-            ${extras ? `<div style="font-size:10.5px;color:#334155;margin-top:1px;">${escHtml(extras)}</div>` : ''}
+            ${lotRack ? `<div style="font-size:10px;color:#0369a1;font-weight:700;margin-top:2px;">Lot / Rack: ${escHtml(lotRack)}</div>` : ''}
+            ${pkInfo.stickerText ? `<div style="font-size:10px;color:#0f172a;font-weight:700;margin-top:1px;">Sticker Nos: ${escHtml(pkInfo.stickerText)}</div>` : ''}
           </td>
           <td style="text-align:center;font-family:monospace">${escHtml(dispHsn)}</td>
           <td class="num" style="font-weight:700;white-space:nowrap;">${Number(li.quantity || 0).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} ${escHtml(li.unit || itObj?.unit || '')}</td>
           <td class="num" style="white-space:nowrap;">${wt > 0 ? `${Number(wt.toFixed(2))} Kg` : '—'}</td>
+          <td style="font-size:10.5px;font-weight:700;color:#0f172a;">
+            ${pkInfo.count > 0 ? `${pkInfo.count} ${escHtml(pkInfo.packType)}` : '—'}
+            ${pkInfo.summary ? `<div style="font-size:9.5px;font-weight:500;color:#475569;">${escHtml(pkInfo.summary)}</div>` : ''}
+          </td>
         </tr>`;
     }).join('');
+
+    const totalPkgLine = [
+      packTot.breakdown || '',
+      parcelsDisp !== '—' && (!packTot.totalCount || String(packTot.totalCount) !== parcelsRaw.replace(/\D+/g, ''))
+        ? `Manual Parcels: ${parcelsDisp}`
+        : (!packTot.breakdown && parcelsDisp !== '—' ? parcelsDisp : ''),
+      totalWt > 0 ? `${Number(totalWt.toFixed(2))} Kg` : '',
+    ].filter(Boolean).join(' · ') || '—';
 
     const html = `
       <div class="hdr" style="align-items:center;">
@@ -915,7 +1022,8 @@ export function ProductionPanel(props: {
             <div>${d.status === 'POSTED' ? 'Tax Invoice #' : 'Challan Draft #'}: <strong>${escHtml(d.number)}</strong></div>
             <div>Dispatch Date: <strong>${escHtml(d.date || '—')}</strong></div>
             <div>LR No. / Vehicle: <strong>${escHtml(lrText || '—')}</strong></div>
-            <div>Total Parcels: <strong>${escHtml(parcelsDisp)}</strong></div>
+            <div>Total Roll / Bag / Box: <strong>${escHtml(packTot.breakdown || parcelsDisp)}</strong></div>
+            ${packTot.totalCount > 0 && parcelsDisp !== '—' && String(packTot.totalCount) !== parcelsRaw.replace(/\D+/g, '') ? `<div>Outer / Bundled Parcels: <strong>${escHtml(parcelsDisp)}</strong></div>` : ''}
             <div>Total Net Weight: <strong>${totalWt > 0 ? `${Number(totalWt.toFixed(2))} Kg` : '—'}</strong></div>
           </div>
         </div>
@@ -923,20 +1031,21 @@ export function ProductionPanel(props: {
       <table>
         <thead>
           <tr>
-            <th style="width:36px;text-align:center">#</th>
-            <th>Item Description, Lot / Rack &amp; Sticker Details</th>
-            <th style="width:90px;text-align:center">HSN/SAC</th>
-            <th class="num" style="width:120px">Quantity</th>
-            <th class="num" style="width:90px">Weight (Kg)</th>
+            <th style="width:32px;text-align:center">#</th>
+            <th>Item Description, Lot / Rack &amp; Sticker Nos</th>
+            <th style="width:76px;text-align:center">HSN/SAC</th>
+            <th class="num" style="width:98px">Quantity</th>
+            <th class="num" style="width:74px">Weight</th>
+            <th style="width:128px">Roll / Bag / Box</th>
           </tr>
         </thead>
         <tbody>
           ${rowsHtml}
         </tbody>
       </table>
-      <div class="total-box">
+      <div class="total-box" style="font-size:12.5px;gap:10px;flex-wrap:wrap;">
         <span>Total Packages &amp; Net Weight</span>
-        <span>${escHtml([parcelsDisp !== '—' ? parcelsDisp : '', totalWt > 0 ? `${Number(totalWt.toFixed(2))} Kg` : ''].filter(Boolean).join(' · ') || '—')}</span>
+        <span>${escHtml(totalPkgLine)}</span>
       </div>
       ${d.metadata?.dispatch_notes ? `<div class="remarks" style="margin-top:12px"><strong>Dispatch Notes:</strong> ${escHtml(d.metadata.dispatch_notes)}</div>` : ''}
       ${d.narration ? `<div class="remarks" style="margin-top:8px"><strong>Ref:</strong> ${escHtml(cleanDispatchNarr(d.narration))}</div>` : ''}
@@ -1147,6 +1256,15 @@ export function ProductionPanel(props: {
           </p>
         </div>
         <div style={{ display: 'flex', gap: '10px', flexWrap: 'wrap' }}>
+          <button
+            type="button"
+            onClick={() => setShowBarcodeModal(true)}
+            className="button secondary"
+            style={{ background: '#fff' }}
+            title="Scan Lot Sticker Barcode / QR"
+          >
+            <QrCode size={15} /> Scan Barcode
+          </button>
           <button
             type="button"
             onClick={() => void fetchData()}
@@ -1558,10 +1676,27 @@ export function ProductionPanel(props: {
                           ) : (
                             <div style={{ fontWeight: 700, color: isPosted ? '#15803d' : '#0f172a' }}>{d.number}</div>
                           )}
+                          {d.cost_centre && (
+                            <span style={{ display: 'inline-block', marginTop: '2px', fontSize: '9.5px', fontWeight: 800, padding: '1px 5px', borderRadius: '4px', background: d.cost_centre === 'FACTORY' ? '#dcfce7' : '#e0f2fe', color: d.cost_centre === 'FACTORY' ? '#166534' : '#0369a1' }}>
+                              {d.cost_centre}
+                            </span>
+                          )}
                         </td>
                         <td>{d.date}</td>
                         <td>{d._partyName || '—'}</td>
-                        <td style={{ maxWidth: '240px', fontSize: '12.5px' }}>{itemsText}</td>
+                        <td style={{ maxWidth: '280px', fontSize: '12.5px' }}>
+                          <div>{itemsText}</div>
+                          {lineItems.length > 0 && (() => {
+                            const tags = lineItems
+                              .map((it: any) => getLotRackSummaryForItem(d, Number(it.item_id || 0)))
+                              .filter(Boolean);
+                            return tags.length > 0 ? (
+                              <div style={{ marginTop: '3px', fontSize: '10.8px', color: '#0369a1', fontWeight: 700 }}>
+                                {tags.join(' · ')}
+                              </div>
+                            ) : null;
+                          })()}
+                        </td>
                         {!isFactoryStaffOnly && (
                           <td>{showRowMoney ? `₹${Number(d.gross || 0).toLocaleString('en-IN', { minimumFractionDigits: 2 })}` : '—'}</td>
                         )}
@@ -1627,7 +1762,7 @@ export function ProductionPanel(props: {
           )}
         </div>
       ) : (
-
+        <>
         <div style={{ background: '#fff', borderRadius: '12px', border: '1px solid #e2e8f0', overflowX: 'auto' }}>
           <table>
             <thead>
@@ -1668,6 +1803,8 @@ export function ProductionPanel(props: {
             </tbody>
           </table>
         </div>
+        <JobWorkMaterialPanel company={props.company} onMessage={props.onMessage} />
+        </>
       )}
 
       {/* CENTERED BOM RECIPE SHEET MODAL (Matching TallyBIZ Screenshot 2) */}
@@ -2407,10 +2544,11 @@ export function ProductionPanel(props: {
                   <thead>
                     <tr>
                       <th>#</th>
-                      <th>Item Description &amp; Lot / Rack Selection</th>
+                      <th>Item Description &amp; Lot / Rack / Sticker</th>
                       <th>HSN/SAC</th>
                       <th style={{ textAlign: 'right' }}>Qty</th>
                       <th style={{ textAlign: 'right' }}>Weight</th>
+                      <th>Roll / Bag / Box</th>
                       {showMoney && <th style={{ textAlign: 'right' }}>Rate</th>}
                       {showMoney && <th style={{ textAlign: 'right' }}>Amount</th>}
                     </tr>
@@ -2425,31 +2563,51 @@ export function ProductionPanel(props: {
                       const dispHsn = fullHsn !== '-' && fullHsn.length > hsnDigits ? fullHsn.slice(0, hsnDigits) : fullHsn;
                       const wt = getDispatchLineWeightKg(li);
                       const lotRackReadonly = getLotRackSummaryForItem(d, itemIdNum);
+                      const pkInfo = getDispatchLinePackInfo(d, li, idx);
                       const availLots = lots.filter((lt) => lt.item_id === itemIdNum && Number(lt.available_quantity) > 0);
                       const allocForItem = availLots.reduce((s, lt) => s + Number(dispatchLotsDraft[lt.id] || 0), 0);
                       const reqQty = Number(li.quantity || 0);
+                      const lpDraft = dispatchLinePacks[idx] || { pkgs_text: '', piece_nos: '' };
                       return (
                         <tr key={idx}>
                           <td>{idx + 1}</td>
                           <td>
                             <strong>{li.item_name || li.name || 'Item'}</strong>
                             {(li.sku || itObj?.sku) && <span className="muted" style={{ fontSize: '11.5px', marginLeft: '6px' }}>({li.sku || itObj?.sku})</span>}
-                            {(li.pkgs_text || li.piece_nos) && (
-                              <div style={{ fontSize: '11.5px', color: '#0369a1' }}>
-                                {[li.pkgs_text ? `Pkgs: ${li.pkgs_text}` : '', li.piece_nos ? `Pcs: ${li.piece_nos}` : ''].filter(Boolean).join(' · ')}
-                              </div>
-                            )}
                             {!isDraft || !canSubmitDispatch ? (
-                              lotRackReadonly && (
-                                <div style={{ fontSize: '11.5px', color: '#0369a1', fontWeight: 700, marginTop: '3px' }}>
-                                  Lot / Rack: {lotRackReadonly}
-                                </div>
-                              )
+                              <>
+                                {lotRackReadonly && (
+                                  <div style={{ fontSize: '11.5px', color: '#0369a1', fontWeight: 700, marginTop: '3px' }}>
+                                    Lot / Rack: {lotRackReadonly}
+                                  </div>
+                                )}
+                                {pkInfo.stickerText && (
+                                  <div style={{ fontSize: '11.5px', color: '#0f172a', fontWeight: 700, marginTop: '2px' }}>
+                                    Sticker Nos: {pkInfo.stickerText}
+                                  </div>
+                                )}
+                              </>
                             ) : (
                               <div style={{ marginTop: '6px', padding: '7px 9px', background: '#f8fafc', border: '1px solid #cbd5e1', borderRadius: '8px' }}>
                                 <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '11px', fontWeight: 700, marginBottom: '5px', color: Math.abs(allocForItem - reqQty) < 0.002 ? '#15803d' : '#b45309' }}>
                                   <span>Select Lot / Rack / Sticker Piece:</span>
                                   <span>Allocated: {Number(allocForItem.toFixed(3))} / {reqQty} {li.unit || itObj?.unit || ''}</span>
+                                </div>
+                                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '6px', marginBottom: '6px' }}>
+                                  <input
+                                    type="text"
+                                    placeholder={`Packs override (auto: ${pkInfo.count || 0} ${pkInfo.packType})`}
+                                    value={lpDraft.pkgs_text}
+                                    onChange={(e) => setDispatchLinePacks((prev) => ({ ...prev, [idx]: { ...lpDraft, pkgs_text: e.target.value } }))}
+                                    style={{ minHeight: '28px', padding: '3px 6px', fontSize: '11.5px' }}
+                                  />
+                                  <input
+                                    type="text"
+                                    placeholder="Sticker # (e.g. /1, /2 or 11-26)"
+                                    value={lpDraft.piece_nos}
+                                    onChange={(e) => setDispatchLinePacks((prev) => ({ ...prev, [idx]: { ...lpDraft, piece_nos: e.target.value } }))}
+                                    style={{ minHeight: '28px', padding: '3px 6px', fontSize: '11.5px' }}
+                                  />
                                 </div>
                                 {availLots.length === 0 ? (
                                   <div style={{ fontSize: '11.5px', color: '#b91c1c' }}>No available stock lots for this item.</div>
@@ -2534,6 +2692,10 @@ export function ProductionPanel(props: {
                             <strong>{reqQty.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</strong> {li.unit || itObj?.unit || ''}
                           </td>
                           <td style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>{wt > 0 ? `${Number(wt.toFixed(2))} Kg` : '—'}</td>
+                          <td style={{ fontSize: '12px', whiteSpace: 'nowrap' }}>
+                            <strong>{pkInfo.count > 0 ? `${pkInfo.count} ${pkInfo.packType}` : '—'}</strong>
+                            {pkInfo.summary && <div className="muted" style={{ fontSize: '10.5px', whiteSpace: 'normal', maxWidth: '140px' }}>{pkInfo.summary}</div>}
+                          </td>
                           {showMoney && (
                             <>
                               <td style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>{symbol}{Number(li.unit_price || 0).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</td>
@@ -2543,22 +2705,32 @@ export function ProductionPanel(props: {
                         </tr>
                       );
                     }) : (
-                      <tr><td colSpan={showMoney ? 7 : 5} style={{ textAlign: 'center', color: '#64748b' }}>No line items stored on this challan.</td></tr>
+                      <tr><td colSpan={showMoney ? 8 : 6} style={{ textAlign: 'center', color: '#64748b' }}>No line items stored on this challan.</td></tr>
                     )}
                   </tbody>
                 </table>
               </div>
 
-              {showMoney ? (
+              <div style={{ display: 'flex', justifyContent: 'space-between', flexWrap: 'wrap', gap: '10px', padding: '10px 14px', background: '#f0f9ff', border: '1px solid #bae6fd', borderRadius: '10px', marginBottom: '12px', fontSize: '12.5px', color: '#0369a1', fontWeight: 700 }}>
+                <span>Total Roll / Bag / Box: <strong>{getDispatchTotalPackSummary(d).breakdown || '—'}</strong></span>
+                <span>Weight: <strong>{totalWt > 0 ? `${Number(totalWt.toFixed(2))} Kg` : '—'}</strong></span>
+                <span>Outer / Manual Parcels: <strong>{parcelsDisp}</strong></span>
+                {isDraft && canSubmitDispatch && getDispatchTotalPackSummary(d).totalCount > 0 && (
+                  <button
+                    type="button"
+                    className="button secondary small-button"
+                    style={{ padding: '2px 8px', fontSize: '11px' }}
+                    onClick={() => setDispatchParcels({ ...dispatchParcels, [d.id]: String(getDispatchTotalPackSummary(d).totalCount) })}
+                  >
+                    Use Auto ({getDispatchTotalPackSummary(d).totalCount})
+                  </button>
+                )}
+              </div>
+              {showMoney && (
                 <div style={{ display: 'flex', justifyContent: 'space-between', flexWrap: 'wrap', gap: '12px', padding: '12px 14px', background: '#f8fafc', border: '1px solid #cbd5e1', borderRadius: '10px', marginBottom: '12px', fontSize: '13.5px' }}>
                   <span>Taxable Value: <strong>{fmt.format(Number(d.base || 0))}</strong></span>
                   <span>GST Tax: <strong>{fmt.format(Number(d.tax || 0))}</strong></span>
                   <span style={{ color: '#0369a1' }}>Total Value: <strong style={{ fontSize: '15px' }}>{fmt.format(Number(d.gross || 0))}</strong></span>
-                </div>
-              ) : (
-                <div style={{ display: 'flex', justifyContent: 'space-between', flexWrap: 'wrap', gap: '12px', padding: '10px 14px', background: '#f0f9ff', border: '1px solid #bae6fd', borderRadius: '10px', marginBottom: '12px', fontSize: '13px', color: '#0369a1', fontWeight: 700 }}>
-                  <span>Factory Gate Pass Mode (Selling prices hidden)</span>
-                  <span>{[parcelsDisp !== '—' ? parcelsDisp : '', totalWt > 0 ? `${Number(totalWt.toFixed(2))} Kg` : ''].filter(Boolean).join(' · ') || '—'}</span>
                 </div>
               )}
 
@@ -2582,6 +2754,45 @@ export function ProductionPanel(props: {
                 <button type="button" className="button secondary" onClick={() => printDispatchChallan(d)}>
                   <Printer size={14} /> Print Dispatch Gate Pass (No Rates)
                 </button>
+                <button
+                  type="button"
+                  className="button secondary"
+                  title="Send Dispatch LR / Vehicle update on WhatsApp (₹0 Free)"
+                  onClick={() => {
+                    const tpl = buildDispatchAlertMsg('gu', {
+                      companyName: props.company.name,
+                      partyName: d._partyName || 'Customer',
+                      refNo: srcPi ? `${srcPi} / ${d.number}` : d.number,
+                      date: d.date || '',
+                      lrRef: lrText,
+                      parcels: parcelsDisp !== '—' ? parcelsDisp : '',
+                      weightKg: totalWt > 0 ? `${Number(totalWt.toFixed(2))} Kg` : '',
+                    });
+                    window.open(buildWhatsAppUrl(pObj?.phone, tpl.body), '_blank', 'noopener,noreferrer');
+                  }}
+                >
+                  <MessageCircle size={14} color="#16a34a" /> WA LR
+                </button>
+                <button
+                  type="button"
+                  className="button secondary"
+                  disabled={!pObj?.email}
+                  title={pObj?.email ? `Email Dispatch LR to ${pObj.email}` : 'Customer email not set'}
+                  onClick={() => {
+                    const tpl = buildDispatchAlertMsg('gu', {
+                      companyName: props.company.name,
+                      partyName: d._partyName || 'Customer',
+                      refNo: srcPi ? `${srcPi} / ${d.number}` : d.number,
+                      date: d.date || '',
+                      lrRef: lrText,
+                      parcels: parcelsDisp !== '—' ? parcelsDisp : '',
+                      weightKg: totalWt > 0 ? `${Number(totalWt.toFixed(2))} Kg` : '',
+                    });
+                    window.open(buildMailtoUrl(pObj?.email, tpl.subject, tpl.body), '_self');
+                  }}
+                >
+                  <Mail size={14} /> Email LR
+                </button>
                 <button type="button" className="button secondary" onClick={() => exportSingleDispatchCsv(d)}>
                   <Download size={14} /> Download CSV
                 </button>
@@ -2600,6 +2811,15 @@ export function ProductionPanel(props: {
           lots={lots}
           initialLot={stickerLot}
           onClose={() => setStickerLot(null)}
+        />
+      )}
+      {showBarcodeModal && (
+        <BarcodeLookupModal
+          company={props.company}
+          lots={lots}
+          items={items}
+          onClose={() => setShowBarcodeModal(false)}
+          onPrintSticker={(lot) => setStickerLot(lot)}
         />
       )}
     </section>

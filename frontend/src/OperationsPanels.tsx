@@ -1,7 +1,9 @@
 import { useEffect, useState } from 'react';
 import type { FormEvent } from 'react';
-import { ArrowLeftRight, Code2, Edit2, Eye, EyeOff, KeyRound, Layers, Lock, Plus, Printer, Search, ShieldCheck, X } from 'lucide-react';
+import { ArrowLeftRight, Code2, Edit2, Eye, EyeOff, KeyRound, Layers, Lock, Plus, Printer, QrCode, Search, ShieldCheck, X } from 'lucide-react';
 import { request } from './api';
+import { BarcodeLookupModal } from './BarcodeLookupModal';
+import { AgingReportPanel } from './AgingReportPanel';
 import {
   LedgerStatementPrint, PayslipPrint, ReturnNotePrint, SalesInvoicePrint,
 } from './PrintSuite';
@@ -940,24 +942,85 @@ export function InventoryPanel(props: PanelProps & { module: 'stock' | 'stock_le
   const [statementMonth, setStatementMonth] = useState(() => new Date().toISOString().slice(0, 7));
   const [statementMovements, setStatementMovements] = useState<Record<string, string>[]>([]);
   const [statementLoading, setStatementLoading] = useState(false);
+  const [statementSaving, setStatementSaving] = useState(false);
   const [statementError, setStatementError] = useState('');
+  const [statementServerRows, setStatementServerRows] = useState<Array<{
+    item_id: number; sku: string; name: string; category: string; unit: string;
+    opening: string; inward: string; outward: string; closing: string;
+    physical_count: string; variance: string; notes: string; counted_by: string; updated_at: string;
+  }>>([]);
   const [physicalCounts, setPhysicalCounts] = useState<Record<number, string>>({});
+  const [physicalNotes, setPhysicalNotes] = useState<Record<number, string>>({});
 
-  async function openMonthlyStatement() {
+  async function openMonthlyStatement(targetMonth?: string) {
+    const m = targetMonth || statementMonth;
     setShowMonthlyStatement(true);
     setStatementError('');
     setStatementLoading(true);
     try {
-      const rows = await request<Record<string, string>[]>(`/companies/${props.company.id}/stock-movements/`);
-      setStatementMovements(rows);
+      const [mvRows, savedRes] = await Promise.all([
+        request<Record<string, string>[]>(`/companies/${props.company.id}/stock-movements/`).catch(() => []),
+        request<{ month: string; rows: typeof statementServerRows }>(`/companies/${props.company.id}/monthly-stock-counts/?month=${encodeURIComponent(m)}`),
+      ]);
+      setStatementMovements(mvRows || []);
+      const sRows = savedRes?.rows || [];
+      setStatementServerRows(sRows);
+      const nextPhys: Record<number, string> = {};
+      const nextNotes: Record<number, string> = {};
+      sRows.forEach((r) => {
+        if (r.physical_count !== '') nextPhys[r.item_id] = String(Number(r.physical_count));
+        if (r.notes) nextNotes[r.item_id] = r.notes;
+      });
+      setPhysicalCounts(nextPhys);
+      setPhysicalNotes(nextNotes);
     } catch (reason: unknown) {
-      setStatementError(reason instanceof Error ? reason.message : 'Could not load stock movements.');
+      setStatementError(reason instanceof Error ? reason.message : 'Could not load monthly stock audit.');
     } finally {
       setStatementLoading(false);
     }
   }
 
+  async function saveMonthlyCounts() {
+    setStatementSaving(true);
+    setStatementError('');
+    try {
+      const counts = items
+        .filter((it) => it.category !== 'UTILITY')
+        .map((it) => ({
+          item_id: it.id,
+          physical_count: physicalCounts[it.id] ?? '',
+          notes: physicalNotes[it.id] ?? '',
+        }));
+      const res = await request<{ month: string; saved: number }>(
+        `/companies/${props.company.id}/monthly-stock-counts/`,
+        { method: 'POST', body: JSON.stringify({ month: statementMonth, counts }) },
+      );
+      props.onMessage(`Saved ${res.saved} physical stock count(s) for ${res.month} in database.`);
+      await openMonthlyStatement(statementMonth);
+    } catch (reason: unknown) {
+      setStatementError(reason instanceof Error ? reason.message : 'Could not save physical stock counts.');
+    } finally {
+      setStatementSaving(false);
+    }
+  }
+
   function buildMonthlyRows() {
+    if (statementServerRows.length > 0) {
+      return statementServerRows.map((r) => {
+        const item = items.find((i) => i.id === r.item_id) || ({
+          id: r.item_id, sku: r.sku, name: r.name, category: r.category, unit: r.unit, batch_specs: '',
+        } as Item);
+        const isUtility = r.category === 'UTILITY';
+        const opening = Number(r.opening || 0);
+        const inward = Number(r.inward || 0);
+        const outward = Number(r.outward || 0);
+        const closing = Number(r.closing || 0);
+        const physStr = physicalCounts[r.item_id] ?? '';
+        const physNum = physStr !== '' ? Number(physStr) : null;
+        const variance = physNum !== null && !Number.isNaN(physNum) ? physNum - closing : null;
+        return { item, isUtility, opening, inward, outward, closing, physStr, variance, countedBy: r.counted_by };
+      });
+    }
     return items.map((item) => {
       const isUtility = item.category === 'UTILITY';
       let opening = 0;
@@ -981,7 +1044,7 @@ export function InventoryPanel(props: PanelProps & { module: 'stock' | 'stock_le
       const physStr = physicalCounts[item.id] ?? '';
       const physNum = physStr !== '' ? Number(physStr) : null;
       const variance = physNum !== null && !Number.isNaN(physNum) ? physNum - closing : null;
-      return { item, isUtility, opening, inward, outward, closing, physStr, variance };
+      return { item, isUtility, opening, inward, outward, closing, physStr, variance, countedBy: '' };
     });
   }
 
@@ -1096,6 +1159,7 @@ export function InventoryPanel(props: PanelProps & { module: 'stock' | 'stock_le
     default_stickers_per_page: 6,
   };
   const [stickerModalLot, setStickerModalLot] = useState<Lot | null | 'OPEN'>(null);
+  const [showBarcodeModal, setShowBarcodeModal] = useState(false);
   const [piecesModalLot, setPiecesModalLot] = useState<Lot | null>(null);
   const [lotPieces, setLotPieces] = useState<LotPieceRecord[]>([]);
   const [piecesLoading, setPiecesLoading] = useState(false);
@@ -1400,6 +1464,14 @@ export function InventoryPanel(props: PanelProps & { module: 'stock' | 'stock_le
               <Printer size={15} /> A4 Stickers
             </button>
           )}
+          <button
+            type="button"
+            className="button secondary"
+            title="Scan Lot Sticker Barcode / QR or search by SKU"
+            onClick={() => setShowBarcodeModal(true)}
+          >
+            <QrCode size={15} /> Scan Barcode
+          </button>
           {props.costCentres.length > 1 && (
             <button
               type="button"
@@ -1532,7 +1604,7 @@ export function InventoryPanel(props: PanelProps & { module: 'stock' | 'stock_le
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '10px', flexWrap: 'wrap', gap: '8px' }}>
         <h4 style={{ margin: 0 }}>Stock Items Master ({filteredItemsList.length})</h4>
         <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
-          <button type="button" className="button secondary small-button" onClick={openMonthlyStatement}>
+          <button type="button" className="button secondary small-button" onClick={() => void openMonthlyStatement()}>
             Monthly Stock Statement (Print / CSV)
           </button>
           <div className="audit-search-wrap" style={{ minWidth: '260px' }}>
@@ -1662,12 +1734,15 @@ export function InventoryPanel(props: PanelProps & { module: 'stock' | 'stock_le
                 <input
                   type="month"
                   value={statementMonth}
-                  onChange={(e) => setStatementMonth(e.target.value)}
+                  onChange={(e) => { setStatementMonth(e.target.value); void openMonthlyStatement(e.target.value); }}
                   style={{ width: 'auto' }}
                 />
               </label>
               <div className="button-row" style={{ margin: 0 }}>
-                <button type="button" className="button secondary small-button" onClick={() => void openMonthlyStatement()} disabled={statementLoading}>
+                <button type="button" className="button primary small-button" onClick={() => void saveMonthlyCounts()} disabled={statementLoading || statementSaving}>
+                  {statementSaving ? 'Saving…' : 'Save Physical Counts (DB)'}
+                </button>
+                <button type="button" className="button secondary small-button" onClick={() => void openMonthlyStatement(statementMonth)} disabled={statementLoading}>
                   {statementLoading ? 'Loading…' : 'Refresh'}
                 </button>
                 <button type="button" className="button secondary small-button" onClick={downloadMonthlyCsv} disabled={statementLoading}>
@@ -1730,7 +1805,7 @@ export function InventoryPanel(props: PanelProps & { module: 'stock' | 'stock_le
             </div>
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: '12px', flexShrink: 0, gap: '12px' }}>
               <small style={{ color: '#475569' }}>
-                Loaded <strong>{statementMovements.length}</strong> stock movements · Month <strong>{statementMonth}</strong>
+                Saved permanently in PostgreSQL &amp; included in Backup/Restore · Month <strong>{statementMonth}</strong>
               </small>
               <button type="button" className="button secondary" onClick={() => setShowMonthlyStatement(false)}>Close</button>
             </div>
@@ -2208,6 +2283,17 @@ export function InventoryPanel(props: PanelProps & { module: 'stock' | 'stock_le
         lots={lots}
         initialLot={stickerModalLot === 'OPEN' ? null : stickerModalLot}
         onClose={() => setStickerModalLot(null)}
+      />
+    )}
+
+    {showBarcodeModal && (
+      <BarcodeLookupModal
+        company={props.company}
+        lots={lots}
+        items={items}
+        onClose={() => setShowBarcodeModal(false)}
+        onPrintSticker={(lot) => setStickerModalLot(lot)}
+        onEditLot={(lot) => openEditLotModal(lot)}
       />
     )}
 
@@ -2742,6 +2828,8 @@ export function ReportPanel({ company, costCentre, module }: { company: CompanyD
             </table>
           </div>
         )}
+
+        <AgingReportPanel company={company} />
 
         <h4>Trial Balance</h4>{tbRows.length === 0 ? <PanelEmpty text="No posted ledger entries." /> : <div className="table-scroll"><table><thead><tr><th>Code</th><th>Account</th><th>Type</th><th>Debit</th><th>Credit</th><th>Balance</th></tr></thead><tbody>
           {tbRows.map((row) => <tr key={row.code}><td className="mono">{row.code}</td><td>{row.account}</td><td><span className="status neutral">{row.type}</span></td><td>{fmt.format(Number(row.debit))}</td><td>{fmt.format(Number(row.credit))}</td><td style={{ fontWeight: 600 }}>{fmt.format(Number(row.balance))}</td></tr>)}
@@ -4273,6 +4361,8 @@ export function CompanyFeaturesPanel({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [featuresForm, setFeaturesForm] = useState<CompanyFeatures>(() => ({
+    business_preset: company.features?.business_preset ?? 'custom',
+    crm_enabled: company.features?.crm_enabled ?? true,
     packing_details: company.features?.packing_details ?? true,
     qc_and_month_color: company.features?.qc_and_month_color ?? true,
     sub_lot_pieces: company.features?.sub_lot_pieces ?? false,
@@ -4281,6 +4371,8 @@ export function CompanyFeaturesPanel({
   }));
   useEffect(() => {
     setFeaturesForm({
+      business_preset: company.features?.business_preset ?? 'custom',
+      crm_enabled: company.features?.crm_enabled ?? true,
       packing_details: company.features?.packing_details ?? true,
       qc_and_month_color: company.features?.qc_and_month_color ?? true,
       sub_lot_pieces: company.features?.sub_lot_pieces ?? false,
@@ -4288,6 +4380,38 @@ export function CompanyFeaturesPanel({
       default_stickers_per_page: (company.features?.default_stickers_per_page ?? 6) as StickersPerPage,
     });
   }, [company.id, company.features]);
+  const PRESETS: { id: NonNullable<CompanyFeatures['business_preset']>; label: string; desc: string; apply: Partial<CompanyFeatures> }[] = [
+    {
+      id: 'trading',
+      label: 'Trading / Wholesale',
+      desc: 'Selling, Buying, CRM, Simple Stock & GST (hides Production/BOM clutter)',
+      apply: { business_preset: 'trading', crm_enabled: true, packing_details: true, qc_and_month_color: false, sub_lot_pieces: false, a4_stickers: false },
+    },
+    {
+      id: 'manufacturing',
+      label: 'Manufacturing / Factory',
+      desc: 'Full BOM, RM/WIP/FG, QC, Rack, Stickers, Pieces & Dispatch Gate Pass',
+      apply: { business_preset: 'manufacturing', crm_enabled: true, packing_details: true, qc_and_month_color: true, sub_lot_pieces: true, a4_stickers: true },
+    },
+    {
+      id: 'jobwork',
+      label: 'Job Work / Fab / Assembly',
+      desc: 'SAC 9988, Fabrication, Assembly, Packing, Stickers & Pieces',
+      apply: { business_preset: 'jobwork', crm_enabled: true, packing_details: true, qc_and_month_color: true, sub_lot_pieces: true, a4_stickers: true },
+    },
+    {
+      id: 'services',
+      label: 'Service / Agency',
+      desc: 'CRM, Proforma, SAC Invoices, Expenses & P&L (hides Stock & Production)',
+      apply: { business_preset: 'services', crm_enabled: true, packing_details: false, qc_and_month_color: false, sub_lot_pieces: false, a4_stickers: false },
+    },
+    {
+      id: 'custom',
+      label: 'Custom Setup',
+      desc: 'Manually pick any module or warehouse toggle below',
+      apply: { business_preset: 'custom' },
+    },
+  ];
   const saveCompanyFeatures = async (event: FormEvent) => {
     event.preventDefault();
     setBusy(true);
@@ -4295,10 +4419,10 @@ export function CompanyFeaturesPanel({
     try {
       await request(`/companies/${company.id}/`, {
         method: 'PATCH',
-        body: JSON.stringify({ features: featuresForm }),
+        body: JSON.stringify({ features: { ...(company.features || {}), ...featuresForm } }),
       });
       if (onRefreshCompany) await onRefreshCompany();
-      onMessage('Business features & A4 sticker settings saved.');
+      onMessage('Business preset, CRM & A4 sticker settings saved.');
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : 'Could not save business features.');
     } finally {
@@ -4309,28 +4433,58 @@ export function CompanyFeaturesPanel({
     <section className="panel">
       <div className="panel-heading">
         <div>
-          <h3>Business-Wise Feature Toggles (All Business Types)</h3>
-          <p>Turn warehouse features ON for Manufacturing / Trading / Godown businesses, or OFF for Service / Simple Shops.</p>
+          <h3>Business Type Preset &amp; Feature Toggles (All Business Types)</h3>
+          <p>Pick a 1-click preset for your business type, or toggle individual CRM &amp; warehouse features below.</p>
         </div>
         <span className="draft-badge">OPTIONAL</span>
       </div>
       {error && <div className="error-box">{error}</div>}
-      <form onSubmit={(e) => void saveCompanyFeatures(e)} style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
+      <form onSubmit={(e) => void saveCompanyFeatures(e)} style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
+        <div>
+          <div style={{ fontSize: '12px', fontWeight: 700, color: '#334155', marginBottom: '6px' }}>
+            1-Click Business Type Preset
+          </div>
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(195px, 1fr))', gap: '8px' }}>
+            {PRESETS.map((p) => {
+              const active = (featuresForm.business_preset || 'custom') === p.id;
+              return (
+                <button
+                  key={p.id}
+                  type="button"
+                  disabled={!canConfigure}
+                  onClick={() => setFeaturesForm((prev) => ({ ...prev, ...p.apply }))}
+                  style={{
+                    textAlign: 'left', padding: '10px 12px', borderRadius: '9px', cursor: canConfigure ? 'pointer' : 'default',
+                    border: active ? '2px solid #0284c7' : '1px solid #cbd5e1',
+                    background: active ? '#f0f9ff' : '#fff',
+                  }}
+                >
+                  <div style={{ fontWeight: 800, fontSize: '12.5px', color: active ? '#0369a1' : '#0f172a' }}>{p.label}</div>
+                  <div style={{ fontSize: '11px', color: '#475569', marginTop: '3px', lineHeight: 1.35 }}>{p.desc}</div>
+                </button>
+              );
+            })}
+          </div>
+        </div>
         <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(240px, 1fr))', gap: '10px' }}>
           <label style={{ display: 'flex', alignItems: 'center', gap: '8px', padding: '12px', border: '1px solid #cbd5e1', borderRadius: '8px', cursor: 'pointer', background: '#f8fafc' }}>
-            <input type="checkbox" disabled={!canConfigure} checked={featuresForm.packing_details} onChange={(e) => setFeaturesForm({ ...featuresForm, packing_details: e.target.checked })} />
+            <input type="checkbox" disabled={!canConfigure} checked={featuresForm.crm_enabled ?? true} onChange={(e) => setFeaturesForm({ ...featuresForm, crm_enabled: e.target.checked, business_preset: 'custom' })} />
+            <span><strong>CRM (Leads, Follow-ups, WA &amp; Email)</strong><br /><small className="muted">IndiaMART, TradeIndia, Justdial &amp; custom sources</small></span>
+          </label>
+          <label style={{ display: 'flex', alignItems: 'center', gap: '8px', padding: '12px', border: '1px solid #cbd5e1', borderRadius: '8px', cursor: 'pointer', background: '#f8fafc' }}>
+            <input type="checkbox" disabled={!canConfigure} checked={featuresForm.packing_details} onChange={(e) => setFeaturesForm({ ...featuresForm, packing_details: e.target.checked, business_preset: 'custom' })} />
             <span><strong>Packing &amp; Rack Details</strong><br /><small className="muted">Pack Type, Qty/Pack, Packs, Loose, Rack/Bin</small></span>
           </label>
           <label style={{ display: 'flex', alignItems: 'center', gap: '8px', padding: '12px', border: '1px solid #cbd5e1', borderRadius: '8px', cursor: 'pointer', background: '#f8fafc' }}>
-            <input type="checkbox" disabled={!canConfigure} checked={featuresForm.qc_and_month_color} onChange={(e) => setFeaturesForm({ ...featuresForm, qc_and_month_color: e.target.checked })} />
+            <input type="checkbox" disabled={!canConfigure} checked={featuresForm.qc_and_month_color} onChange={(e) => setFeaturesForm({ ...featuresForm, qc_and_month_color: e.target.checked, business_preset: 'custom' })} />
             <span><strong>QC Status &amp; Month Color Tag</strong><br /><small className="muted">Jan–Dec FIFO color swatch &amp; QC OK/Hold</small></span>
           </label>
           <label style={{ display: 'flex', alignItems: 'center', gap: '8px', padding: '12px', border: '1px solid #cbd5e1', borderRadius: '8px', cursor: 'pointer', background: '#f8fafc' }}>
-            <input type="checkbox" disabled={!canConfigure} checked={featuresForm.sub_lot_pieces} onChange={(e) => setFeaturesForm({ ...featuresForm, sub_lot_pieces: e.target.checked })} />
+            <input type="checkbox" disabled={!canConfigure} checked={featuresForm.sub_lot_pieces} onChange={(e) => setFeaturesForm({ ...featuresForm, sub_lot_pieces: e.target.checked, business_preset: 'custom' })} />
             <span><strong>Sub-Lot Piece Tracking (/1, /2, /3)</strong><br /><small className="muted">Individual roll/box tracking &amp; dispatch picker</small></span>
           </label>
           <label style={{ display: 'flex', alignItems: 'center', gap: '8px', padding: '12px', border: '1px solid #cbd5e1', borderRadius: '8px', cursor: 'pointer', background: '#f8fafc' }}>
-            <input type="checkbox" disabled={!canConfigure} checked={featuresForm.a4_stickers} onChange={(e) => setFeaturesForm({ ...featuresForm, a4_stickers: e.target.checked })} />
+            <input type="checkbox" disabled={!canConfigure} checked={featuresForm.a4_stickers} onChange={(e) => setFeaturesForm({ ...featuresForm, a4_stickers: e.target.checked, business_preset: 'custom' })} />
             <span><strong>A4 Sticker Printing (6–18 / page)</strong><br /><small className="muted">Barcode, packing bar &amp; dotted cut lines</small></span>
           </label>
         </div>

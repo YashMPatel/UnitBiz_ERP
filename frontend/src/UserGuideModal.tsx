@@ -45,10 +45,11 @@ const GUIDES: Record<GuideLang, GuideContent> = {
         ],
       },
       {
-        heading: '2. Complete Map of All 17 Modules',
+        heading: '2. Complete Map of All 18 Modules',
         table: {
           headers: ['#', 'Module', 'Primary Users', 'Prefix / Output', 'Purpose'],
           rows: [
+            ['00', 'CRM (Leads, Follow-ups, WA & Email)', 'Sales / Manager / Admin', 'LEAD-* → Customer', 'IndiaMART, TradeIndia, Justdial & custom sources, activity log, ₹0 WhatsApp & Email templates.'],
             ['01', 'Approvals & Query Hub', 'Checker / Admin', 'TMP-* → #*', 'Review, edit drafts, reject, or approve operational drafts to post GL.'],
             ['02', 'Petty Cash, Advances & Salary', 'Staff / Accountant', 'TMP-PCR / CWD / LMP / SAL', 'Division Cash Counters (HO/Trading/Factory), Bank Contra, Advances & Payroll.'],
             ['03', 'Selling (Proforma, Dispatch, Invoice)', 'Sales / Factory / Admin', 'PI-* / TMP-INV / #INV', 'Proforma → Send to Factory → Dispatch LR → FIFO Sale Invoice + A4 Print.'],
@@ -166,6 +167,46 @@ const GUIDES: Record<GuideLang, GuideContent> = {
           'FAQ — Forgot Password? Ask your Company Admin to reset it from Users Management (always use 10+ char strong passwords).',
         ],
       },
+      {
+        heading: '9. Company Profile, Classic GST Print & Optional Warehouse Features (Latest)',
+        intro: 'Open "Capital & Bank Settings" to configure the two new tabs beside Bank Settings: "Company Profile" and "Business & Sticker Features".',
+        bullets: [
+          'Company Profile & Tick-to-Show Fields: Upload your Company Logo, Office/Factory address, Phone, Email, GSTIN, PAN, State, MSME, and CIN/LLP. Choose "Classic GST Grid (Tally Style)" (default) or "Modern". Tick only the fields you want printed on invoices (same per-Customer checkboxes in Edit Customer).',
+          'HSN Digits Selector (4 / 6 / 8): Set invoice display digits in Company Profile (4 digits mandatory ≤ ₹5 Cr, 6 digits > ₹5 Cr, 8 digits valid for all). Suggest HSN provides 8-digit Indian Customs codes.',
+          'Classic GST Invoice & Purchase Bill: Single-page A4 fit with uniform tabular-nums amount alignment (₹ aligned cleanly), Round-Off / Adj (+/- with Auto button), automatic Total Net Weight (Kg, e.g. 1 Ltr = 1 Kg via alt unit), manual Total Parcels (e.g. 125 Kg = 100 + 25 = 1 Parcel), grouped HSN/SAC Tax Summary, Copy selector (Original / Duplicate / Triplicate / All 3), and Proforma ↔ Tax Invoice toggle.',
+          'Business & Sticker Features (Optional Toggles): Enable Packing Details, QC & Monthly FIFO Color, Sub-Lot Pieces (/1, /2…), and A4 Lot Stickers (6, 8, 10, 12, 14, 15, 16, or 18 stickers/page with Code-39 SVG barcode, equal margins, and dotted cut lines).',
+          'Sales vs Purchases Chart: Monthly / Yearly comparison bar chart appears directly at the top of Selling.',
+          'Production Order Types & FG Stickers: Supports OWN, JOB_WORK (SAC 9988), FABRICATION, and ASSEMBLY orders, with direct FG Sticker printing and piece-sync warnings.',
+        ],
+      },
+      {
+        heading: '10. Factory Dispatch Workflow: PI → Pick Lots & Gate Pass → Tax Invoice',
+        table: {
+          headers: ['Stage', 'Who Acts', 'Screen / Status', 'Key Rule & Privacy'],
+          rows: [
+            ['1. Proforma', 'Sales / Admin', 'Selling → Proforma (PI) · OPEN', '0 GL & 0 stock impact. Click "Send to Factory" to create a FACTORY dispatch challan (TMP-INV-XXXX).'],
+            ['2. Dispatch Queue', 'Factory Staff / Manager', 'Production & BOM → Dispatch Queue · PENDING LR', 'Shows PI # first, then TMP-INV #. Click "Pick Lots & Dispatch" to choose exact FIFO Lot(s), Rack Location, Sticker/Piece # (/1, /2…), Total Parcels, LR/Vehicle & Notes.'],
+            ['3. Price Privacy', 'FACTORY Staff Role', 'API + UI + PDF + CSV', 'Cost/Padatar rate (unit_cost, BOM labour + overhead) remains visible to Factory. Customer Selling Prices (Rate, Disc %, GST, Total) are stripped at the backend API and hidden everywhere in Dispatch Queue for Factory Staff.'],
+            ['4. Unit Visibility', 'FACTORY + TRADING Challans', 'Cost Centre Isolation', 'Factory Staff sees ALL FACTORY and TRADING Dispatch Challans (with a unit badge) so every physical dispatch from the godown is recorded — always with selling prices hidden. In Selling, ₹0.00 WA/Email is hidden for Factory Staff ("Gate Pass Only").'],
+            ['5. Approval Gate', 'Accountant / Checker / Admin', 'Selling → Drafts (TMP-INV)', 'Backend blocks Approve ("Awaiting LR") until Factory submits dispatch (DISPATCHED). Once approved, #INV-XXXX Tax Invoice posts GL/stock and PI updates to INVOICED · #INV-XXXX.'],
+            ['6. Gate Pass & CSV', 'Factory / Admin / Driver', 'View Modal → Print / CSV', 'Single clean "Print Dispatch Gate Pass (No Rates)" with Company Logo, PI #, Lot/Rack, Sticker #, Qty, Weight Kg, Parcels, LR/Vehicle & 3 signatures — plus single-challan CSV & full Dispatch Register Export CSV.'],
+          ],
+        },
+        note: 'Duplicate protection: Once a Proforma is sent to Factory or converted, duplicate "Send to Factory" / "Convert → Tax Invoice" buttons hide automatically.',
+      },
+      {
+        heading: '11. CRM, ₹0 WhatsApp/Email, Business Presets & Barcode Scanner (Latest)',
+        bullets: [
+          'CRM Module (under "1. Sales & Purchase"): Track inquiries from IndiaMART, TradeIndia, Justdial, WhatsApp, Email, Website, Walk-in, Reference, Exhibition, Cold Call — OR add any custom source (ExportersIndia, Alibaba, Google Ads, Instagram) via "Sources" / "+ Custom".',
+          'Lead Pipeline & Follow-ups: Stages (New → Contacted → Quoted → Negotiation → Won / Lost), KPI reminders (Follow-ups Today, Overdue), Activity Timeline (Call / Visit / Quote / WA / Email / Note), 1-click "Convert → Customer", and Export CSV.',
+          '₹0 Free WhatsApp & 1-Click Email (No Subscription): Built-in English / ગુજરાતી / हिन्दी templates using official wa.me and mailto links across CRM (Lead Follow-up), Selling (Quotation / PI & Payment Due Reminder with UPI ID), and Dispatch Queue (rate-free WA LR / Email LR).',
+          '1-Click Business Type Preset (Company Settings → Business & Sticker Features): Choose Trading / Wholesale, Manufacturing / Factory, Job Work / Fab / Assembly, Service / Agency, or Custom Setup so every business sees only the modules & toggles it needs.',
+          'Barcode / QR Quick Lookup Scanner (Stock & Production): Works with USB barcode scanners, phone/laptop camera (Chrome/Edge), or manual paste. Scan LOT-XXXX/3 or FG-001 to instantly see Item, Rack, QC Status, Available Qty, FIFO Oldest Warning, highlighted piece /3, and remaining vs dispatched pieces.',
+          'Phase C — Party-Material Job Work Register (ITC-04 Style): Under Production & BOM → Job Work Orders, track customer-owned material separately from own stock & GL (Inward − FG Dispatch − Wastage − Returned = Balance Held). Over-dispatch is blocked automatically.',
+          'Phase C — DB-Saved Monthly Physical Stock Count & Variance: In Stock Items & Master → Monthly Stock Statement, click "Save Physical Counts (DB)" to persist counts & variances in PostgreSQL (safe across reloads, PCs & backups!).',
+          'Phase C — Receivables / Payables Aging (0–30 / 31–60 / 61–90 / 90+ Days): Under Reports, expand any party to inspect overdue invoices and send 1-click ₹0 WhatsApp / Email Payment Reminders (EN / GU / HI + UPI ID).',
+        ],
+      },
     ],
     footerNote: 'UnitBiz ERP · Comprehensive Generic Training Manual · Replace all <placeholder> values with your own data.',
   },
@@ -191,10 +232,11 @@ const GUIDES: Record<GuideLang, GuideContent> = {
         ],
       },
       {
-        heading: '2. બધા 17 મોડ્યુલનો નકશો (Quick Directory)',
+        heading: '2. બધા 18 મોડ્યુલનો નકશો (Quick Directory)',
         table: {
           headers: ['#', 'મોડ્યુલ', 'કોણ વાપરે?', 'નંબર / પ્રીફિક્સ', 'મુખ્ય કામ'],
           rows: [
+            ['00', 'CRM (Leads, Follow-ups, WA & Email)', 'Sales / Manager / Admin', 'LEAD-* → Customer', 'IndiaMART, TradeIndia, Justdial & custom sources, ₹0 WhatsApp/Email અને 1-click Convert.'],
             ['01', 'Approvals & Query Hub', 'Checker / Admin', 'TMP-* → #*', 'બધા ડ્રાફ્ટ તપાસવા, એડિટ, રિજેક્ટ અથવા Approve કરવા.'],
             ['02', 'Petty Cash, Advances & Salary', 'Staff / Accountant', 'PCR / CWD / LMP / SAL', 'HO/Trading/Factory Cash Counter, Bank Contra, ઉપાડ અને પગાર.'],
             ['03', 'Selling (Proforma → Invoice)', 'Sales / Factory', 'PI-* / TMP-INV / #INV', 'Proforma → Factory Dispatch LR → FIFO Sale Invoice + A4 Print.'],
@@ -294,6 +336,46 @@ const GUIDES: Record<GuideLang, GuideContent> = {
           'FAQ — POSTED વાઉચર Delete કેમ નથી થતો? ઓડિટ સુરક્ષા માટે — બદલવા માટે Credit/Debit Note બનાવો.',
         ],
       },
+      {
+        heading: '9. Company Profile, Classic GST બિલ અને Warehouse / Sticker ફીચર્સ (નવું)',
+        intro: '"Capital & Bank Settings" માં Bank Settings ની બાજુમાં હવે 2 નવા tab છે: "Company Profile" અને "Business & Sticker Features".',
+        bullets: [
+          'Company Profile & Tick-to-Show: Company Logo, Office/Factory address, Phone, Email, GSTIN, PAN, State, MSME અને CIN/LLP ઉમેરો. "Classic GST Grid (Tally Style)" (default) અથવા "Modern" પસંદ કરો. જે વિગતો બિલ પર બતાવવી હોય તેમાં જ ✓ tick કરો (Customer માટે પણ Edit Customer માં અલગ tick-to-show છે).',
+          'HSN Digits (4 / 6 / 8): Company Profile માંથી print પર કેટલા અંકનો HSN બતાવવો તે પસંદ કરો (≤ ₹5 Cr માટે 4, > ₹5 Cr માટે 6, અને 8 બધા માટે માન્ય). Suggest HSN હવે 8-digit code આપે છે.',
+          'Classic GST Sales Invoice & Purchase Bill: એક જ A4 page પર બધી amount સરખી size અને સીધી ઊભી લાઈનમાં (₹ સાથે tabular-nums), Round-Off / Adj (+/- અને Auto બટન), Total Net Weight (Kg — દા.ત. 1 Ltr = 1 Kg), manual Total Parcels (દા.ત. 125 Kg = 100+25 = 1 Parcel), grouped HSN Summary, Original/Duplicate/Triplicate/All 3 Copies, અને Proforma ↔ Tax Invoice toggle.',
+          'Business & Sticker Features (Optional): Packing Details, QC & Monthly FIFO Color, Sub-Lot Pieces (/1, /2…), અને A4 Lot Stickers (6 થી 18 stickers/page — Code-39 barcode, સરખી margins અને dotted cut lines).',
+          'Sales vs Purchases Chart: Selling પેજની ઉપર Monthly / Yearly સરખામણી graph દેખાય છે.',
+          'Production Order Types & FG Sticker: OWN, JOB_WORK (SAC 9988), FABRICATION અને ASSEMBLY — સીધું FG Sticker print અને piece-sync ચેતવણી સાથે.',
+        ],
+      },
+      {
+        heading: '10. Factory Dispatch ફ્લો: PI → Lot / Rack Pick → Gate Pass → Tax Invoice',
+        table: {
+          headers: ['તબક્કો', 'કોણ કરે?', 'સ્ક્રીન / સ્ટેટસ', 'મુખ્ય નિયમ અને સુરક્ષા'],
+          rows: [
+            ['1. Proforma (PI)', 'Sales / Admin', 'Selling → Proforma (PI) · OPEN', '0 GL & 0 સ્ટોક અસર. "Send to Factory" દબાવતા FACTORY Dispatch Queue માં TMP-INV-XXXX બને છે.'],
+            ['2. Dispatch Queue', 'Factory Staff / Manager', 'Production & BOM → Dispatch Queue · PENDING LR', 'ઉપર PI # પહેલું અને નીચે TMP-INV #. "Pick Lots & Dispatch" માંથી FIFO Lot, Rack Location, Sticker Piece (/1, /2…), Total Parcels, LR/Vehicle અને Notes ભરી Submit Dispatch કરો.'],
+            ['3. ભાવની સુરક્ષા', 'FACTORY Staff', 'API + UI + PDF + CSV', 'પડતર ભાવ (unit_cost, BOM labour + overhead) Factory Staff ને દેખાશે. ફક્ત Customer Selling Price (Rate, Disc %, GST, Total) Backend API માંથી જ છુપાવેલ છે.'],
+            ['4. Dispatch Visibility', 'FACTORY + TRADING Challans', 'Cost Centre Badge', 'Factory Staff ને FACTORY અને TRADING બંને challans (unit badge સાથે, ભાવ વગર) દેખાય છે જેથી ગોડાઉનમાંથી ગયેલા બધા માલનો Gate Pass રેકોર્ડ રહે. Selling માં ₹0.00 WA/Email બંધ ("Gate Pass Only").'],
+            ['5. Approval Gate', 'Checker / Accountant / Admin', 'Selling → Drafts (TMP-INV)', 'DISPATCHED વગર Approve બંધ ("Awaiting LR"). Approve થતા #INV-XXXX બને અને PI આપોઆપ INVOICED · #INV-XXXX થઈ જાય.'],
+            ['6. Gate Pass & CSV', 'Factory / Driver / Admin', 'View → Print / CSV', 'ફક્ત 1 ચોખ્ખું "Print Dispatch Gate Pass (No Rates)" (Logo, PI #, Lot/Rack, Sticker #, Qty, Weight Kg, Parcels, LR, 3 Signatures) + સિંગલ CSV & આખા રજિસ્ટરનું Export CSV.'],
+          ],
+        },
+        note: 'Duplicate સુરક્ષા: એકવાર PI Factory માં મોકલાઈ જાય કે Tax Invoice બની જાય એટલે ફરીથી "Send to Factory" / "Convert" બટન આપોઆપ છુપાઈ જાય છે.',
+      },
+      {
+        heading: '11. CRM, ₹0 WhatsApp/Email, Business Preset અને Barcode Scanner (નવું)',
+        bullets: [
+          'CRM મોડ્યુલ ("1. Sales & Purchase" માં પહેલું card): IndiaMART, TradeIndia, Justdial, WhatsApp, Email, Website, Walk-in, Reference, Exhibition, Cold Call — અથવા "Sources" / "+ Custom" થી ગમે તે નવું portal (ExportersIndia, Alibaba, Google Ads, Instagram) ઉમેરો.',
+          'Pipeline & Follow-ups: New → Contacted → Quoted → Negotiation → Won / Lost, Today / Overdue reminder, Activity Timeline, 1-click "Convert → Customer", અને Export CSV.',
+          '₹0 Free WhatsApp & 1-Click Email (Subscription વગર): ગુજરાતી / English / हिन्दी templates — CRM (Lead Follow-up), Selling (PI / Quotation & Payment Reminder UPI સાથે), અને Dispatch Queue (ભાવ વગરનું WA LR / Email LR).',
+          '1-Click Business Type Preset (Business & Sticker Features): Trading / Wholesale, Manufacturing / Factory, Job Work / Fab / Assembly, Service / Agency, અથવા Custom Setup — જેથી દરેક બિઝનેસને ફક્ત જરૂરી મોડ્યુલ જ દેખાય.',
+          'Barcode / QR Quick Lookup Scanner (Stock અને Production માં): USB Scanner, Phone Camera (Chrome/Edge) અથવા Manual Paste — LOT-XXXX/3 કે FG-001 scan કરતાં Item, Rack, QC, Available Qty, FIFO Oldest Warning અને બાકી રહેલા Pieces તરત દેખાશે.',
+          'Phase C — Job Work Party-Material Register (Own Stock થી અલગ): Production & BOM → Job Work Orders માં ગ્રાહકનો માલ અલગથી track કરો (Inward − FG Dispatch − Wastage − Returned = Balance Held).',
+          'Phase C — DB-Saved Monthly Physical Stock Count: Monthly Stock Statement માં "Save Physical Counts (DB)" દબાવતા count અને variance PostgreSQL માં કાયમ માટે save થાય છે (Backup/Restore માં safe!).',
+          'Phase C — Receivables / Payables Aging (0–30 / 31–60 / 61–90 / 90+): Reports માં overdue bills જોઈ 1-click ₹0 WhatsApp / Email Payment Reminder મોકલો.',
+        ],
+      },
     ],
     footerNote: 'UnitBiz ERP · સંપૂર્ણ Demo ગાઈડ (બધા <placeholder> ની જગ્યાએ તમારી સાચી વિગતો ભરવી.)',
   },
@@ -317,10 +399,11 @@ const GUIDES: Record<GuideLang, GuideContent> = {
         ],
       },
       {
-        heading: '2. सभी 17 मॉड्यूल का त्वरित विवरण',
+        heading: '2. सभी 18 मॉड्यूल का त्वरित विवरण',
         table: {
           headers: ['#', 'मॉड्यूल', 'उपयोगकर्ता', 'प्रीफ़िक्स', 'कार्य'],
           rows: [
+            ['00', 'CRM (Leads, WA & Email)', 'Sales / Manager / Admin', 'LEAD-* → Customer', 'IndiaMART, TradeIndia, Justdial व custom sources, ₹0 WhatsApp/Email।'],
             ['01', 'Approvals Hub', 'Checker / Admin', 'TMP-* → #*', 'ड्राफ्ट समीक्षा, संपादन और Approval।'],
             ['02', 'Petty Cash & Salary', 'Staff / Accountant', 'PCR / CWD / LMP / SAL', 'Cash Counter, Bank Contra, Advance व वेतन।'],
             ['03', 'Selling (Proforma → Invoice)', 'Sales / Factory', 'PI-* / #INV', 'Proforma → Dispatch LR → FIFO Sale + A4 Print।'],
@@ -391,6 +474,39 @@ const GUIDES: Record<GuideLang, GuideContent> = {
           'Backup / Restore: Proforma और Bank/UPI QR सहित पूरा JSON बैकअप व Dr == Cr सत्यापित Restore।',
           'Accountant को Bank 1005 नहीं दिखती — यह सुरक्षा के लिए केवल ADMIN, OWNER और CA हेतु है।',
           'POSTED वाउचर Delete नहीं होता — Credit/Debit Note या Reversal बनाएं।',
+        ],
+      },
+      {
+        heading: '7. Company Profile, Classic GST बिल और Warehouse / Sticker फ़ीचर्स (नया)',
+        bullets: [
+          'Company Profile & Tick-to-Show: Company Logo, Office/Factory पता, Phone, Email, GSTIN, PAN, State, MSME, CIN/LLP जोड़ें। "Classic GST Grid (Tally Style)" (default) या "Modern" चुनें और केवल ज़रूरी फ़ील्ड ही ✓ tick करें (Customer हेतु भी Edit Customer में अलग checkboxes हैं)।',
+          'HSN Digits (4 / 6 / 8): Company Profile से print पर 4, 6 या 8 अंकों का HSN चुनें (Suggest HSN अब 8-digit code देता है)।',
+          'Classic GST Invoice & Purchase Bill: एक A4 पेज पर सभी amount समान आकार और एक सीधी लाइन में (₹ tabular-nums), Round-Off / Adj (+/- और Auto बटन), Total Net Weight (Kg, उदा. 1 Ltr = 1 Kg), manual Total Parcels, grouped HSN Summary, Original/Duplicate/Triplicate/All 3 Copies व Proforma ↔ Tax Invoice toggle।',
+          'Business & Sticker Features (Optional): Packing Details, QC & Monthly FIFO Color, Sub-Lot Pieces (/1, /2…), और A4 Lot Stickers (6 से 18 stickers/page — Code-39 barcode और dotted cut lines)।',
+          'Sales vs Purchases Chart: Selling के ऊपर Monthly / Yearly ग्राफ उपलब्ध है।',
+          'Production Order Types: OWN, JOB_WORK (SAC 9988), FABRICATION, और ASSEMBLY — FG Sticker बटन सहित।',
+        ],
+      },
+      {
+        heading: '8. Factory Dispatch फ़्लो: PI → Lot / Rack Pick → Gate Pass → Tax Invoice',
+        bullets: [
+          '1. Proforma (PI) → "Send to Factory": TMP-INV-XXXX बनता है (0 GL, 0 स्टॉक)। PI पर "SENT TO FACTORY" badge दिखता है।',
+          '2. Pick Lots & Dispatch: Factory Staff/Manager "Production & BOM → Dispatch Queue" में ऊपर PI # और नीचे TMP-INV # देखता है, FIFO Lot, Rack Location, Sticker Piece (/1, /2…), Total Parcels, LR/Vehicle व Notes भरकर Submit Dispatch करता है।',
+          '3. मूल्य गोपनीयता: Cost/Padatar rate (unit_cost, BOM लागत) Factory Staff को दिखती है; केवल Customer Selling Price (Rate, Disc %, GST, Total) Backend API और UI/PDF/CSV से छुपा दी जाती है।',
+          '4. Approval Gate & Dispatch Visibility: FACTORY Staff को गोदाम रिकॉर्ड हेतु FACTORY व TRADING दोनों challans (unit badge सहित, बिना विक्रय मूल्य) दिखते हैं। Selling में ₹0.00 WA/Email छिपा रहता है ("Gate Pass Only")। DISPATCHED हुए बिना Tax Invoice Approve ब्लॉक रहता है ("Awaiting LR")। Approve होते ही #INV-XXXX बनता है और PI "INVOICED · #INV-XXXX" हो जाता है।',
+          '5. Gate Pass & CSV: केवल एक साफ़ "Print Dispatch Gate Pass (No Rates)" (Logo, PI #, Lot/Rack, Sticker #, Qty, Weight Kg, Parcels, LR, 3 Signatures) + एकल CSV व पूरा Dispatch Register Export CSV।',
+        ],
+      },
+      {
+        heading: '9. CRM, ₹0 WhatsApp/Email, Business Presets व Barcode Scanner (नया)',
+        bullets: [
+          'CRM ("1. Sales & Purchase"): IndiaMART, TradeIndia, Justdial व कोई भी custom source ("Sources" / "+ Custom" से जोड़ें), Today/Overdue reminders, Activity Timeline, 1-click "Convert → Customer", Export CSV।',
+          '₹0 Free WhatsApp & Email (बिना Subscription): हिन्दी / ગુજરાતી / English templates — CRM Follow-up, Selling Quotation / Payment Reminder (UPI सहित), और Dispatch Queue (बिना भाव के WA LR / Email LR)।',
+          '1-Click Business Type Preset: Trading / Wholesale, Manufacturing / Factory, Job Work / Fab / Assembly, Service / Agency, या Custom Setup।',
+          'Barcode / QR Quick Lookup Scanner: USB Scanner, Camera Scan या Manual code से LOT-XXXX/3 या FG-001 की पूरी जानकारी — Rack, QC, FIFO Oldest Warning, व बचे हुए sticker pieces तुरंत देखें।',
+          'Phase C — Party-Material Job Work Register: Production & BOM → Job Work Orders में ग्राहक के माल को अपने स्टॉक से अलग ट्रैक करें (Inward − Dispatch − Wastage − Returned = Balance Held)।',
+          'Phase C — DB-Saved Monthly Stock Count: Monthly Stock Statement में "Save Physical Counts (DB)" से गिनती व अंतर PostgreSQL में स्थायी रूप से सेव होता है।',
+          'Phase C — Receivables / Payables Aging (0–30 / 31–60 / 61–90 / 90+): Reports में बकाया बिल देखकर 1-click ₹0 WhatsApp / Email Payment Reminder भेजें।',
         ],
       },
     ],
@@ -516,7 +632,7 @@ export function UserGuideModal({ onClose }: { onClose: () => void }) {
           <button type="button" className="icon-button" onClick={onClose} aria-label="Close"><X size={18} /></button>
         </div>
         <p className="muted" style={{ marginTop: 0, fontSize: '13px' }}>
-          Deep guide covering all 17 modules, roles, dual units, HSN, exact Dr == Cr worked example, Trial Balance, Monthly Stock &amp; FAQ (demo placeholders only).
+          Deep guide covering all 18 modules: CRM (IndiaMART/TradeIndia/Justdial, ₹0 WhatsApp &amp; Email), Business Type Presets, Barcode/QR Scanner, Classic GST Invoices, Stickers, Factory Dispatch Gate Pass, exact Dr == Cr example &amp; FAQ.
         </p>
         {error && <div className="error-box">{error}</div>}
         <div style={{ marginBottom: '14px' }}>

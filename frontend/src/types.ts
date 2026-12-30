@@ -1,5 +1,5 @@
 export type ModuleKey =
-  | 'approvals' | 'petty_cash' | 'selling' | 'buying' | 'customers' | 'suppliers'
+  | 'approvals' | 'petty_cash' | 'crm' | 'selling' | 'buying' | 'customers' | 'suppliers'
   | 'returns' | 'stock' | 'stock_ledger' | 'production' | 'payments' | 'capital'
   | 'ledger' | 'reports' | 'tax' | 'users' | 'settings';
 
@@ -30,6 +30,47 @@ export interface CompanyFeatures {
   inv_show_bank_qr?: boolean;
   inv_show_hsn_summary?: boolean;
   hsn_digits?: 4 | 6 | 8;
+  business_preset?: 'trading' | 'manufacturing' | 'jobwork' | 'services' | 'custom';
+  crm_enabled?: boolean;
+  crm_sources?: string[];
+}
+
+export interface CrmActivityRecord {
+  id: number;
+  activity_type: 'NOTE' | 'CALL' | 'WHATSAPP' | 'EMAIL' | 'VISIT' | 'QUOTE' | 'STAGE_CHANGE';
+  summary: string;
+  created_by: string;
+  created_at: string;
+}
+
+export interface CrmLeadRecord {
+  id: number;
+  lead_no: string;
+  name: string;
+  contact_person: string;
+  phone: string;
+  email: string;
+  city: string;
+  state: string;
+  address: string;
+  gstin: string;
+  source: string;
+  source_ref: string;
+  product_interest: string;
+  estimated_value: string;
+  status: 'NEW' | 'CONTACTED' | 'QUOTED' | 'NEGOTIATION' | 'WON' | 'LOST';
+  priority: 'LOW' | 'MEDIUM' | 'HIGH';
+  next_followup_date: string;
+  assigned_to: string;
+  notes: string;
+  converted_party_id: number | null;
+  converted_party_name: string;
+  converted_proforma_id: number | null;
+  converted_proforma_number: string;
+  created_by: string;
+  created_at: string;
+  updated_at: string;
+  activities?: CrmActivityRecord[];
 }
 
 export interface PartyPrintPrefs {

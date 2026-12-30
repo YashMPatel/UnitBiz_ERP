@@ -152,6 +152,8 @@ interface PrintableSticker {
   codeText: string;
 }
 
+const MAX_STICKER_COPIES = 5000;
+
 export function StickerPrinterModal({
   company,
   lots,
@@ -212,11 +214,11 @@ export function StickerPrinterModal({
   const addToQueue = () => {
     const found = lots.find((l) => String(l.id) === pickLotId);
     if (!found) return;
-    const copies = Math.max(1, Math.min(200, Math.floor(Number(pickCopies) || 1)));
+    const copies = Math.max(1, Math.min(MAX_STICKER_COPIES, Math.floor(Number(pickCopies) || 1)));
     setQueue((prev) => {
       const existing = prev.find((p) => p.lot.id === found.id);
       if (existing) {
-        return prev.map((p) => (p.lot.id === found.id ? { ...p, copies: Math.min(200, p.copies + copies) } : p));
+        return prev.map((p) => (p.lot.id === found.id ? { ...p, copies: Math.min(MAX_STICKER_COPIES, p.copies + copies) } : p));
       }
       return [...prev, { key: `${found.id}-${Date.now()}`, lot: found, copies, startSerial: 1 }];
     });
@@ -453,7 +455,7 @@ export function StickerPrinterModal({
             <input
               type="number"
               min="1"
-              max="200"
+              max={MAX_STICKER_COPIES}
               value={pickCopies}
               onChange={(e) => setPickCopies(Number(e.target.value))}
             />
@@ -510,13 +512,13 @@ export function StickerPrinterModal({
                         <input
                           type="number"
                           min="1"
-                          max="200"
+                          max={MAX_STICKER_COPIES}
                           value={q.copies}
                           onChange={(e) => {
-                            const val = Math.max(1, Math.min(200, Math.floor(Number(e.target.value) || 1)));
+                            const val = Math.max(1, Math.min(MAX_STICKER_COPIES, Math.floor(Number(e.target.value) || 1)));
                             setQueue((prev) => prev.map((x) => (x.key === q.key ? { ...x, copies: val } : x)));
                           }}
-                          style={{ width: '74px' }}
+                          style={{ width: '80px' }}
                         />
                       </td>
                       <td>
@@ -534,6 +536,12 @@ export function StickerPrinterModal({
                 })}
               </tbody>
             </table>
+          </div>
+        )}
+
+        {totalStickers > 300 && (
+          <div style={{ marginBottom: '10px', padding: '8px 12px', background: '#fffbeb', border: '1px solid #fcd34d', borderRadius: '8px', fontSize: '12px', color: '#92400e' }}>
+            <strong>Large batch:</strong> {totalStickers.toLocaleString()} stickers ({totalPages} A4 pages). Browser Print preview may take a few seconds to render. Tip: use <strong>Start #</strong> to print in smaller batches (e.g. 1–200, 201–400) if needed.
           </div>
         )}
 

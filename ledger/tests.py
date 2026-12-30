@@ -1494,3 +1494,108 @@ class FullBusinessCycleE2ETest(TestCase):
         }, format="json")
         self.assertEqual(login_res.status_code, 200, login_res.content)
         self.assertIn("access", login_res.json())
+
+    def test_factory_dispatch_requires_lr_and_exact_lot_quantities(self):
+        company = Company.objects.create(
+            code="DISP", name="Dispatch Guard Co", country="India", currency="INR",
+            tax_regime="GST", fy_start_month=4,
+            approval_limits={"MANAGER": "500000.00", "ACCOUNTANT": "500000.00"},
+        )
+        FinancialYear.objects.create(company=company, start_date=date(2026, 4, 1), end_date=date(2027, 3, 31))
+        factory_cc = CostCentre.objects.create(company=company, code="FACTORY", name="Factory")
+        user_model = get_user_model()
+        owner = user_model.objects.create_user(username="disp_owner", password="StrongPassword123!")
+        Membership.objects.create(company=company, user=owner, role="ADMIN", active=True)
+        ar = Account.objects.create(company=company, code="1100", name="AR", account_type="ASSET")
+        inv = Account.objects.create(company=company, code="1200", name="Inventory", account_type="ASSET")
+        rev = Account.objects.create(company=company, code="4100", name="Sales", account_type="INCOME")
+        cogs = Account.objects.create(company=company, code="5300", name="COGS", account_type="EXPENSE")
+        party = Party.objects.create(company=company, party_type="CUSTOMER", name="Buyer One")
+        item_a = InventoryItem.objects.create(
+            company=company, created_by=owner, sku="FG-A", name="Item A",
+            category="FINISHED_GOODS", unit="Mtr", selling_rate=Decimal("100.00"),
+        )
+        item_b = InventoryItem.objects.create(
+            company=company, created_by=owner, sku="FG-B", name="Item B",
+            category="FINISHED_GOODS", unit="Kg", selling_rate=Decimal("200.00"),
+        )
+        lot_a = InventoryLot.objects.create(
+            company=company, item=item_a, created_by=owner, lot_number="LOT-A1",
+            received_date=date(2026, 4, 1), available_quantity=Decimal("100.000"), unit_cost=Decimal("50.0000"),
+        )
+        lot_b = InventoryLot.objects.create(
+            company=company, item=item_b, created_by=owner, lot_number="LOT-B1",
+            received_date=date(2026, 4, 1), available_quantity=Decimal("50.000"), unit_cost=Decimal("100.0000"),
+        )
+        voucher = create_draft(
+            company=company, actor=owner, voucher_type="SAL", voucher_date=date(2026, 4, 10),
+            cost_centre=factory_cc, narration="Factory challan test",
+            party=party, gross_amount=Decimal("1000.00"), base_amount=Decimal("1000.00"),
+            lines=[
+                {"account_code": ar.code, "debit": "1000.00", "credit": "0.00"},
+                {"account_code": rev.code, "debit": "0.00", "credit": "1000.00"},
+                {"account_code": cogs.code, "debit": "500.00", "credit": "0.00"},
+                {"account_code": inv.code, "debit": "0.00", "credit": "500.00"},
+            ],
+            metadata={
+                "doc_type": "CHALLAN",
+                "line_items": [{"item_id": item_a.id, "quantity": "10.000", "unit": "Mtr", "rate": "100.00"}],
+            },
+            lot_allocations=[{"lot_id": lot_a.id, "quantity": "10.000", "direction": "OUT"}],
+        )
+        client = APIClient()
+        client.force_authenticate(user=owner)
+
+        # 1) Mismatched qty (9.999 instead of 10.000) rejected on dispatch_only PATCH
+        r_short = client.patch(f"/api/vouchers/{voucher.id}/", {
+            "dispatch_only": True,
+            "metadata": {"dispatch_status": "DISPATCHED", "transport_ref": "LR-101"},
+            "lot_allocations": [{"lot_id": lot_a.id, "quantity": "9.999"}],
+        }, format="json")
+        self.assertEqual(r_short.status_code, 400, r_short.content)
+
+        # 2) Unexpected extra lot item rejected
+        r_extra = client.patch(f"/api/vouchers/{voucher.id}/", {
+            "dispatch_only": True,
+            "metadata": {"dispatch_status": "DISPATCHED", "transport_ref": "LR-101"},
+            "lot_allocations": [
+                {"lot_id": lot_a.id, "quantity": "10.000"},
+                {"lot_id": lot_b.id, "quantity": "1.000"},
+            ],
+        }, format="json")
+        self.assertEqual(r_extra.status_code, 400, r_extra.content)
+
+        # 3) Missing LR rejected when marking DISPATCHED
+        r_no_lr = client.patch(f"/api/vouchers/{voucher.id}/", {
+            "dispatch_only": True,
+            "metadata": {"dispatch_status": "DISPATCHED", "transport_ref": ""},
+        }, format="json")
+        self.assertEqual(r_no_lr.status_code, 400, r_no_lr.content)
+
+        # 4) post_voucher rejects approval when dispatch_status=DISPATCHED lacks LR (even if tampered in DB)
+        Voucher.objects.filter(pk=voucher.id).update(metadata={
+            **(voucher.metadata or {}), "dispatch_status": "DISPATCHED", "transport_ref": "",
+        })
+        r_app_no_lr = client.post(f"/api/vouchers/{voucher.id}/approve/", {}, format="json")
+        self.assertEqual(r_app_no_lr.status_code, 400, r_app_no_lr.content)
+
+        # 5) post_voucher rejects approval when persisted OUT lot qty doesn't match line_items
+        Voucher.objects.filter(pk=voucher.id).update(metadata={
+            **(voucher.metadata or {}), "dispatch_status": "DISPATCHED", "transport_ref": "LR-999",
+        })
+        from .models import VoucherLotAllocation
+        VoucherLotAllocation.objects.filter(voucher=voucher).update(quantity=Decimal("8.000"))
+        r_app_bad_qty = client.post(f"/api/vouchers/{voucher.id}/approve/", {}, format="json")
+        self.assertEqual(r_app_bad_qty.status_code, 400, r_app_bad_qty.content)
+
+        # 6) Exact quantity + valid LR succeeds on both PATCH and approve
+        r_ok = client.patch(f"/api/vouchers/{voucher.id}/", {
+            "dispatch_only": True,
+            "metadata": {"dispatch_status": "DISPATCHED", "transport_ref": "LR-999 GJ-01-AA-1111"},
+            "lot_allocations": [{"lot_id": lot_a.id, "quantity": "10.000"}],
+        }, format="json")
+        self.assertEqual(r_ok.status_code, 200, r_ok.content)
+        r_approve = client.post(f"/api/vouchers/{voucher.id}/approve/", {}, format="json")
+        self.assertEqual(r_approve.status_code, 200, r_approve.content)
+        lot_a.refresh_from_db()
+        self.assertEqual(lot_a.available_quantity, Decimal("90.000"))

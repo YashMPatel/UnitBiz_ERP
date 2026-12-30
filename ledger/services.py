@@ -11,7 +11,7 @@ from django.db.models import Q, Sum
 from django.utils import timezone
 
 from .models import (
-    Account, AuditLog, Company, FinancialYear, GLEntry, InventoryLot, Membership,
+    Account, AuditLog, Company, FinancialYear, GLEntry, InventoryItem, InventoryLot, Membership,
     StockMovement, Voucher, VoucherLine, VoucherLotAllocation,
 )
 
@@ -381,6 +381,79 @@ def update_draft(
     return voucher
 
 
+QTY_QUANT = Decimal("0.001")
+
+
+def extract_dispatch_lr(meta) -> str:
+    """Return the first non-empty LR / vehicle / transport reference from dispatch metadata."""
+    if not isinstance(meta, dict):
+        return ""
+    for key in ("transport_ref", "vehicle_lr_no", "lr_number", "lr_no", "vehicle_no"):
+        val = str(meta.get(key) or "").strip()
+        if val:
+            return val
+    return ""
+
+
+def validate_dispatch_allocations_match_lines(*, company, metadata, alloc_by_item: dict):
+    """Ensure allocated OUT lot quantities match invoice/challan line items exactly (0.001 precision)."""
+    if not isinstance(metadata, dict):
+        return
+    req_by_item = {}
+    line_items = metadata.get("line_items")
+    if isinstance(line_items, list) and line_items:
+        for ln in line_items:
+            if not isinstance(ln, dict):
+                continue
+            raw_iid = ln.get("item_id")
+            if not raw_iid:
+                continue
+            try:
+                iid = int(raw_iid)
+                qty = Decimal(str(ln.get("quantity", "0"))).quantize(QTY_QUANT)
+            except (ValueError, TypeError, ArithmeticError) as exc:
+                raise ValidationError("Invalid item quantity in dispatch line items.") from exc
+            if not qty.is_finite() or qty <= 0:
+                continue
+            req_by_item[iid] = req_by_item.get(iid, Decimal("0.000")) + qty
+    elif metadata.get("item_id") and metadata.get("quantity") is not None:
+        try:
+            iid = int(metadata["item_id"])
+            qty = Decimal(str(metadata["quantity"])).quantize(QTY_QUANT)
+        except (ValueError, TypeError, ArithmeticError) as exc:
+            raise ValidationError("Invalid item quantity in dispatch metadata.") from exc
+        if qty.is_finite() and qty > 0:
+            req_by_item[iid] = qty
+
+    if not req_by_item:
+        return
+
+    all_ids = set(req_by_item.keys()) | set(alloc_by_item.keys())
+    items_map = {
+        it.id: it for it in InventoryItem.objects.filter(company=company, pk__in=list(all_ids))
+    }
+    # Ignore UTILITY items (unlimited stock, no lots required)
+    for iid in list(req_by_item.keys()):
+        it = items_map.get(iid)
+        if it and it.category == InventoryItem.Category.UTILITY:
+            req_by_item.pop(iid, None)
+
+    for iid, req_qty in req_by_item.items():
+        got_qty = Decimal(str(alloc_by_item.get(iid, Decimal("0.000")))).quantize(QTY_QUANT)
+        if got_qty != req_qty:
+            it = items_map.get(iid)
+            label = f"{it.name} ({it.sku})" if it else f"Item #{iid}"
+            unit = f" {it.unit}" if it else ""
+            raise ValidationError(
+                f"Dispatch quantity mismatch for {label}: allocated {got_qty}{unit} must equal required {req_qty}{unit}."
+            )
+    extra_ids = set(alloc_by_item.keys()) - set(req_by_item.keys())
+    if extra_ids:
+        bad = items_map.get(next(iter(extra_ids)))
+        label = f"{bad.name} ({bad.sku})" if bad else f"Item #{next(iter(extra_ids))}"
+        raise ValidationError(f"Unexpected lot allocated for {label}, which is not on this challan/invoice.")
+
+
 @transaction.atomic
 def post_voucher(*, voucher_id, actor):
     voucher = Voucher.objects.select_for_update().select_related("company", "cost_centre").get(pk=voucher_id)
@@ -397,10 +470,21 @@ def post_voucher(*, voucher_id, actor):
         voucher.voucher_type == Voucher.VoucherType.SALES
         and str(v_meta.get("doc_type") or "").upper() == "CHALLAN"
         and voucher.cost_centre.code == "FACTORY"
-        and str(v_meta.get("dispatch_status") or "").upper() != "DISPATCHED"
     ):
-        raise ValidationError(
-            "Factory dispatch not submitted yet. Submit Lot / Rack, Parcels & LR / Vehicle details in Production & BOM → Dispatch Queue before approving Tax Invoice."
+        if str(v_meta.get("dispatch_status") or "").upper() != "DISPATCHED":
+            raise ValidationError(
+                "Factory dispatch not submitted yet. Submit Lot / Rack, Parcels & LR / Vehicle details in Production & BOM → Dispatch Queue before approving Tax Invoice."
+            )
+        if not extract_dispatch_lr(v_meta):
+            raise ValidationError(
+                "Factory dispatch LR / Vehicle number is required before approving Tax Invoice."
+            )
+        persisted_out = {}
+        for alloc in voucher.lot_allocations.select_related("lot").filter(direction=VoucherLotAllocation.Direction.OUT):
+            iid = alloc.lot.item_id
+            persisted_out[iid] = persisted_out.get(iid, Decimal("0.000")) + alloc.quantity.quantize(QTY_QUANT)
+        validate_dispatch_allocations_match_lines(
+            company=voucher.company, metadata=v_meta, alloc_by_item=persisted_out,
         )
     _check_fiscal_year(voucher.company, voucher.voucher_date)
     lines = list(voucher.lines.select_related("account"))

@@ -192,7 +192,8 @@ def _lot_to_dict(lot, reserved=Decimal("0.000"), pieces_total=0, pieces_in_stock
     }
 from .services import (
     _check_fiscal_year, can_view_restricted_banks, create_draft, update_draft,
-    decrypt_login_secret, encrypt_login_secret, ledger_totals, post_voucher, reject_voucher,
+    decrypt_login_secret, encrypt_login_secret, extract_dispatch_lr, ledger_totals,
+    post_voucher, reject_voucher, validate_dispatch_allocations_match_lines,
 )
 
 MODULE_PERMISSIONS = {
@@ -1058,6 +1059,13 @@ def delete_voucher_view(request, voucher_id):
                                     raise ValidationError(
                                         f"Selected sticker qty ({pc_sum}) in lot {lt.lot_number} must equal allocated qty ({qty})."
                                     )
+                        alloc_by_item = {}
+                        for lid, qty in merged_alloc_map.items():
+                            lt = lot_objs[lid]
+                            alloc_by_item[lt.item_id] = alloc_by_item.get(lt.item_id, _Dec("0.000")) + qty
+                        validate_dispatch_allocations_match_lines(
+                            company=membership.company, metadata=merged_meta, alloc_by_item=alloc_by_item,
+                        )
                         VoucherLotAllocation.objects.filter(voucher=voucher).delete()
                         new_cogs = _Dec("0.00")
                         item_lot_info = {}
@@ -1104,8 +1112,21 @@ def delete_voucher_view(request, voucher_id):
                         base_narr = _re.sub(r"\s*\[DISPATCHED[^\]]*\]", "", str(payload["narration"])).strip()
                     else:
                         base_narr = _re.sub(r"\s*\[DISPATCHED[^\]]*\]", "", str(voucher.narration or "")).strip()
-                    lr_val = str(merged_meta.get("transport_ref") or "").strip()
-                    if lr_val and str(merged_meta.get("dispatch_status") or "").upper() == "DISPATCHED":
+                    lr_val = extract_dispatch_lr(merged_meta)
+                    if str(merged_meta.get("dispatch_status") or "").upper() == "DISPATCHED":
+                        if not lr_val:
+                            raise ValidationError("LR / Vehicle reference number is required to mark a challan as DISPATCHED.")
+                        merged_meta["transport_ref"] = lr_val
+                        if voucher.status == Voucher.Status.DRAFT:
+                            persisted_out = {}
+                            for alloc in VoucherLotAllocation.objects.select_related("lot").filter(
+                                voucher=voucher, direction=VoucherLotAllocation.Direction.OUT,
+                            ):
+                                iid = alloc.lot.item_id
+                                persisted_out[iid] = persisted_out.get(iid, Decimal("0.000")) + alloc.quantity
+                            validate_dispatch_allocations_match_lines(
+                                company=membership.company, metadata=merged_meta, alloc_by_item=persisted_out,
+                            )
                         voucher.narration = f"{base_narr} [DISPATCHED: {lr_val}]".strip()
                     else:
                         voucher.narration = base_narr
@@ -1144,7 +1165,7 @@ def delete_voucher_view(request, voucher_id):
             return JsonResponse({"id": updated.id, "number": updated.number, "status": updated.status})
         except Voucher.DoesNotExist:
             return JsonResponse({"error": "Voucher not found."}, status=404)
-        except (Membership.DoesNotExist, CostCentre.DoesNotExist, Party.DoesNotExist, KeyError, ValueError, ValidationError, PermissionDenied) as exc:
+        except (Membership.DoesNotExist, CostCentre.DoesNotExist, Party.DoesNotExist, KeyError, ValueError, TypeError, InvalidOperation, ValidationError, PermissionDenied) as exc:
             return _error(exc if isinstance(exc, (ValidationError, PermissionDenied)) else ValidationError(str(exc)))
     try:
         from django.db.models import ProtectedError

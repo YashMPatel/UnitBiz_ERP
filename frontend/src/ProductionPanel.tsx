@@ -321,7 +321,7 @@ export function ProductionPanel(props: {
       });
       for (const [iid, reqQty] of reqByItem.entries()) {
         const gotQty = allocByItem.get(iid) || 0;
-        if (Math.abs(gotQty - reqQty) > 0.002) {
+        if (Math.abs(gotQty - reqQty) > 0.0005) {
           const itObj = items.find((i) => i.id === iid);
           setDispatchModalError(
             `${itObj?.name || `Item #${iid}`}: allocated ${gotQty} must match required ${reqQty} ${itObj?.unit || ''}.`
@@ -2238,7 +2238,7 @@ export function ProductionPanel(props: {
                                 Free / Utility — Unlimited ({reqQty} {line.unit})
                               </span>
                             ) : (
-                              <span style={{ fontSize: '13px', fontWeight: 700, color: Math.abs(pickedForItem - Number(reqQty)) < 0.002 ? '#15803d' : '#b45309' }}>
+                              <span style={{ fontSize: '13px', fontWeight: 700, color: Math.abs(pickedForItem - Number(reqQty)) < 0.0005 ? '#15803d' : '#b45309' }}>
                                 Required: {reqQty} {line.unit} | Allocated: {pickedForItem.toFixed(3)} {line.unit}
                               </span>
                             )}
@@ -2589,7 +2589,7 @@ export function ProductionPanel(props: {
                               </>
                             ) : (
                               <div style={{ marginTop: '6px', padding: '7px 9px', background: '#f8fafc', border: '1px solid #cbd5e1', borderRadius: '8px' }}>
-                                <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '11px', fontWeight: 700, marginBottom: '5px', color: Math.abs(allocForItem - reqQty) < 0.002 ? '#15803d' : '#b45309' }}>
+                                <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '11px', fontWeight: 700, marginBottom: '5px', color: Math.abs(allocForItem - reqQty) < 0.0005 ? '#15803d' : '#b45309' }}>
                                   <span>Select Lot / Rack / Sticker Piece:</span>
                                   <span>Allocated: {Number(allocForItem.toFixed(3))} / {reqQty} {li.unit || itObj?.unit || ''}</span>
                                 </div>

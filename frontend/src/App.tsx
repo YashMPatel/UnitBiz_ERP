@@ -1168,7 +1168,8 @@ function Workspace(props: {
       {(props.module === 'customers' || props.module === 'suppliers') && <DirectoryPanel title={heading} company={props.company} module={props.module} onMessage={props.onMessage} />}
       {showRecentVouchers && (
         <section className="panel"><div className="panel-heading"><div><h3>Recent Vouchers</h3><p>Every posted voucher shares this company’s unified ledger.</p></div><span className="count-chip">{displayVouchers.length} records</span></div>
-          {displayVouchers.length === 0 ? <EmptyState text="No vouchers yet. Create a draft to record a real transaction." /> : <div className="table-scroll"><table><thead><tr><th>Number</th><th>Date</th><th>Type</th><th>Status</th><th>Cost Centre</th><th>Narration</th></tr></thead><tbody>{displayVouchers.map((voucher) => <tr key={voucher.id}><td className="mono">{voucher.number}</td><td>{voucher.date}</td><td>{voucher.type}</td><td><span className={`status ${voucher.status.toLowerCase()}`}>{voucher.status}</span></td><td>{voucher.cost_centre}</td><td>{voucher.narration}</td></tr>)}</tbody></table></div>}
+          {displayVouchers.length === 0 ? <EmptyState text="No vouchers yet. Create a draft to record a real transaction." /> : <div className="table-scroll"><table><thead><tr><th>Number</th><th>Date</th><th>Type</th><th>Status</th><th>Cost Centre</th><th>Narration</th><th>Query</th></tr></thead><tbody>{displayVouchers.map((voucher) => { const cleanNarr = String(voucher.narration || '').replace(/(\[DISPATCHED:[^\]]+\])(?:\s*\1)+/g, '$1'); return <tr key={voucher.id}><td className="mono">{voucher.number}</td><td>{voucher.date}</td><td>{voucher.type}</td><td><span className={`status ${voucher.status.toLowerCase()}`}>{voucher.status}</span></td><td>{voucher.cost_centre}</td><td>{cleanNarr}</td><td><button type="button" className="button secondary small-button" onClick={() => setQueryVoucher({ id: voucher.id, number: voucher.number })}>Query</button></td></tr>; })}</tbody></table></div>}
+          {props.module !== 'approvals' && queryVoucher && <DocumentQueryModal voucherId={queryVoucher.id} voucherNumber={queryVoucher.number} onClose={() => setQueryVoucher(null)} onChanged={() => { void props.onRefresh(); }} />}
         </section>
       )}
     </section>
@@ -1765,6 +1766,68 @@ function OpeningForm(props: {
     </form>
     )}
     <div className="register-tables">
+      {(() => {
+        const pMap = new Map<string, { name: string; share: number; cashCap: number; assetsBrought: number; assetNotes: string[] }>();
+        register.contributions.forEach((row) => {
+          if (row.status === 'REJECTED') return;
+          const rec = pMap.get(row.partner_name) || { name: row.partner_name, share: 0, cashCap: 0, assetsBrought: 0, assetNotes: [] };
+          rec.share = Number(row.share_percentage || rec.share || 0);
+          rec.cashCap += Number(row.amount || 0);
+          pMap.set(row.partner_name, rec);
+        });
+        register.assets.forEach((asset) => {
+          if (asset.status === 'REJECTED' || asset.acquisition_mode !== 'PARTNER_CONTRIBUTION') return;
+          const owner = String(asset.vendor_or_source || '').trim();
+          if (!owner) return;
+          const rec = pMap.get(owner) || { name: owner, share: 0, cashCap: 0, assetsBrought: 0, assetNotes: [] };
+          rec.assetsBrought += Number(asset.purchase_value || 0);
+          if (asset.asset_name) rec.assetNotes.push(asset.asset_name);
+          pMap.set(owner, rec);
+        });
+        const pRows = Array.from(pMap.values()).sort((a, b) => b.share - a.share || (b.cashCap + b.assetsBrought) - (a.cashCap + a.assetsBrought));
+        if (pRows.length === 0) return null;
+        const cFmt = formatter(props.company.currency);
+        return (
+          <div style={{ marginBottom: '18px' }}>
+            <h4>Partners Equity &amp; Live Profit/Loss Share Summary</h4>
+            <div className="table-scroll">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Partner Name</th>
+                    <th>Share %</th>
+                    <th>Cash / Bank Capital</th>
+                    <th>Assets Brought</th>
+                    <th>Current P&amp;L Share</th>
+                    <th>Net Equity</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {pRows.map((p) => {
+                    const plShare = (liveKpis.netProfit * p.share) / 100;
+                    const netEq = p.cashCap + p.assetsBrought + plShare;
+                    return (
+                      <tr key={p.name}>
+                        <td><strong>{p.name}</strong></td>
+                        <td style={{ color: '#0284c7', fontWeight: 700 }}>{p.share.toFixed(2)}%</td>
+                        <td className="mono">{cFmt.format(p.cashCap)}</td>
+                        <td className="mono">
+                          {cFmt.format(p.assetsBrought)}
+                          {p.assetNotes.length > 0 && (
+                            <div style={{ fontSize: '11px', color: '#64748b', fontFamily: 'inherit' }}>{p.assetNotes.join(', ')}</div>
+                          )}
+                        </td>
+                        <td className="mono" style={{ color: plShare >= 0 ? '#15803d' : '#dc2626', fontWeight: 600 }}>{cFmt.format(plShare)}</td>
+                        <td className="mono"><strong>{cFmt.format(netEq)}</strong></td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        );
+      })()}
       <div><h4>Partner Capital Contributions</h4>{register.contributions.length === 0 ? <p className="muted">No contributions recorded.</p> : <div className="table-scroll"><table><thead><tr><th>Partner</th><th>Share</th><th>Amount</th><th>Date</th><th>Voucher</th><th>Status</th>{isAdmin && <th>Action</th>}</tr></thead><tbody>{register.contributions.map((row) => <tr key={row.id}><td>{row.partner_name}</td><td>{row.share_percentage}%</td><td><strong>{formatter(props.company.currency).format(Number(row.amount))}</strong></td><td>{row.voucher_date}</td><td className="mono">{row.voucher}</td><td><span className={`status ${row.status.toLowerCase()}`}>{row.status}</span></td>{isAdmin && <td><button type="button" className="button secondary small-button" disabled={row.status === 'REJECTED'} onClick={() => { setEditError(''); setEditEntry({ kind: 'contribution', id: row.id, voucher: row.voucher, name: row.partner_name, rate: row.share_percentage, amount: row.amount, voucher_date: row.voucher_date, narration: row.narration || '' }); }}>Edit</button></td>}</tr>)}</tbody></table></div>}</div>
       <div><h4>Fixed Assets Register</h4>{register.assets.length === 0 ? <p className="muted">No fixed assets recorded.</p> : <div className="table-scroll"><table><thead><tr><th>Asset</th><th>Category</th><th>Qty &amp; Rate</th><th>Value</th><th>Source / Mode</th><th>Vendor / Bill #</th><th>Depreciation</th><th>Cost Centre</th><th>Voucher</th><th>Status</th>{isAdmin && <th>Action</th>}</tr></thead><tbody>{register.assets.map((asset) => {
         const qtyNum = Number(asset.quantity || 1);

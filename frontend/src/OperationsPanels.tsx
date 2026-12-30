@@ -4134,6 +4134,8 @@ type BankAccountRow = {
   upi_id?: string;
   active: boolean;
   balance: string;
+  total_inflow?: string;
+  total_outflow?: string;
 };
 
 export function CompanyProfilePanel({
@@ -4734,6 +4736,52 @@ export function CompanyGovernancePanel({
   return <section className="panel">
     <div className="panel-heading"><div><h3>Two-Tier Bank Accounts, FY Period Lock &amp; Audit Trail</h3><p>Control Admin/CA-restricted reserve banks vs operating banks, lock accounting periods, and inspect all audit events.</p></div><button type="button" className="count-chip" style={{ cursor: 'pointer', border: '1px solid #cbd5e1' }} aria-expanded={isAuditOpen} onClick={() => setIsAuditOpen((prev) => !prev)} title={isAuditOpen ? 'Collapse Audit Trail' : 'Expand Audit Trail'}>{audit.length} audit events {isAuditOpen ? '▴' : '▾'}</button></div>
     {error && <div className="error-box">{error}</div>}
+
+    {bankAccounts.length > 0 && (
+      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(260px, 1fr))', gap: '12px', marginBottom: '18px' }}>
+        {bankAccounts.map((bk) => {
+          const bal = Number(bk.balance || 0);
+          const inflow = Number(bk.total_inflow || 0);
+          const outflow = Number(bk.total_outflow || 0);
+          return (
+            <div
+              key={bk.id}
+              style={{
+                border: `1px solid ${bk.is_restricted ? '#c4b5fd' : '#cbd5e1'}`,
+                borderRadius: '12px',
+                padding: '14px 16px',
+                background: '#ffffff',
+                display: 'flex',
+                flexDirection: 'column',
+                gap: '8px',
+                boxShadow: '0 1px 2px rgba(15,23,42,0.04)',
+              }}
+            >
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: '8px' }}>
+                <span style={{ fontSize: '10.5px', fontWeight: 700, padding: '2px 8px', borderRadius: '999px', background: bk.is_restricted ? '#ede9fe' : '#e0f2fe', color: bk.is_restricted ? '#6d28d9' : '#0369a1' }}>
+                  {bk.is_restricted ? 'Admin & CA Restricted' : 'Operating Bank'}
+                </span>
+                <span className="mono" style={{ fontSize: '11px', color: '#64748b', fontWeight: 700 }}>{bk.code}</span>
+              </div>
+              <div>
+                <div style={{ fontWeight: 800, fontSize: '15px', color: '#0f172a' }}>{bk.name}</div>
+                <div style={{ fontSize: '11.5px', color: '#64748b' }}>
+                  {[bk.bank_account_no ? `A/C ${bk.bank_account_no}` : '', bk.bank_ifsc ? `IFSC ${bk.bank_ifsc}` : '', bk.upi_id ? `UPI ${bk.upi_id}` : ''].filter(Boolean).join(' · ') || 'No bank details saved yet'}
+                </div>
+              </div>
+              <div style={{ background: '#f8fafc', borderRadius: '8px', padding: '10px 12px', border: '1px solid #e2e8f0' }}>
+                <div style={{ fontSize: '10px', fontWeight: 700, color: '#64748b', textTransform: 'uppercase', letterSpacing: '0.04em' }}>Current Statement Balance</div>
+                <div className="mono" style={{ fontSize: '19px', fontWeight: 800, color: bal >= 0 ? '#15803d' : '#dc2626', marginTop: '2px' }}>{moneyFmt.format(bal)}</div>
+                <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '11px', color: '#475569', marginTop: '6px', gap: '8px' }}>
+                  <span>Inflow (Dr): <strong>{moneyFmt.format(inflow)}</strong></span>
+                  <span>Outflow (Cr): <strong>{moneyFmt.format(outflow)}</strong></span>
+                </div>
+              </div>
+            </div>
+          );
+        })}
+      </div>
+    )}
 
     <div style={{ display: 'flex', gap: '10px', flexWrap: 'wrap', marginBottom: '16px' }}>
       <button

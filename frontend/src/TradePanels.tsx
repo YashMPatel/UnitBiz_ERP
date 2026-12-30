@@ -3517,25 +3517,25 @@ export function TaxCompliancePanel({ company, costCentre }: { company: CompanyDe
       </div>
 
       <div className="opening-cards" style={{ marginBottom: '16px' }}>
-        <div>
-          <strong>Output Tax Payable</strong>
-          <small style={{ fontSize: '16px', fontWeight: 800, color: '#dc2626' }}>{fmt.format(outTax)}</small>
-          <small>Collected on posted Sales</small>
+        <div style={{ borderLeft: '4px solid #dc2626', background: '#fff' }}>
+          <strong>{isGst ? 'OUTPUT GST (GSTR-1)' : 'OUTPUT TAX PAYABLE'}</strong>
+          <small style={{ fontSize: '18px', fontWeight: 800, color: '#dc2626', fontVariantNumeric: 'tabular-nums' }}>{fmt.format(outTax)}</small>
+          <small>Taxable: {fmt.format(Number(sumR.out_taxable || 0))} · {isGst ? `CGST ${fmt.format(Number(sumR.out_cgst || 0))} · SGST ${fmt.format(Number(sumR.out_sgst || 0))} · IGST ${fmt.format(Number(sumR.out_igst || 0))}` : `Tax ${fmt.format(Number(sumR.out_other || outTax))}`}</small>
         </div>
-        <div>
-          <strong>Eligible Input Tax Credit (ITC)</strong>
-          <small style={{ fontSize: '16px', fontWeight: 800, color: '#15803d' }}>{fmt.format(inTax)}</small>
-          <small>Claimed on posted Purchases</small>
+        <div style={{ borderLeft: '4px solid #16a34a', background: '#fff' }}>
+          <strong>{isGst ? 'ELIGIBLE ITC (GSTR-2B)' : 'INPUT TAX CREDIT'}</strong>
+          <small style={{ fontSize: '18px', fontWeight: 800, color: '#15803d', fontVariantNumeric: 'tabular-nums' }}>{fmt.format(inTax)}</small>
+          <small>Purchases: {fmt.format(Number(sumR.in_taxable || 0))} · {itcPurchases.length} bill(s)</small>
         </div>
-        <div>
-          <strong>Net Tax Cash Payable</strong>
-          <small style={{ fontSize: '16px', fontWeight: 800, color: '#0369a1' }}>{fmt.format(netPayable)}</small>
+        <div style={{ borderLeft: '4px solid #0284c7', background: '#fff' }}>
+          <strong>{isGst ? 'NET GST CASH PAYABLE (3B)' : 'NET TAX PAYABLE'}</strong>
+          <small style={{ fontSize: '18px', fontWeight: 800, color: '#0369a1', fontVariantNumeric: 'tabular-nums' }}>{fmt.format(netPayable)}</small>
           <small>Output Tax minus Eligible ITC</small>
         </div>
-        <div>
-          <strong>Closing ITC Carry Forward</strong>
-          <small style={{ fontSize: '16px', fontWeight: 800, color: '#7c3aed' }}>{fmt.format(itcCf)}</small>
-          <small>Excess input credit available</small>
+        <div style={{ borderLeft: '4px solid #7c3aed', background: '#fff' }}>
+          <strong>CLOSING ITC CREDIT</strong>
+          <small style={{ fontSize: '18px', fontWeight: 800, color: '#7c3aed', fontVariantNumeric: 'tabular-nums' }}>{fmt.format(itcCf)}</small>
+          <small>B2B Invoices: {b2bSales.length} · B2C: {b2cSales.length}</small>
         </div>
       </div>
 
@@ -3611,7 +3611,7 @@ export function TaxCompliancePanel({ company, costCentre }: { company: CompanyDe
         hsnSummary.length === 0 ? <div className="empty-state"><span>No HSN / Tax Code lines in selected period.</span></div> : (
           <div className="table-scroll">
             <table>
-              <thead><tr><th>{isGst ? 'HSN / SAC' : 'Tax / Item Code'}</th><th>Description</th><th>Unit</th><th>Rate %</th><th>Total Qty</th><th>Taxable Value</th><th>Est. Tax</th><th>Total Value</th></tr></thead>
+              <thead><tr><th>{isGst ? 'HSN / SAC' : 'Tax / Item Code'}</th><th>Description</th><th>Unit</th><th>Rate %</th><th>Total Qty</th><th>Taxable Value</th>{isGst ? <><th>CGST</th><th>SGST</th><th>IGST</th></> : <th>Tax Amount</th>}<th>Total Value</th></tr></thead>
               <tbody>
                 {hsnSummary.map((r, i) => (
                   <tr key={`${r.hsn_code}-${r.unit}-${i}`}>
@@ -3621,7 +3621,11 @@ export function TaxCompliancePanel({ company, costCentre }: { company: CompanyDe
                     <td className="mono">{r.tax_rate}%</td>
                     <td className="mono">{r.quantity}</td>
                     <td className="mono">{fmt.format(Number(r.taxable_value))}</td>
-                    <td className="mono">{fmt.format(Number(r.tax_amount))}</td>
+                    {isGst ? <>
+                      <td className="mono">{fmt.format(Number(r.cgst || 0))}</td>
+                      <td className="mono">{fmt.format(Number(r.sgst || 0))}</td>
+                      <td className="mono">{fmt.format(Number(r.igst || 0))}</td>
+                    </> : <td className="mono">{fmt.format(Number(r.tax_amount))}</td>}
                     <td className="mono"><strong>{fmt.format(Number(r.total_value))}</strong></td>
                   </tr>
                 ))}

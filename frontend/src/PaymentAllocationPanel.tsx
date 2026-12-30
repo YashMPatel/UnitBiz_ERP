@@ -191,14 +191,16 @@ export function PaymentAllocationPanel({
 
       {error && <div className="error-box" style={{ marginBottom: '12px' }}>{error}</div>}
 
-      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))', gap: '10px', marginBottom: '14px' }}>
-        <div className="stat-card" style={{ borderLeft: '4px solid #0284c7' }}>
-          <span className="eyebrow">Open {kind === 'RECEIVABLE' ? 'Receivable' : 'Payable'} Balance</span>
-          <strong>{fmt.format(Number(summary.total_open_due || 0))}</strong>
+      <div className="opening-cards" style={{ marginBottom: '14px', marginTop: '4px' }}>
+        <div style={{ borderLeft: '4px solid #0284c7', background: '#fff' }}>
+          <strong>OPEN {kind === 'RECEIVABLE' ? 'RECEIVABLE' : 'PAYABLE'} BALANCE</strong>
+          <small style={{ fontSize: '18px', fontWeight: 800, color: '#0284c7', fontVariantNumeric: 'tabular-nums' }}>{fmt.format(Number(summary.total_open_due || 0))}</small>
+          <small>Unsettled balance across open invoices</small>
         </div>
-        <div className="stat-card" style={{ borderLeft: '4px solid #d97706' }}>
-          <span className="eyebrow">Unallocated {kind === 'RECEIVABLE' ? 'Receipts' : 'Payments'}</span>
-          <strong>{fmt.format(Number(summary.total_unallocated || 0))}</strong>
+        <div style={{ borderLeft: '4px solid #d97706', background: '#fff' }}>
+          <strong>UNALLOCATED {kind === 'RECEIVABLE' ? 'RECEIPTS' : 'PAYMENTS'}</strong>
+          <small style={{ fontSize: '18px', fontWeight: 800, color: '#b45309', fontVariantNumeric: 'tabular-nums' }}>{fmt.format(Number(summary.total_unallocated || 0))}</small>
+          <small>Available on-account balance to knock off</small>
         </div>
       </div>
 

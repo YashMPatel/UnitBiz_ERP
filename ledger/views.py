@@ -4550,7 +4550,9 @@ def bank_accounts(request, company_id):
                 totals = GLEntry.objects.filter(company=company, account=acc).aggregate(
                     debit=Sum("debit"), credit=Sum("credit")
                 )
-                bal = (totals["debit"] or Decimal("0.00")) - (totals["credit"] or Decimal("0.00"))
+                inflow = totals["debit"] or Decimal("0.00")
+                outflow = totals["credit"] or Decimal("0.00")
+                bal = inflow - outflow
                 rows.append({
                     "id": acc.id,
                     "code": acc.code,
@@ -4564,6 +4566,8 @@ def bank_accounts(request, company_id):
                     "upi_id": acc.upi_id,
                     "active": acc.active,
                     "balance": str(bal),
+                    "total_inflow": str(inflow),
+                    "total_outflow": str(outflow),
                 })
             return JsonResponse(rows, safe=False)
 
@@ -6384,10 +6388,24 @@ def tax_returns(request, company_id):
                         "hsn_code": hsn, "unit": unit, "tax_rate": str(rate_dec),
                         "description": str(ln.get("item_name") or ""),
                         "quantity": Decimal("0.000"), "taxable_value": Decimal("0.00"),
+                        "cgst": Decimal("0.00"), "sgst": Decimal("0.00"),
+                        "igst": Decimal("0.00"), "other_tax": Decimal("0.00"),
                         "tax_amount": Decimal("0.00"), "total_value": Decimal("0.00"),
                     })
+                    if igst > 0:
+                        l_igst, l_cgst, l_sgst, l_oth = l_tax, Decimal("0.00"), Decimal("0.00"), Decimal("0.00")
+                    elif v.company.tax_regime == "GST":
+                        l_cgst = (l_tax / Decimal("2")).quantize(Decimal("0.01"))
+                        l_sgst = (l_tax - l_cgst).quantize(Decimal("0.01"))
+                        l_igst, l_oth = Decimal("0.00"), Decimal("0.00")
+                    else:
+                        l_igst, l_cgst, l_sgst, l_oth = Decimal("0.00"), Decimal("0.00"), Decimal("0.00"), l_tax
                     rec["quantity"] += qty
                     rec["taxable_value"] += lt_val
+                    rec["cgst"] += l_cgst
+                    rec["sgst"] += l_sgst
+                    rec["igst"] += l_igst
+                    rec["other_tax"] += l_oth
                     rec["tax_amount"] += l_tax
                     rec["total_value"] += (lt_val + l_tax)
             else:
@@ -6426,6 +6444,10 @@ def tax_returns(request, company_id):
                     "tax_rate": r["tax_rate"],
                     "quantity": str(r["quantity"].quantize(Decimal("0.001"))),
                     "taxable_value": str(r["taxable_value"].quantize(Decimal("0.01"))),
+                    "cgst": str(r["cgst"].quantize(Decimal("0.01"))),
+                    "sgst": str(r["sgst"].quantize(Decimal("0.01"))),
+                    "igst": str(r["igst"].quantize(Decimal("0.01"))),
+                    "other_tax": str(r["other_tax"].quantize(Decimal("0.01"))),
                     "tax_amount": str(r["tax_amount"].quantize(Decimal("0.01"))),
                     "total_value": str(r["total_value"].quantize(Decimal("0.01"))),
                 }

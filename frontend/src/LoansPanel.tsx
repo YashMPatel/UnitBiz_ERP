@@ -215,22 +215,26 @@ export function LoansPanel({
 
       {error && <div className="error-box" style={{ marginBottom: '12px' }}>{error}</div>}
 
-      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(170px, 1fr))', gap: '10px', marginBottom: '14px' }}>
-        <div className="stat-card" style={{ borderLeft: '4px solid #0284c7' }}>
-          <span className="eyebrow">Total Borrowed</span>
-          <strong>{fmt.format(Number(summary.total_borrowed || 0))}</strong>
+      <div className="opening-cards" style={{ marginBottom: '14px', marginTop: '4px' }}>
+        <div style={{ borderLeft: '4px solid #0284c7', background: '#fff' }}>
+          <strong>TOTAL BORROWED</strong>
+          <small style={{ fontSize: '18px', fontWeight: 800, color: '#0284c7', fontVariantNumeric: 'tabular-nums' }}>{fmt.format(Number(summary.total_borrowed || 0))}</small>
+          <small>Cumulative principal received</small>
         </div>
-        <div className="stat-card" style={{ borderLeft: '4px solid #16a34a' }}>
-          <span className="eyebrow">Principal Repaid</span>
-          <strong>{fmt.format(Number(summary.total_repaid || 0))}</strong>
+        <div style={{ borderLeft: '4px solid #16a34a', background: '#fff' }}>
+          <strong>PRINCIPAL REPAID</strong>
+          <small style={{ fontSize: '18px', fontWeight: 800, color: '#15803d', fontVariantNumeric: 'tabular-nums' }}>{fmt.format(Number(summary.total_repaid || 0))}</small>
+          <small>Posted against 2000 Loans Payable</small>
         </div>
-        <div className="stat-card" style={{ borderLeft: '4px solid #d97706' }}>
-          <span className="eyebrow">Interest Paid</span>
-          <strong>{fmt.format(Number(summary.total_interest || 0))}</strong>
+        <div style={{ borderLeft: '4px solid #d97706', background: '#fff' }}>
+          <strong>INTEREST PAID</strong>
+          <small style={{ fontSize: '18px', fontWeight: 800, color: '#b45309', fontVariantNumeric: 'tabular-nums' }}>{fmt.format(Number(summary.total_interest || 0))}</small>
+          <small>Booked to 5400 Finance Charges</small>
         </div>
-        <div className="stat-card" style={{ borderLeft: '4px solid #7c3aed' }}>
-          <span className="eyebrow">Outstanding ({summary.active_count} Active)</span>
-          <strong>{fmt.format(Number(summary.total_outstanding || 0))}</strong>
+        <div style={{ borderLeft: '4px solid #7c3aed', background: '#fff' }}>
+          <strong>OUTSTANDING ({summary.active_count} ACTIVE)</strong>
+          <small style={{ fontSize: '18px', fontWeight: 800, color: '#7c3aed', fontVariantNumeric: 'tabular-nums' }}>{fmt.format(Number(summary.total_outstanding || 0))}</small>
+          <small>Remaining principal payable</small>
         </div>
       </div>
 

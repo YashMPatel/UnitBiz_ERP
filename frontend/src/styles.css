@@ -1757,6 +1757,13 @@ tbody tr:last-child td {
   line-height: 1.45;
 }
 
+.table-scroll thead th {
+  position: sticky;
+  top: 0;
+  background: #f8fafc;
+  z-index: 2;
+}
+
 .stat-card {
   display: flex;
   flex-direction: column;

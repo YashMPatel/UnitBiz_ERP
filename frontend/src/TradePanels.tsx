@@ -3056,6 +3056,7 @@ export function PaymentsPanel(props: PanelProps) {
   const [showPayModal, setShowPayModal] = useState(false);
   const [showRecoModal, setShowRecoModal] = useState(false);
   const [printPay, setPrintPay] = useState<VoucherRow | null>(null);
+  const [payTab, setPayTab] = useState<'entries' | 'allocations' | 'reco'>('entries');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [idemKey, setIdemKey] = useState(() => newIdemKey());
@@ -3168,25 +3169,54 @@ export function PaymentsPanel(props: PanelProps) {
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
+      <div style={{ display: 'flex', gap: '10px', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between' }}>
+        <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+          <button
+            type="button"
+            className={payTab === 'entries' ? 'button primary' : 'button secondary'}
+            onClick={() => setPayTab('entries')}
+          >
+            Payment Entries ({payVouchers.length})
+          </button>
+          <button
+            type="button"
+            className={payTab === 'allocations' ? 'button primary' : 'button secondary'}
+            onClick={() => setPayTab('allocations')}
+          >
+            Bill-by-Bill Allocation
+          </button>
+          <button
+            type="button"
+            className={payTab === 'reco' ? 'button primary' : 'button secondary'}
+            onClick={() => setPayTab('reco')}
+          >
+            Bank Reconciliation ({recos.length})
+          </button>
+        </div>
+        <div className="button-row">
+          <button type="button" className="button secondary" onClick={() => { setError(''); setShowRecoModal(true); }}>
+            <Landmark size={15} /> Reconcile Bank / UTR
+          </button>
+          <button type="button" className="button primary" onClick={() => { setError(''); setShowPayModal(true); }}>
+            <Plus size={15} /> + Make / Receive Payment
+          </button>
+        </div>
+      </div>
+
+      {error && <div className="error-box">{error}</div>}
+
+      {payTab === 'entries' && (
       <section className="panel">
         <div className="panel-heading">
           <div>
-            <h3>Customer Receipts, Supplier Payments &amp; Bank Reconciliation</h3>
-            <p>Settle receivables/payables against posted invoices &amp; match UTR / Cheque numbers with bank cleared dates.</p>
+            <h3>Customer Receipts, Supplier Payments &amp; Bank Transfers</h3>
+            <p>All posted and draft receipts, vendor payments &amp; contra bank transfers in one compact scrollable view.</p>
           </div>
-          <div className="button-row">
-            <button type="button" className="button secondary" onClick={() => { setError(''); setShowRecoModal(true); }}>
-              <Landmark size={15} /> Reconcile Bank / UTR
-            </button>
-            <button type="button" className="button primary" onClick={() => { setError(''); setShowPayModal(true); }}>
-              <Plus size={15} /> + Make / Receive Payment
-            </button>
-          </div>
+          <span className="count-chip">{payVouchers.length} entries</span>
         </div>
 
-        {error && <div className="error-box">{error}</div>}
         {payVouchers.length === 0 ? <div className="empty-state"><span>No payment or receipt entries yet.</span></div> : (
-          <div className="table-scroll">
+          <div className="table-scroll" style={{ maxHeight: '540px', overflowY: 'auto' }}>
             <table>
               <thead><tr><th>Voucher #</th><th>Date</th><th>Type</th><th>Party</th><th>Mode</th><th>UTR / Cheque</th><th>Amount</th><th>Status</th><th>Actions</th></tr></thead>
               <tbody>
@@ -3217,11 +3247,13 @@ export function PaymentsPanel(props: PanelProps) {
           </div>
         )}
       </section>
+      )}
 
+      {payTab === 'reco' && (
       <section className="panel">
         <div className="panel-heading"><div><h3>Bank Reconciliation Register ({recos.length})</h3><p>UTR / Cheque matching and cleared dates on posted bank vouchers.</p></div></div>
         {recos.length === 0 ? <div className="empty-state"><span>No bank reconciliations recorded yet.</span></div> : (
-          <div className="table-scroll">
+          <div className="table-scroll" style={{ maxHeight: '540px', overflowY: 'auto' }}>
             <table>
               <thead><tr><th>Date</th><th>Voucher</th><th>Party</th><th>Bank A/C</th><th>UTR / Cheque</th><th>Cleared Date</th><th>Amount</th><th>Status</th></tr></thead>
               <tbody>
@@ -3238,6 +3270,7 @@ export function PaymentsPanel(props: PanelProps) {
           </div>
         )}
       </section>
+      )}
 
       {showPayModal && (
         <div className="modal-backdrop">
@@ -3337,12 +3370,14 @@ export function PaymentsPanel(props: PanelProps) {
         </div>
       )}
 
-      <PaymentAllocationPanel
-        company={props.company}
-        onMessage={props.onMessage}
-        onRefresh={async () => { await Promise.all([refresh(), props.onRefresh()]); }}
-        refreshKey={vouchers.length}
-      />
+      {payTab === 'allocations' && (
+        <PaymentAllocationPanel
+          company={props.company}
+          onMessage={props.onMessage}
+          onRefresh={async () => { await Promise.all([refresh(), props.onRefresh()]); }}
+          refreshKey={vouchers.length}
+        />
+      )}
 
       {printPay && (
         <div className="print-preview">

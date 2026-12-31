@@ -1324,7 +1324,8 @@ def delete_voucher_view(request, voucher_id):
                     "vehicle_no", "lr_number", "lr_no", "transporter", "eway_bill_no",
                     "dispatch_date", "dispatch_status", "gross_weight", "tare_weight",
                     "net_weight", "transport_mode", "delivery_note", "total_parcels",
-                    "dispatched_from", "selected_pieces", "line_pack_notes",
+                    "dispatched_from", "selected_pieces", "cut_pieces", "parcel_groups",
+                    "line_pack_notes",
                 }
                 with transaction.atomic():
                     voucher = Voucher.objects.select_for_update().get(pk=voucher_id)
@@ -1357,6 +1358,7 @@ def delete_voucher_view(request, voucher_id):
                         if len(lot_objs) != len(merged_alloc_map):
                             raise ValidationError("One or more selected dispatch lots do not belong to this company.")
                         selected_pieces_in = merged_meta.get("selected_pieces") if isinstance(merged_meta.get("selected_pieces"), dict) else {}
+                        cut_pieces_in = merged_meta.get("cut_pieces") if isinstance(merged_meta.get("cut_pieces"), dict) else {}
                         for lid, qty in merged_alloc_map.items():
                             lt = lot_objs[lid]
                             if lt.available_quantity < qty:
@@ -1364,6 +1366,7 @@ def delete_voucher_view(request, voucher_id):
                                     f"Insufficient stock in lot {lt.lot_number}; available {lt.available_quantity} {lt.item.unit}."
                                 )
                             raw_pnos = selected_pieces_in.get(str(lid)) or selected_pieces_in.get(lid)
+                            raw_cuts = (cut_pieces_in.get(str(lid)) or cut_pieces_in.get(lid) or {}) if isinstance(cut_pieces_in, dict) else {}
                             if isinstance(raw_pnos, list) and raw_pnos:
                                 pnos = [int(p) for p in raw_pnos]
                                 pcs = list(LotPiece.objects.filter(lot=lt, piece_no__in=pnos))
@@ -1372,7 +1375,18 @@ def delete_voucher_view(request, voucher_id):
                                 bad_pcs = [p.piece_no for p in pcs if p.status != LotPiece.Status.IN_STOCK]
                                 if bad_pcs:
                                     raise ValidationError(f"Pieces {bad_pcs} in lot {lt.lot_number} are already dispatched or void.")
-                                pc_sum = sum((p.quantity for p in pcs), _Dec("0.000"))
+                                pc_sum = _Dec("0.000")
+                                for p in pcs:
+                                    c_raw = raw_cuts.get(str(p.piece_no)) if isinstance(raw_cuts, dict) else None
+                                    if c_raw is not None and str(c_raw).strip() != "":
+                                        c_qty = _Dec(str(c_raw)).quantize(_Dec("0.001"))
+                                        if not c_qty.is_finite() or c_qty <= 0 or c_qty > p.quantity:
+                                            raise ValidationError(
+                                                f"Cut qty {c_qty} for piece /{p.piece_no} in lot {lt.lot_number} must be between 0 and {p.quantity}."
+                                            )
+                                        pc_sum += c_qty
+                                    else:
+                                        pc_sum += p.quantity
                                 if pc_sum != qty:
                                     raise ValidationError(
                                         f"Selected sticker qty ({pc_sum}) in lot {lt.lot_number} must equal allocated qty ({qty})."
@@ -1446,6 +1460,72 @@ def delete_voucher_view(request, voucher_id):
                                 company=membership.company, metadata=merged_meta, alloc_by_item=persisted_out,
                             )
                         voucher.narration = f"{base_narr} [DISPATCHED: {lr_val}]".strip()
+                        # Optional two-stage GL posting: post Inventory/COGS GL right at Dispatch Challan stage
+                        if payload.get("post_challan_gl") and voucher.status == Voucher.Status.DRAFT and not merged_meta.get("challan_gl_posted"):
+                            from decimal import Decimal as _Dec2
+                            from .models import LotPiece as _LP
+                            _check_fiscal_year(membership.company, voucher.voucher_date)
+                            # Recompute exact COGS from persisted OUT allocations & post 5300/1200 GL atomically
+                            out_allocs = list(
+                                VoucherLotAllocation.objects.select_related("lot")
+                                .filter(voucher=voucher, direction=VoucherLotAllocation.Direction.OUT)
+                            )
+                            sel_pcs_m = merged_meta.get("selected_pieces") if isinstance(merged_meta.get("selected_pieces"), dict) else {}
+                            cut_pcs_m = merged_meta.get("cut_pieces") if isinstance(merged_meta.get("cut_pieces"), dict) else {}
+                            cut_restores = {}
+                            challan_cogs = _Dec2("0.00")
+                            for alloc in out_allocs:
+                                lt = InventoryLot.objects.select_for_update().get(pk=alloc.lot_id, company=membership.company)
+                                if lt.available_quantity < alloc.quantity:
+                                    raise ValidationError(f"Insufficient stock in lot {lt.lot_number}; available {lt.available_quantity}.")
+                                raw_pnos = sel_pcs_m.get(str(lt.id)) or sel_pcs_m.get(lt.id)
+                                raw_cuts = (cut_pcs_m.get(str(lt.id)) or cut_pcs_m.get(lt.id) or {}) if isinstance(cut_pcs_m, dict) else {}
+                                if isinstance(raw_pnos, list) and raw_pnos:
+                                    pcs_objs = list(_LP.objects.select_for_update().filter(lot=lt, piece_no__in=[int(x) for x in raw_pnos]))
+                                    for p in pcs_objs:
+                                        if p.status != _LP.Status.IN_STOCK:
+                                            raise ValidationError(f"Piece /{p.piece_no} in lot {lt.lot_number} is already dispatched.")
+                                        c_raw = raw_cuts.get(str(p.piece_no)) if isinstance(raw_cuts, dict) else None
+                                        c_qty = _Dec2(str(c_raw)).quantize(_Dec2("0.001")) if (c_raw is not None and str(c_raw).strip() != "") else p.quantity
+                                        if c_qty <= 0 or c_qty > p.quantity:
+                                            raise ValidationError(f"Invalid cut qty {c_qty} for /{p.piece_no} in {lt.lot_number}.")
+                                        if c_qty < p.quantity:
+                                            orig_q = p.quantity
+                                            p.quantity = (p.quantity - c_qty).quantize(_Dec2("0.001"))
+                                            p.notes = f"{p.notes} | OPEN/CUT -{c_qty:g} ({voucher.number}, was {orig_q:g})".strip(" |")[:200]
+                                            p.save(update_fields=["quantity", "notes"])
+                                            cut_restores.setdefault(str(lt.id), {})[str(p.piece_no)] = str(c_qty)
+                                        else:
+                                            p.status = _LP.Status.DISPATCHED
+                                            p.dispatched_voucher = voucher
+                                            p.dispatched_date = voucher.voucher_date
+                                            p.save(update_fields=["status", "dispatched_voucher", "dispatched_date"])
+                                lt.available_quantity -= alloc.quantity
+                                lt.save(update_fields=["available_quantity"])
+                                StockMovement.objects.create(
+                                    company=membership.company, lot=lt, voucher=voucher,
+                                    quantity_in=_Dec2("0.000"), quantity_out=alloc.quantity, created_by=request.user,
+                                )
+                                challan_cogs += (alloc.quantity * lt.unit_cost).quantize(_Dec2("0.01"))
+                            # Ensure balanced COGS / Inventory GL entries exist and post immediately
+                            if challan_cogs > 0:
+                                cogs_line = VoucherLine.objects.filter(voucher=voucher, account__code="5300").first()
+                                inv_line = VoucherLine.objects.filter(voucher=voucher, account__code="1200").first()
+                                if cogs_line and inv_line:
+                                    GLEntry.objects.filter(voucher=voucher, account__code__in=["5300", "1200"]).delete()
+                                    GLEntry.objects.create(
+                                        company=membership.company, voucher=voucher, line=cogs_line,
+                                        account=cogs_line.account, cost_centre=voucher.cost_centre,
+                                        debit=cogs_line.debit, credit=cogs_line.credit,
+                                    )
+                                    GLEntry.objects.create(
+                                        company=membership.company, voucher=voucher, line=inv_line,
+                                        account=inv_line.account, cost_centre=voucher.cost_centre,
+                                        debit=inv_line.debit, credit=inv_line.credit,
+                                    )
+                            merged_meta["challan_gl_posted"] = True
+                            merged_meta["challan_cogs_amount"] = str(challan_cogs)
+                            merged_meta["cut_piece_restores"] = cut_restores
                     else:
                         voucher.narration = base_narr
                     voucher.metadata = merged_meta
@@ -4365,6 +4445,101 @@ def _next_unique_production_refs(company, bom_code):
     return order_no, lot_no
 
 
+@api_view(["GET"])
+@permission_classes([IsAuthenticated])
+def mrp_check(request, company_id):
+    """Calculate raw material requirements, live stock, draft reservations, shortages & max producible qty for a BOM."""
+    try:
+        membership = _membership(request.user, company_id)
+        if not (_has_module_access(membership, "production") or _has_module_access(membership, "stock")):
+            return _error(PermissionDenied("Your role does not have access to MRP check."))
+        bom_id = request.query_params.get("bom_id")
+        if not bom_id:
+            raise ValidationError("Select a BOM to run MRP check.")
+        bom = BillOfMaterials.objects.select_related("output_item").get(company=membership.company, pk=bom_id)
+        raw_qty = request.query_params.get("quantity")
+        bom_base = bom.output_quantity if bom.output_quantity > 0 else Decimal("1.000")
+        target_qty = Decimal(str(raw_qty or bom_base)).quantize(Decimal("0.001"))
+        if not target_qty.is_finite() or target_qty <= 0:
+            raise ValidationError("Planned quantity must be greater than 0.")
+        components = []
+        total_est_raw = Decimal("0.00")
+        max_batches = None
+        shortages = 0
+        for line in bom.lines.select_related("item"):
+            is_util = line.item.category == InventoryItem.Category.UTILITY
+            waste_mult = Decimal("1") + ((line.wastage_percent or Decimal("0.00")) / Decimal("100"))
+            per_batch = (line.quantity * waste_mult).quantize(Decimal("0.001"))
+            req_qty = ((per_batch * target_qty) / bom_base).quantize(Decimal("0.001"))
+            avail = InventoryLot.objects.filter(
+                company=membership.company, item=line.item, available_quantity__gt=0
+            ).aggregate(total=Sum("available_quantity"))["total"] or Decimal("0.000")
+            reserved = (
+                ProductionMaterial.objects.filter(
+                    lot__company=membership.company,
+                    lot__item=line.item,
+                    order__company=membership.company,
+                    order__status=ProductionOrder.Status.DRAFT,
+                )
+                .exclude(order__voucher__status="REJECTED")
+                .aggregate(total=Sum("quantity"))["total"]
+                or Decimal("0.000")
+            )
+            eff_avail = max(Decimal("0.000"), (avail - reserved).quantize(Decimal("0.001")))
+            shortage = Decimal("0.000") if is_util else max(Decimal("0.000"), (req_qty - eff_avail).quantize(Decimal("0.001")))
+            if shortage > 0:
+                shortages += 1
+            if not is_util and per_batch > 0:
+                b_cnt = int(eff_avail // per_batch)
+                max_batches = b_cnt if max_batches is None else min(max_batches, b_cnt)
+            latest_lot = InventoryLot.objects.filter(company=membership.company, item=line.item, unit_cost__gt=0).order_by("-received_date", "-id").first()
+            est_rate = latest_lot.unit_cost if latest_lot else (line.item.selling_rate or Decimal("0.00"))
+            est_cost = (Decimal("0.00") if is_util else (req_qty * est_rate)).quantize(Decimal("0.01"))
+            total_est_raw += est_cost
+            components.append({
+                "item_id": line.item_id,
+                "sku": line.item.sku,
+                "name": line.item.name,
+                "unit": line.item.unit,
+                "is_utility": is_util,
+                "wastage_percent": str(line.wastage_percent or Decimal("0.00")),
+                "per_batch_qty": str(per_batch),
+                "required_qty": str(req_qty),
+                "available_qty": str(avail),
+                "reserved_qty": str(reserved),
+                "effective_available": str(eff_avail),
+                "shortage_qty": str(shortage),
+                "status": "UTILITY" if is_util else ("SHORTAGE" if shortage > 0 else "OK"),
+                "est_rate": str(est_rate.quantize(Decimal("0.01"))),
+                "est_cost": str(est_cost),
+            })
+        max_producible = (Decimal(max_batches or 0) * bom_base).quantize(Decimal("0.001")) if max_batches is not None else target_qty
+        est_labor = ((bom.labor_cost or Decimal("0.00")) * (target_qty / bom_base)).quantize(Decimal("0.01"))
+        est_overhead = ((bom.overhead_cost or Decimal("0.00")) * (target_qty / bom_base)).quantize(Decimal("0.01"))
+        est_total = (total_est_raw + est_labor + est_overhead).quantize(Decimal("0.01"))
+        est_unit = (est_total / target_qty).quantize(Decimal("0.01"))
+        return JsonResponse({
+            "bom_id": bom.id,
+            "bom_code": bom.code,
+            "output_item_name": bom.output_item.name,
+            "output_unit": bom.output_item.unit,
+            "target_qty": str(target_qty),
+            "max_producible_qty": str(max_producible),
+            "shortage_count": shortages,
+            "ready_to_produce": shortages == 0,
+            "est_raw_cost": str(total_est_raw),
+            "est_labor_cost": str(est_labor),
+            "est_overhead_cost": str(est_overhead),
+            "est_total_cost": str(est_total),
+            "est_unit_cost": str(est_unit),
+            "components": components,
+        })
+    except (Membership.DoesNotExist, BillOfMaterials.DoesNotExist, ValueError, InvalidOperation, ValidationError, PermissionDenied) as exc:
+        if isinstance(exc, BillOfMaterials.DoesNotExist):
+            return JsonResponse({"error": "BOM not found."}, status=404)
+        return _error(exc if isinstance(exc, (ValidationError, PermissionDenied)) else ValidationError(str(exc)))
+
+
 @api_view(["GET", "POST"])
 @permission_classes([IsAuthenticated])
 def production_orders(request, company_id):
@@ -4519,7 +4694,24 @@ def production_orders(request, company_id):
         net_total = (total_raw_cost + labor_total + overhead_total).quantize(Decimal("0.01"))
         if net_total <= 0:
             raise ValidationError("Total production cost (raw material, labour, or overhead) must be greater than 0.00.")
-        unit_cost_val = (net_total / output_qty).quantize(Decimal("0.0001"))
+
+        # Optional Scrap / Waste Item Inventory Recovery (reduces net FG cost & stays 100% GL balanced!)
+        scrap_item_id = payload.get("scrap_item_id") or None
+        scrap_qty = Decimal(str(payload.get("scrap_qty", "0") or "0")).quantize(Decimal("0.001"))
+        scrap_value = Decimal(str(payload.get("scrap_value", "0") or "0")).quantize(Decimal("0.01"))
+        if not scrap_qty.is_finite() or scrap_qty < 0 or not scrap_value.is_finite() or scrap_value < 0:
+            raise ValidationError("Scrap quantity and scrap recovery value cannot be negative.")
+        scrap_item = None
+        if scrap_item_id and scrap_qty > 0:
+            scrap_item = InventoryItem.objects.get(company=membership.company, pk=int(scrap_item_id))
+            if scrap_value >= net_total:
+                raise ValidationError("Scrap recovery value must be less than total production cost.")
+        else:
+            scrap_qty = Decimal("0.000")
+            scrap_value = Decimal("0.00")
+
+        fg_net_cost = (net_total - scrap_value).quantize(Decimal("0.01"))
+        unit_cost_val = (fg_net_cost / output_qty).quantize(Decimal("0.0001"))
 
         auto_order_no, auto_lot_no = _next_unique_production_refs(membership.company, bom.code)
         order_number = str(payload.get("order_number", "")).strip() or auto_order_no
@@ -4570,17 +4762,47 @@ def production_orders(request, company_id):
             )
             if not created:
                 raise ValidationError("Production output lot already exists; output lots are never pooled.")
-            gl_lines = [{"account_code": "1200", "debit": str(net_total), "credit": "0"}]
+            gl_lines = [{"account_code": "1200", "debit": str(fg_net_cost), "credit": "0", "description": f"FG output ({order.output_lot})"}]
+            lot_allocations = [
+                *[{"lot_id": lot.id, "quantity": str(quantity), "direction": "OUT"} for lot, quantity in selected_lots],
+                {"lot_id": output_lot.id, "quantity": str(output_qty), "direction": "IN"},
+            ]
+            if scrap_item and scrap_qty > 0:
+                scrap_unit_cost = (scrap_value / scrap_qty).quantize(Decimal("0.0001")) if scrap_value > 0 else Decimal("0.0000")
+                scrap_lot_no = f"SCRAP-{order.order_number}"
+                scrap_lot, sc_created = InventoryLot.objects.get_or_create(
+                    company=membership.company, lot_number=scrap_lot_no,
+                    defaults={
+                        "item": scrap_item, "created_by": request.user,
+                        "received_date": post_date, "available_quantity": Decimal("0.000"),
+                        "unit_cost": scrap_unit_cost,
+                        "work_type": InventoryLot.WorkType.MFG,
+                        "lot_category": InventoryLot.LotCategory.RM,
+                        "bill_ref": order.order_number,
+                        "batch_specs": f"Scrap recovered from {order.order_number}"[:120],
+                    },
+                )
+                if not sc_created:
+                    scrap_lot_no = f"SCRAP-{order.order_number}-{order.id}"
+                    scrap_lot = InventoryLot.objects.create(
+                        company=membership.company, lot_number=scrap_lot_no,
+                        item=scrap_item, created_by=request.user,
+                        received_date=post_date, available_quantity=Decimal("0.000"),
+                        unit_cost=scrap_unit_cost,
+                        work_type=InventoryLot.WorkType.MFG,
+                        lot_category=InventoryLot.LotCategory.RM,
+                        bill_ref=order.order_number,
+                        batch_specs=f"Scrap recovered from {order.order_number}"[:120],
+                    )
+                lot_allocations.append({"lot_id": scrap_lot.id, "quantity": str(scrap_qty), "direction": "IN"})
+                if scrap_value > 0:
+                    gl_lines.append({"account_code": "1200", "debit": str(scrap_value), "credit": "0", "description": f"Scrap recovery ({scrap_lot.lot_number})"})
             if total_raw_cost > 0:
                 gl_lines.append({"account_code": "1200", "debit": "0", "credit": str(total_raw_cost)})
             if labor_total > 0:
                 gl_lines.append({"account_code": "5200", "debit": "0", "credit": str(labor_total)})
             if overhead_total > 0:
                 gl_lines.append({"account_code": "5100", "debit": "0", "credit": str(overhead_total)})
-            lot_allocations = [
-                *[{"lot_id": lot.id, "quantity": str(quantity), "direction": "OUT"} for lot, quantity in selected_lots],
-                {"lot_id": output_lot.id, "quantity": str(output_qty), "direction": "IN"},
-            ]
             idempotency_ref = payload.get("reference") or request.headers.get("Idempotency-Key") or None
             voucher = create_draft(
                 company=membership.company, actor=request.user, voucher_type="INV",
@@ -5127,8 +5349,12 @@ def proforma_detail(request, company_id, proforma_id):
         pi.delete()
         return Response(status=204)
 
+    prev_status = pi.status
     data = request.data or {}
     from decimal import Decimal as _Dec, InvalidOperation as _InvOp
+    if "status" in data and str(data["status"]).upper() == ProformaInvoice.Status.APPROVED:
+        if not (_has_module_access(membership, "approvals") or membership.role in {Membership.Role.ADMIN, Membership.Role.OWNER, Membership.Role.MANAGER, Membership.Role.GM, Membership.Role.CEO, Membership.Role.CA, Membership.Role.ACCOUNTANT}):
+            return _error(PermissionDenied("Only Admin, Manager, Accountant or CA can approve a Proforma Invoice."))
     for field in ("payment_mode", "tax_type", "narration", "status"):
         if field in data:
             setattr(pi, field, data[field])
@@ -5184,6 +5410,12 @@ def proforma_detail(request, company_id, proforma_id):
         else:
             pi.converted_voucher = None
     pi.save()
+    if prev_status != ProformaInvoice.Status.APPROVED and pi.status == ProformaInvoice.Status.APPROVED:
+        AuditLog.objects.create(
+            company=membership.company, actor=request.user, action="PROFORMA_APPROVED",
+            entity_type="ProformaInvoice", entity_id=str(pi.pk),
+            details={"number": pi.number, "party": pi.party.name, "gross_amount": str(pi.gross_amount)},
+        )
     return Response(_serialize_proforma(pi))
 
 

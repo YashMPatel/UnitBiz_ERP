@@ -664,7 +664,8 @@ class AuditLog(models.Model):
 
 class ProformaInvoice(models.Model):
     class Status(models.TextChoices):
-        OPEN = "OPEN", "Open"
+        OPEN = "OPEN", "Open (Pending Check)"
+        APPROVED = "APPROVED", "Approved (Ready for Factory)"
         SENT_TO_FACTORY = "SENT_TO_FACTORY", "Sent to Factory"
         CONVERTED = "CONVERTED", "Converted to Tax Invoice"
         CANCELLED = "CANCELLED", "Cancelled"

@@ -812,6 +812,7 @@ export function SellingPanel(props: PanelProps) {
                   const linkedStatus = linkedVoucher?.status || String(meta.converted_voucher_status || '');
                   const linkedDispatch = String((linkedVoucher?.metadata as Record<string, any> | undefined)?.dispatch_status || meta.converted_dispatch_status || '');
                   const piInvoiced = isPiRow && (meta._proforma_status === 'CONVERTED' || linkedStatus === 'POSTED');
+                  const piApproved = isPiRow && !piInvoiced && (meta._proforma_status === 'APPROVED' || meta._proforma_status === 'SENT_TO_FACTORY' || Boolean(linkedNum));
                   const piSentToFactory = isPiRow && !piInvoiced && (meta._proforma_status === 'SENT_TO_FACTORY' || Boolean(linkedNum));
                   const piDispatched = piSentToFactory && linkedDispatch === 'DISPATCHED';
                   const isWaitingFactoryDispatch = !isPiRow && v.status === 'DRAFT'
@@ -847,11 +848,13 @@ export function SellingPanel(props: PanelProps) {
                         piInvoiced ? (
                           <span className="status posted">INVOICED{linkedNum ? ` · ${linkedNum}` : ''}</span>
                         ) : piDispatched ? (
-                          <span className="status posted" style={{ background: '#e0f2fe', color: '#0369a1', borderColor: '#bae6fd' }}>DISPATCHED</span>
+                          <span className="status posted" style={{ background: '#e0f2fe', color: '#0369a1', borderColor: '#bae6fd' }}>DISPATCHED (GL POSTED)</span>
                         ) : piSentToFactory ? (
                           <span className="status draft">SENT TO FACTORY</span>
+                        ) : piApproved ? (
+                          <span className="status posted" style={{ background: '#dcfce7', color: '#15803d', borderColor: '#86efac' }}>APPROVED · READY</span>
                         ) : (
-                          <span className="status draft">OPEN</span>
+                          <span className="status draft">OPEN · CHECK</span>
                         )
                       ) : isWaitingFactoryDispatch ? (
                         <span className="status draft">WAITING DISPATCH</span>
@@ -987,6 +990,32 @@ export function SellingPanel(props: PanelProps) {
                         }}>Delete</button>
                         {String((v.metadata as Record<string, unknown> | undefined)?.doc_type || '') === 'PROFORMA' && !piInvoiced && !piSentToFactory && (
                           <>
+                          {canApprove && !piApproved && (
+                            <button
+                              type="button"
+                              className="button primary small-button"
+                              disabled={busy}
+                              style={{ background: '#15803d', borderColor: '#15803d' }}
+                              onClick={async () => {
+                                if (busy) return;
+                                setBusy(true);
+                                try {
+                                  await request(`/companies/${props.company.id}/proformas/${v.id}/`, {
+                                    method: 'PATCH',
+                                    body: JSON.stringify({ status: 'APPROVED' }),
+                                  });
+                                  props.onMessage(`Proforma ${v.number} approved! Ready to Send to Factory Dispatch Queue.`);
+                                  await refresh();
+                                } catch (err: any) {
+                                  setError(err?.message || 'Failed to approve Proforma.');
+                                } finally {
+                                  setBusy(false);
+                                }
+                              }}
+                            >
+                              ✓ Approve PI
+                            </button>
+                          )}
                           <button type="button" className="button primary small-button" onClick={() => {
                             const meta = (v.metadata || {}) as Record<string, any>;
                             const metaLines = Array.isArray(meta.line_items) ? meta.line_items : [];
@@ -1125,6 +1154,10 @@ export function SellingPanel(props: PanelProps) {
                                   },
                                 }),
                               });
+                              await request(`/companies/${props.company.id}/proformas/${v.id}/`, {
+                                method: 'PATCH',
+                                body: JSON.stringify({ status: 'SENT_TO_FACTORY', converted_voucher_id: res.id }),
+                              }).catch(() => {});
                               alert(`Sent ${v.number} to Factory! Challan ${res.number} created in Dispatch Queue (PENDING LR).`);
                               await refresh();
                               await props.onRefresh();

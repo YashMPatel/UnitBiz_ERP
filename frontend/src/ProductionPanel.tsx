@@ -159,6 +159,15 @@ export function ProductionPanel(props: {
   const [orderPartyName, setOrderPartyName] = useState('');
   const [orderPartyChallan, setOrderPartyChallan] = useState('');
   const [orderRemarks, setOrderRemarks] = useState('');
+  const [orderScrapItemId, setOrderScrapItemId] = useState('');
+  const [orderScrapQty, setOrderScrapQty] = useState('');
+  const [orderScrapValue, setOrderScrapValue] = useState('');
+  const [mrpLoading, setMrpLoading] = useState(false);
+  const [mrpResult, setMrpResult] = useState<{
+    max_producible_qty: string; ready_to_produce: boolean; shortage_count: number;
+    est_raw_cost: string; est_total_cost: string; est_unit_cost: string; output_unit: string;
+    components: { item_id: number; sku: string; name: string; unit: string; required_qty: string; effective_available: string; reserved_qty: string; shortage_qty: string; status: string }[];
+  } | null>(null);
   const [picked, setPicked] = useState<Record<number, string>>({});
   const [viewOrder, setViewOrder] = useState<ProductionOrderRecord | null>(null);
   const [stickerLot, setStickerLot] = useState<LotRecord | null>(null);
@@ -172,6 +181,10 @@ export function ProductionPanel(props: {
   const [viewDispatch, setViewDispatch] = useState<any | null>(null);
   const [dispatchLotsDraft, setDispatchLotsDraft] = useState<Record<number, string>>({});
   const [dispatchPiecesDraft, setDispatchPiecesDraft] = useState<Record<number, number[]>>({});
+  const [dispatchCutPieces, setDispatchCutPieces] = useState<Record<number, Record<number, string>>>({});
+  const [dispatchQuickRange, setDispatchQuickRange] = useState<Record<number, string>>({});
+  const [dispatchGenQtyPerPack, setDispatchGenQtyPerPack] = useState<Record<number, string>>({});
+  const [dispatchGenBusy, setDispatchGenBusy] = useState<number | null>(null);
   const [dispatchPiecesCache, setDispatchPiecesCache] = useState<Record<number, LotPieceRecord[]>>({});
   const [dispatchOpenLotPiece, setDispatchOpenLotPiece] = useState<number | null>(null);
   const [dispatchNotesDraft, setDispatchNotesDraft] = useState('');
@@ -244,7 +257,36 @@ export function ProductionPanel(props: {
     });
     setDispatchLotsDraft(lotDraft);
     setDispatchPiecesDraft(pieceDraft);
-    setDispatchOpenLotPiece(null);
+    const savedCuts = (d.metadata?.cut_pieces && typeof d.metadata.cut_pieces === 'object')
+      ? d.metadata.cut_pieces as Record<string, Record<string, string>>
+      : {};
+    const cutDraft: Record<number, Record<number, string>> = {};
+    Object.entries(savedCuts).forEach(([lid, mp]) => {
+      if (mp && typeof mp === 'object') {
+        const inner: Record<number, string> = {};
+        Object.entries(mp).forEach(([pn, q]) => { inner[Number(pn)] = String(q); });
+        cutDraft[Number(lid)] = inner;
+      }
+    });
+    setDispatchCutPieces(cutDraft);
+    setDispatchQuickRange({});
+    setDispatchModalError('');
+    setViewDispatch(d);
+    // Auto-open the first allocated lot that already has sticker pieces so /1, /2, /3… chips appear instantly!
+    const firstPieceLotId = allocs.map((a: any) => Number(a.lot_id)).find((lid) => {
+      const lt = lots.find((l) => l.id === lid);
+      return lt && (lt.pieces_in_stock || 0) > 0;
+    });
+    if (firstPieceLotId) {
+      setDispatchOpenLotPiece(firstPieceLotId);
+      if (!dispatchPiecesCache[firstPieceLotId]) {
+        void request<LotPieceRecord[]>(`/companies/${props.company.id}/lots/${firstPieceLotId}/pieces/`)
+          .then((rows) => setDispatchPiecesCache((prev) => ({ ...prev, [firstPieceLotId]: rows })))
+          .catch(() => {});
+      }
+    } else {
+      setDispatchOpenLotPiece(null);
+    }
     setDispatchNotesDraft(String(d.metadata?.dispatch_notes || ''));
     const savedLinePackNotes = (d.metadata?.line_pack_notes && typeof d.metadata.line_pack_notes === 'object')
       ? d.metadata.line_pack_notes as Record<string, { pkgs_text?: string; piece_nos?: string }>
@@ -260,6 +302,50 @@ export function ProductionPanel(props: {
     setDispatchLinePacks(lpDraft);
     setDispatchModalError('');
     setViewDispatch(d);
+  };
+
+  const generatePiecesForDispatchLot = async (lt: LotRecord) => {
+    const avail = Number(lt.available_quantity || 0);
+    const defaultPer = Number(lt.qty_per_pack || 0) || (avail >= 250 ? 250 : avail);
+    const perPack = Number((dispatchGenQtyPerPack[lt.id] ?? String(defaultPer)).trim());
+    if (!Number.isFinite(perPack) || perPack <= 0) {
+      setDispatchModalError(`Enter a valid Qty per ${lt.pack_type || 'Roll/Box'} for ${lt.lot_number}.`);
+      return;
+    }
+    const packCount = Math.floor(avail / perPack);
+    const looseQty = Number((avail - packCount * perPack).toFixed(3));
+    if (packCount <= 0 && looseQty <= 0) {
+      setDispatchModalError(`Available quantity in ${lt.lot_number} is 0.`);
+      return;
+    }
+    if (packCount > 500) {
+      setDispatchModalError(`That would create ${packCount} pieces (max 500 per batch). Enter a larger Qty per Pack (e.g. ${Math.ceil(avail / 200)}).`);
+      return;
+    }
+    setDispatchGenBusy(lt.id);
+    setDispatchModalError('');
+    try {
+      await request(`/companies/${props.company.id}/lots/${lt.id}/pieces/`, {
+        method: 'POST',
+        body: JSON.stringify({
+          mode: 'generate',
+          pack_count: packCount,
+          qty_per_pack: perPack.toFixed(3),
+          loose_qty: looseQty > 0 ? looseQty.toFixed(3) : '0.000',
+        }),
+      });
+      const [rows, updatedLots] = await Promise.all([
+        request<LotPieceRecord[]>(`/companies/${props.company.id}/lots/${lt.id}/pieces/`),
+        request<LotRecord[]>(`/companies/${props.company.id}/lots/`),
+      ]);
+      setDispatchPiecesCache((prev) => ({ ...prev, [lt.id]: rows }));
+      setLots(updatedLots);
+      setDispatchOpenLotPiece(lt.id);
+    } catch (reason) {
+      setDispatchModalError(reason instanceof Error ? reason.message : 'Could not generate sticker pieces.');
+    } finally {
+      setDispatchGenBusy(null);
+    }
   };
 
   const toggleDispatchPiecePicker = async (lotId: number) => {
@@ -278,15 +364,69 @@ export function ProductionPanel(props: {
     }
   };
 
-  const toggleDispatchPieceNo = (lotId: number, pieceNo: number) => {
+  const recomputeLotQtyFromPieces = (
+    lotId: number,
+    selectedNos: number[],
+    cutsMap: Record<number, string>,
+  ) => {
     const pieces = dispatchPiecesCache[lotId] || [];
+    const sumQty = pieces
+      .filter((p) => p.status === 'IN_STOCK' && selectedNos.includes(p.piece_no))
+      .reduce((s, p) => {
+        const cutRaw = cutsMap[p.piece_no];
+        const useQty = cutRaw !== undefined && cutRaw.trim() !== '' ? Number(cutRaw) : Number(p.quantity || 0);
+        return s + (Number.isFinite(useQty) && useQty > 0 ? useQty : 0);
+      }, 0);
+    setDispatchLotsDraft((prev) => ({ ...prev, [lotId]: sumQty > 0 ? Number(sumQty.toFixed(3)).toString() : '' }));
+  };
+
+  const toggleDispatchPieceNo = (lotId: number, pieceNo: number) => {
     const cur = dispatchPiecesDraft[lotId] || [];
     const next = cur.includes(pieceNo) ? cur.filter((x) => x !== pieceNo) : [...cur, pieceNo].sort((a, b) => a - b);
-    const sumQty = pieces
-      .filter((p) => p.status === 'IN_STOCK' && next.includes(p.piece_no))
-      .reduce((s, p) => s + Number(p.quantity || 0), 0);
+    const cutsForLot = { ...(dispatchCutPieces[lotId] || {}) };
+    if (!next.includes(pieceNo)) delete cutsForLot[pieceNo];
     setDispatchPiecesDraft((prev) => ({ ...prev, [lotId]: next }));
-    setDispatchLotsDraft((prev) => ({ ...prev, [lotId]: sumQty > 0 ? Number(sumQty.toFixed(3)).toString() : '' }));
+    setDispatchCutPieces((prev) => ({ ...prev, [lotId]: cutsForLot }));
+    recomputeLotQtyFromPieces(lotId, next, cutsForLot);
+  };
+
+  const applyQuickRangeToLot = (lotId: number, rangeStr: string) => {
+    const pieces = (dispatchPiecesCache[lotId] || []).filter((p) => p.status === 'IN_STOCK');
+    const availableNos = new Set(pieces.map((p) => p.piece_no));
+    const chosen = new Set<number>();
+    rangeStr.split(',').forEach((part) => {
+      const token = part.trim();
+      if (!token) return;
+      const m = token.match(/^(\d+)\s*-\s*(\d+)$/);
+      if (m) {
+        const start = Math.min(Number(m[1]), Number(m[2]));
+        const end = Math.max(Number(m[1]), Number(m[2]));
+        for (let i = start; i <= end; i++) {
+          if (availableNos.has(i)) chosen.add(i);
+        }
+      } else if (/^\d+$/.test(token)) {
+        const n = Number(token);
+        if (availableNos.has(n)) chosen.add(n);
+      }
+    });
+    const next = Array.from(chosen).sort((a, b) => a - b);
+    const cutsForLot = dispatchCutPieces[lotId] || {};
+    setDispatchPiecesDraft((prev) => ({ ...prev, [lotId]: next }));
+    recomputeLotQtyFromPieces(lotId, next, cutsForLot);
+  };
+
+  const setPieceCutQty = (lotId: number, pieceNo: number, rawVal: string, maxQty: number) => {
+    const trimmed = rawVal.trim();
+    const num = trimmed === '' ? NaN : Number(trimmed);
+    const safeVal = trimmed === '' ? '' : (Number.isFinite(num) && num > maxQty ? String(maxQty) : trimmed);
+    const cutsForLot = { ...(dispatchCutPieces[lotId] || {}) };
+    if (safeVal === '') delete cutsForLot[pieceNo];
+    else cutsForLot[pieceNo] = safeVal;
+    const cur = dispatchPiecesDraft[lotId] || [];
+    const next = cur.includes(pieceNo) ? cur : [...cur, pieceNo].sort((a, b) => a - b);
+    setDispatchCutPieces((prev) => ({ ...prev, [lotId]: cutsForLot }));
+    setDispatchPiecesDraft((prev) => ({ ...prev, [lotId]: next }));
+    recomputeLotQtyFromPieces(lotId, next, cutsForLot);
   };
 
   const submitFullDispatch = async (v: any) => {
@@ -299,6 +439,7 @@ export function ProductionPanel(props: {
     const isDraft = v.status === 'DRAFT';
     let lotAllocPayload: { lot_id: number; quantity: string; direction: 'OUT' }[] | undefined;
     let selectedPiecesPayload: Record<string, number[]> | undefined;
+    let cutPiecesPayload: Record<string, Record<string, string>> | undefined;
     if (isDraft) {
       const entries = Object.entries(dispatchLotsDraft)
         .map(([lid, q]) => ({ lot_id: Number(lid), qty: Number(q || 0) }))
@@ -331,9 +472,23 @@ export function ProductionPanel(props: {
       }
       lotAllocPayload = entries.map((e) => ({ lot_id: e.lot_id, quantity: e.qty.toFixed(3), direction: 'OUT' }));
       selectedPiecesPayload = {};
+      cutPiecesPayload = {};
       entries.forEach((e) => {
         const pnos = dispatchPiecesDraft[e.lot_id];
-        if (Array.isArray(pnos) && pnos.length > 0) selectedPiecesPayload![String(e.lot_id)] = pnos;
+        if (Array.isArray(pnos) && pnos.length > 0) {
+          selectedPiecesPayload![String(e.lot_id)] = pnos;
+          const cuts = dispatchCutPieces[e.lot_id];
+          if (cuts) {
+            const cleanCuts: Record<string, string> = {};
+            pnos.forEach((pn) => {
+              const cv = cuts[pn];
+              if (cv !== undefined && String(cv).trim() !== '' && Number(cv) > 0) {
+                cleanCuts[String(pn)] = Number(cv).toFixed(3);
+              }
+            });
+            if (Object.keys(cleanCuts).length > 0) cutPiecesPayload![String(e.lot_id)] = cleanCuts;
+          }
+        }
       });
     }
     setDispatchSubmitting(true);
@@ -341,6 +496,7 @@ export function ProductionPanel(props: {
     try {
       const bodyObj: Record<string, unknown> = {
         dispatch_only: true,
+        post_challan_gl: isDraft,
         metadata: {
           doc_type: 'CHALLAN',
           transport_ref: lrText,
@@ -352,6 +508,7 @@ export function ProductionPanel(props: {
             Object.entries(dispatchLinePacks).map(([k, val]) => [k, { pkgs_text: val.pkgs_text.trim(), piece_nos: val.piece_nos.trim() }])
           ),
           ...(selectedPiecesPayload ? { selected_pieces: selectedPiecesPayload } : {}),
+          ...(cutPiecesPayload && Object.keys(cutPiecesPayload).length > 0 ? { cut_pieces: cutPiecesPayload } : {}),
         },
       };
       if (lotAllocPayload) bodyObj.lot_allocations = lotAllocPayload;
@@ -1186,6 +1343,11 @@ export function ProductionPanel(props: {
             labor_cost: orderLaborCost || '0',
             overhead_cost: orderOverheadCost || '0',
             remarks: orderRemarks.trim(),
+            ...(orderScrapItemId && Number(orderScrapQty || 0) > 0 ? {
+              scrap_item_id: Number(orderScrapItemId),
+              scrap_qty: orderScrapQty,
+              scrap_value: orderScrapValue || '0',
+            } : {}),
             materials,
             cost_centre: 'FACTORY',
           }),
@@ -2218,9 +2380,44 @@ export function ProductionPanel(props: {
               {/* Raw Material FIFO Lot Picker */}
               {orderType === 'OWN' && selectedBomObj && (
                 <div style={{ border: '1px solid #cbd5e1', borderRadius: '10px', overflow: 'hidden', marginBottom: '14px' }}>
-                  <div style={{ background: '#f1f5f9', padding: '9px 14px', fontSize: '13px', fontWeight: 800, color: '#0f172a', borderBottom: '1px solid #cbd5e1' }}>
-                    Raw Material FIFO Lot Allocation (Auto-picked oldest lot first)
+                  <div style={{ background: '#f1f5f9', padding: '9px 14px', fontSize: '13px', fontWeight: 800, color: '#0f172a', borderBottom: '1px solid #cbd5e1', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '8px' }}>
+                    <span>Raw Material FIFO Lot Allocation (Auto-picked oldest lot first)</span>
+                    <button
+                      type="button"
+                      className="button secondary small-button"
+                      disabled={mrpLoading}
+                      onClick={async () => {
+                        setMrpLoading(true);
+                        try {
+                          const res = await request<NonNullable<typeof mrpResult>>(
+                            `/companies/${props.company.id}/mrp-check/?bom_id=${selectedBomId}&quantity=${encodeURIComponent(orderOutputQty || '1')}`,
+                          );
+                          setMrpResult(res);
+                        } catch (reason) {
+                          setModalError(reason instanceof Error ? reason.message : 'MRP check failed.');
+                        } finally {
+                          setMrpLoading(false);
+                        }
+                      }}
+                    >
+                      {mrpLoading ? 'Checking…' : 'Run MRP Shortage Check'}
+                    </button>
                   </div>
+                  {mrpResult && (
+                    <div style={{ padding: '10px 14px', background: mrpResult.ready_to_produce ? '#f0fdf4' : '#fef2f2', borderBottom: '1px solid #cbd5e1', fontSize: '12px' }}>
+                      <div style={{ display: 'flex', justifyContent: 'space-between', flexWrap: 'wrap', gap: '8px', fontWeight: 700, color: mrpResult.ready_to_produce ? '#166534' : '#b91c1c', marginBottom: mrpResult.components.length ? '6px' : 0 }}>
+                        <span>{mrpResult.ready_to_produce ? '✓ All raw materials available for this batch!' : `⚠ ${mrpResult.shortage_count} material shortage(s) found`}</span>
+                        <span>Max Producible: {mrpResult.max_producible_qty} {mrpResult.output_unit} · Est. Unit Cost: {fmt.format(Number(mrpResult.est_unit_cost || 0))}</span>
+                      </div>
+                      <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px' }}>
+                        {mrpResult.components.map((c) => (
+                          <span key={c.item_id} style={{ padding: '2px 8px', borderRadius: '6px', background: '#fff', border: `1px solid ${c.status === 'SHORTAGE' ? '#fca5a5' : '#86efac'}`, color: c.status === 'SHORTAGE' ? '#b91c1c' : '#166534', fontWeight: 600 }}>
+                            {c.sku}: Req {Number(c.required_qty)} / Avail {Number(c.effective_available)} {c.unit}{Number(c.shortage_qty) > 0 ? ` (Short ${Number(c.shortage_qty)})` : ' ✓'}
+                          </span>
+                        ))}
+                      </div>
+                    </div>
+                  )}
                   <div style={{ padding: '12px 14px', display: 'flex', flexDirection: 'column', gap: '12px' }}>
                     {selectedBomObj.lines.map((line) => {
                       const bomOut = Number(selectedBomObj.output_quantity || 1) || 1;
@@ -2303,6 +2500,31 @@ export function ProductionPanel(props: {
                   </div>
                 </div>
               )}
+
+              <div style={{ padding: '10px 12px', background: '#f8fafc', border: '1px solid #e2e8f0', borderRadius: '10px', marginBottom: '12px' }}>
+                <div style={{ fontSize: '12px', fontWeight: 800, color: '#334155', marginBottom: '6px' }}>
+                  Optional Scrap / Waste Recovery (Posts to Inventory &amp; reduces FG unit cost)
+                </div>
+                <div style={{ display: 'grid', gridTemplateColumns: '2fr 1fr 1fr', gap: '8px' }}>
+                  <label style={{ fontSize: '12px' }}>
+                    Scrap Item
+                    <select value={orderScrapItemId} onChange={(e) => setOrderScrapItemId(e.target.value)}>
+                      <option value="">None (No scrap recovery)</option>
+                      {items.map((it) => (
+                        <option key={it.id} value={it.id}>{it.sku} · {it.name} ({it.unit})</option>
+                      ))}
+                    </select>
+                  </label>
+                  <label style={{ fontSize: '12px' }}>
+                    Scrap Qty
+                    <input type="number" min="0" step="0.001" value={orderScrapQty} onChange={(e) => setOrderScrapQty(e.target.value)} placeholder="0.000" />
+                  </label>
+                  <label style={{ fontSize: '12px' }}>
+                    Scrap Value ({symbol})
+                    <input type="number" min="0" step="0.01" value={orderScrapValue} onChange={(e) => setOrderScrapValue(e.target.value)} placeholder="0.00" />
+                  </label>
+                </div>
+              </div>
 
               <div className="form-grid" style={{ marginBottom: '12px' }}>
                 <label>
@@ -2643,41 +2865,126 @@ export function ProductionPanel(props: {
                                             setDispatchLotsDraft((prev) => ({ ...prev, [lt.id]: e.target.value }));
                                             if (pickedNos.length > 0) setDispatchPiecesDraft((prev) => ({ ...prev, [lt.id]: [] }));
                                           }}
-                                          style={{ width: '92px', marginLeft: 'auto', minHeight: '28px', padding: '3px 6px', fontSize: '12px' }}
+                                          style={{ width: '92px', maxWidth: '96px', flexShrink: 0, marginLeft: 'auto', minHeight: '28px', padding: '3px 6px', fontSize: '12px' }}
                                         />
-                                        {(lt.pieces_in_stock || 0) > 0 && (
-                                          <button
-                                            type="button"
-                                            className="button secondary small-button"
-                                            style={{ padding: '2px 7px', fontSize: '10.5px' }}
-                                            onClick={() => void toggleDispatchPiecePicker(lt.id)}
-                                          >
-                                            {pcsOpen ? 'Hide Pcs' : `Stickers (${pickedNos.length}/${lt.pieces_in_stock})`}
-                                          </button>
-                                        )}
+                                        <button
+                                          type="button"
+                                          className="button secondary small-button"
+                                          style={{ padding: '2px 8px', fontSize: '10.5px', flexShrink: 0 }}
+                                          onClick={() => void toggleDispatchPiecePicker(lt.id)}
+                                        >
+                                          {pcsOpen
+                                            ? 'Hide'
+                                            : (lt.pieces_in_stock || 0) > 0
+                                              ? `Pick /1.. (${pickedNos.length}/${lt.pieces_in_stock})`
+                                              : '+ /1, /2… Pcs'}
+                                        </button>
                                       </div>
                                       {pcsOpen && (
-                                        <div style={{ display: 'flex', flexWrap: 'wrap', gap: '5px', marginTop: '6px', padding: '6px', background: '#fff', border: '1px solid #e2e8f0', borderRadius: '6px' }}>
-                                          {pcsList.filter((p) => p.status === 'IN_STOCK').map((p) => {
-                                            const active = pickedNos.includes(p.piece_no);
-                                            return (
+                                        <div style={{ marginTop: '6px', padding: '7px 8px', background: '#fff', border: '1px solid #cbd5e1', borderRadius: '8px' }}>
+                                          {pcsList.length === 0 ? (
+                                            <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap', fontSize: '11.5px' }}>
+                                              <span style={{ color: '#475569', fontWeight: 600 }}>
+                                                No <code>/1, /2, /3…</code> pieces generated for <strong>{lt.lot_number}</strong> yet.
+                                              </span>
+                                              <label style={{ display: 'inline-flex', alignItems: 'center', gap: '4px', fontSize: '11px' }}>
+                                                Qty/{lt.pack_type || 'Roll'}:
+                                                <input
+                                                  type="number"
+                                                  min="0.001"
+                                                  step="0.001"
+                                                  value={dispatchGenQtyPerPack[lt.id] ?? String(Number(lt.qty_per_pack || 0) || (Number(lt.available_quantity) >= 250 ? 250 : Number(lt.available_quantity)))}
+                                                  onChange={(e) => setDispatchGenQtyPerPack((prev) => ({ ...prev, [lt.id]: e.target.value }))}
+                                                  style={{ width: '80px', maxWidth: '82px', minHeight: '24px', padding: '2px 5px', fontSize: '11px' }}
+                                                />
+                                              </label>
                                               <button
-                                                key={p.piece_no}
                                                 type="button"
-                                                onClick={() => toggleDispatchPieceNo(lt.id, p.piece_no)}
-                                                style={{
-                                                  padding: '3px 8px', borderRadius: '6px', fontSize: '11px', fontWeight: 700, cursor: 'pointer',
-                                                  border: active ? '1.5px solid #0284c7' : '1px solid #cbd5e1',
-                                                  background: active ? '#e0f2fe' : '#f8fafc',
-                                                  color: active ? '#0369a1' : '#334155',
-                                                }}
+                                                className="button primary small-button"
+                                                disabled={dispatchGenBusy === lt.id}
+                                                style={{ padding: '3px 9px', fontSize: '11px' }}
+                                                onClick={() => void generatePiecesForDispatchLot(lt)}
                                               >
-                                                /{p.piece_no} ({Number(p.quantity)})
+                                                {dispatchGenBusy === lt.id ? 'Generating…' : 'Generate /1, /2… Chips'}
                                               </button>
-                                            );
-                                          })}
-                                          {pcsList.filter((p) => p.status === 'IN_STOCK').length === 0 && (
-                                            <span className="muted" style={{ fontSize: '11px' }}>No in-stock sticker pieces found.</span>
+                                            </div>
+                                          ) : (
+                                          <>
+                                          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', flexWrap: 'wrap', marginBottom: '6px' }}>
+                                            <span style={{ fontSize: '11px', fontWeight: 700, color: '#0f172a' }}>
+                                              Pick /1, /2, /3… ({pickedNos.length > 0 ? `${pickedNos.length} selected` : 'None selected'})
+                                            </span>
+                                            <input
+                                              type="text"
+                                              placeholder="Quick e.g. 1,2,7-9"
+                                              value={dispatchQuickRange[lt.id] ?? ''}
+                                              onChange={(e) => {
+                                                const val = e.target.value;
+                                                setDispatchQuickRange((prev) => ({ ...prev, [lt.id]: val }));
+                                                applyQuickRangeToLot(lt.id, val);
+                                              }}
+                                              style={{ width: '132px', maxWidth: '140px', minHeight: '24px', padding: '2px 6px', fontSize: '11px' }}
+                                            />
+                                          </div>
+                                          <div style={{ display: 'flex', flexWrap: 'wrap', gap: '5px', maxHeight: '165px', overflowY: 'auto' }}>
+                                            {pcsList.map((p) => {
+                                              const isOut = p.status !== 'IN_STOCK';
+                                              const active = !isOut && pickedNos.includes(p.piece_no);
+                                              const cutVal = dispatchCutPieces[lt.id]?.[p.piece_no] ?? '';
+                                              const isCut = !isOut && cutVal !== '' && Number(cutVal) > 0 && Number(cutVal) < Number(p.quantity);
+                                              return (
+                                                <button
+                                                  key={p.piece_no}
+                                                  type="button"
+                                                  disabled={isOut}
+                                                  title={isOut ? `Already dispatched${p.dispatched_voucher ? ` on ${p.dispatched_voucher}` : ''}` : `Click to select /${p.piece_no}`}
+                                                  onClick={() => toggleDispatchPieceNo(lt.id, p.piece_no)}
+                                                  style={{
+                                                    padding: '3px 8px', borderRadius: '6px', fontSize: '11px', fontWeight: 700,
+                                                    cursor: isOut ? 'not-allowed' : 'pointer',
+                                                    textDecoration: isOut ? 'line-through' : 'none',
+                                                    border: isOut ? '1px solid #fecaca' : isCut ? '1.5px solid #d97706' : active ? '1.5px solid #0284c7' : '1px solid #86efac',
+                                                    background: isOut ? '#fef2f2' : isCut ? '#fef3c7' : active ? '#e0f2fe' : '#f0fdf4',
+                                                    color: isOut ? '#dc2626' : isCut ? '#92400e' : active ? '#0369a1' : '#166534',
+                                                    opacity: isOut ? 0.72 : 1,
+                                                  }}
+                                                >
+                                                  /{p.piece_no} ({isCut ? `${Number(cutVal)}/${Number(p.quantity)} CUT` : Number(p.quantity)})
+                                                </button>
+                                              );
+                                            })}
+                                          </div>
+                                          {pickedNos.length > 0 && (
+                                            <div style={{ marginTop: '7px', paddingTop: '6px', borderTop: '1px dashed #cbd5e1' }}>
+                                              <div style={{ fontSize: '10.5px', fontWeight: 700, color: '#475569', marginBottom: '4px' }}>
+                                                ✂ Cut / Half Box (optional — leave blank for full piece, remainder stays OPEN/CUT in stock):
+                                              </div>
+                                              <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px' }}>
+                                                {pickedNos.map((pn) => {
+                                                  const pObj = pcsList.find((x) => x.piece_no === pn);
+                                                  if (!pObj) return null;
+                                                  const maxQ = Number(pObj.quantity || 0);
+                                                  return (
+                                                    <label key={pn} style={{ display: 'inline-flex', alignItems: 'center', gap: '4px', fontSize: '11px', background: '#f8fafc', border: '1px solid #cbd5e1', borderRadius: '6px', padding: '2px 6px' }}>
+                                                      <strong>/{pn}:</strong>
+                                                      <input
+                                                        type="number"
+                                                        min="0.001"
+                                                        max={maxQ}
+                                                        step="0.001"
+                                                        placeholder={`${maxQ}`}
+                                                        value={dispatchCutPieces[lt.id]?.[pn] ?? ''}
+                                                        onChange={(e) => setPieceCutQty(lt.id, pn, e.target.value, maxQ)}
+                                                        style={{ width: '62px', maxWidth: '64px', minHeight: '22px', padding: '1px 4px', fontSize: '11px' }}
+                                                      />
+                                                      <span className="muted">/ {maxQ}</span>
+                                                    </label>
+                                                  );
+                                                })}
+                                              </div>
+                                            </div>
+                                          )}
+                                          </>
                                           )}
                                         </div>
                                       )}
@@ -2715,15 +3022,26 @@ export function ProductionPanel(props: {
                 <span>Total Roll / Bag / Box: <strong>{getDispatchTotalPackSummary(d).breakdown || '—'}</strong></span>
                 <span>Weight: <strong>{totalWt > 0 ? `${Number(totalWt.toFixed(2))} Kg` : '—'}</strong></span>
                 <span>Outer / Manual Parcels: <strong>{parcelsDisp}</strong></span>
+                <span className="muted" style={{ fontSize: '11px', fontWeight: 500 }}>(Tip: 25 box in 1 master box or 250m + 150m wrapped together = enter <strong>1</strong> Parcel)</span>
                 {isDraft && canSubmitDispatch && getDispatchTotalPackSummary(d).totalCount > 0 && (
-                  <button
-                    type="button"
-                    className="button secondary small-button"
-                    style={{ padding: '2px 8px', fontSize: '11px' }}
-                    onClick={() => setDispatchParcels({ ...dispatchParcels, [d.id]: String(getDispatchTotalPackSummary(d).totalCount) })}
-                  >
-                    Use Auto ({getDispatchTotalPackSummary(d).totalCount})
-                  </button>
+                  <div style={{ display: 'flex', gap: '5px' }}>
+                    <button
+                      type="button"
+                      className="button secondary small-button"
+                      style={{ padding: '2px 8px', fontSize: '11px' }}
+                      onClick={() => setDispatchParcels({ ...dispatchParcels, [d.id]: '1' })}
+                    >
+                      1 Bundle Parcel
+                    </button>
+                    <button
+                      type="button"
+                      className="button secondary small-button"
+                      style={{ padding: '2px 8px', fontSize: '11px' }}
+                      onClick={() => setDispatchParcels({ ...dispatchParcels, [d.id]: String(getDispatchTotalPackSummary(d).totalCount) })}
+                    >
+                      Use Auto ({getDispatchTotalPackSummary(d).totalCount})
+                    </button>
+                  </div>
                 )}
               </div>
               {showMoney && (

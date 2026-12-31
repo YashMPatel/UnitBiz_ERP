@@ -1,0 +1,13 @@
+# Install: see deploy/README.md. Edit User/paths if clone isn't /opt/unitbiz.
+[Unit]
+Description=Pull latest UnitBiz ERP from GitHub and rebuild changed containers
+After=docker.service
+Requires=docker.service
+
+[Service]
+Type=oneshot
+User=debian
+Group=docker
+WorkingDirectory=/opt/unitbiz/deploy
+ExecStart=/opt/unitbiz/deploy/pull-update.sh
+NoNewPrivileges=true

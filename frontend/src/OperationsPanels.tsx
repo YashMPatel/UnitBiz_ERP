@@ -4,6 +4,7 @@ import { ArrowLeftRight, Code2, Edit2, Eye, EyeOff, KeyRound, Layers, Lock, Plus
 import { request } from './api';
 import { BarcodeLookupModal } from './BarcodeLookupModal';
 import { AgingReportPanel } from './AgingReportPanel';
+import { JournalEntryModal } from './JournalEntryModal';
 import {
   LedgerStatementPrint, PayslipPrint, ReturnNotePrint, SalesInvoicePrint,
 } from './PrintSuite';
@@ -1104,33 +1105,37 @@ export function InventoryPanel(props: PanelProps & { module: 'stock' | 'stock_le
         <td style="text-align:right">${r.variance !== null ? r.variance.toFixed(3) : '&nbsp;'}</td>
       </tr>
     `).join('');
-    win.document.write(`<!doctype html><html><head><title>Monthly Stock Statement - ${esc(statementMonth)}</title>
+    win.document.write(`<!doctype html><html><head><title>${esc(props.company.name)} — Monthly Stock &amp; Physical Verification Sheet (${esc(statementMonth)})</title>
       <style>
-        body { font-family: Arial, sans-serif; color: #0f172a; margin: 20px; font-size: 12px; }
-        h2 { margin: 0 0 4px; font-size: 18px; }
-        .meta { color: #475569; margin-bottom: 14px; font-size: 12px; }
-        table { width: 100%; border-collapse: collapse; margin-top: 8px; }
-        th, td { border: 1px solid #cbd5e1; padding: 6px 8px; }
-        th { background: #f1f5f9; text-align: left; font-size: 11px; text-transform: uppercase; }
-        .sigs { display: flex; justify-content: space-between; margin-top: 48px; }
-        .sig-box { width: 220px; text-align: center; border-top: 1px solid #0f172a; padding-top: 6px; font-weight: 600; }
-        @media print { body { margin: 10mm; } }
+        @page { size: A4 portrait; margin: 10mm; }
+        body { font-family: Arial, Helvetica, sans-serif; color: #0f172a; margin: 14px; font-size: 11px; }
+        h2 { margin: 0 0 3px; font-size: 16px; font-weight: 800; letter-spacing: -0.01em; }
+        .meta { color: #334155; margin-bottom: 10px; font-size: 11px; }
+        table { width: 100%; border-collapse: collapse; margin-top: 4px; }
+        thead { display: table-header-group; }
+        tr { break-inside: avoid; page-break-inside: avoid; }
+        th, td { border: 1px solid #334155; padding: 5px 6px; vertical-align: middle; }
+        th { background: #e2e8f0; text-align: left; font-size: 10px; font-weight: 800; text-transform: uppercase; letter-spacing: 0.02em; }
+        .num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+        .sigs { display: flex; justify-content: space-between; margin-top: 52px; break-inside: avoid; page-break-inside: avoid; }
+        .sig-box { width: 220px; text-align: center; border-top: 1.5px solid #0f172a; padding-top: 6px; font-weight: 700; font-size: 11px; }
+        @media print { body { margin: 0; } }
       </style></head><body>
-      <h2>${esc(props.company.name)} — Monthly Stock &amp; Physical Verification Statement</h2>
-      <div class="meta">Statement Month: <strong>${esc(statementMonth)}</strong> &nbsp;|&nbsp; Printed: ${esc(new Date().toLocaleString())}</div>
+      <h2>${esc(props.company.name)} — Monthly Stock &amp; Physical Verification Sheet</h2>
+      <div class="meta">Month: <strong>${esc(statementMonth)}</strong> &nbsp;|&nbsp; Printed: ${esc(new Date().toLocaleString('en-IN'))}</div>
       <table>
         <thead>
           <tr>
-            <th style="width:36px;text-align:center">#</th>
-            <th>SKU</th>
-            <th>Item Name</th>
-            <th style="text-align:center">Unit</th>
-            <th style="text-align:right">Opening</th>
-            <th style="text-align:right">Inward (+)</th>
-            <th style="text-align:right">Despatch (-)</th>
-            <th style="text-align:right">Book Closing</th>
-            <th style="text-align:right;min-width:85px">Physical Stock</th>
-            <th style="text-align:right;min-width:75px">Variance</th>
+            <th style="width:28px;text-align:center">#</th>
+            <th style="width:92px">SKU</th>
+            <th>ITEM NAME</th>
+            <th style="width:42px;text-align:center">UNIT</th>
+            <th style="width:62px;text-align:right">OPENING</th>
+            <th style="width:68px;text-align:right">INWARD (+)</th>
+            <th style="width:72px;text-align:right">OUTWARD (-)</th>
+            <th style="width:78px;text-align:right">BOOK CLOSING</th>
+            <th style="width:68px;text-align:right">PHYSICAL</th>
+            <th style="width:64px;text-align:right">VARIANCE</th>
           </tr>
         </thead>
         <tbody>${bodyRows}</tbody>
@@ -2388,6 +2393,7 @@ export function LedgerPanel({ company, costCentre, onMessage }: {
   const [from, setFrom] = useState('');
   const [to, setTo] = useState('');
   const [print, setPrint] = useState(false);
+  const [showJournalModal, setShowJournalModal] = useState(false);
   const [expandedVouchers, setExpandedVouchers] = useState<Record<string, boolean>>({});
   const [viewVoucher, setViewVoucher] = useState<string | null>(null);
   const [fullVoucher, setFullVoucher] = useState<any | null>(null);
@@ -2466,7 +2472,7 @@ export function LedgerPanel({ company, costCentre, onMessage }: {
     status: getLedgerStatus(entry) === 'UNPAID' ? 'UNPAID' : 'PAID',
   }));
   return <section className="panel">
-    <div className="panel-heading"><div><h3>Unified General Ledger &amp; folders</h3><p>All folders read the same company-wide double-entry ledger — click any folder card below to filter instantly.</p></div><div className="ledger-totals">Dr {fmt.format(Number(data?.totals.debit || 0))}<br />Cr {fmt.format(Number(data?.totals.credit || 0))}<small>Variance {fmt.format(Number(data?.totals.variance || 0))}</small></div></div>
+    <div className="panel-heading"><div><h3>Unified General Ledger &amp; folders</h3><p>All folders read the same company-wide double-entry ledger — click any folder card below to filter instantly.</p></div><div style={{ display: 'flex', alignItems: 'center', gap: '12px', flexWrap: 'wrap' }}><button type="button" className="button primary" onClick={() => setShowJournalModal(true)}><Plus size={15} /> New Journal / Misc Entry</button><div className="ledger-totals">Dr {fmt.format(Number(data?.totals.debit || 0))}<br />Cr {fmt.format(Number(data?.totals.credit || 0))}<small>Variance {fmt.format(Number(data?.totals.variance || 0))}</small></div></div></div>
     <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(185px, 1fr))', gap: '10px', marginBottom: '14px' }}>
       {([
         ['ALL', 'All Ledgers', 'Complete chart & parties', '#334155', '#f1f5f9'],
@@ -2512,6 +2518,15 @@ export function LedgerPanel({ company, costCentre, onMessage }: {
       <label>To date<input type="date" value={to} onChange={(event) => setTo(event.target.value)} /></label>
       <button className="button secondary" type="button" onClick={() => setPrint((value) => !value)}><Printer size={15} />{print ? 'Hide print preview' : 'Print ledger statement'}</button>
     </div>
+    {showJournalModal && (
+      <JournalEntryModal
+        company={company}
+        costCentre={costCentre}
+        accounts={company.accounts}
+        onClose={() => setShowJournalModal(false)}
+        onSaved={(msg) => { setShowJournalModal(false); onMessage(msg); }}
+      />
+    )}
     {!data ? <PanelEmpty text="Loading ledger…" /> : data.entries.length === 0 ? <PanelEmpty text="No posted transactions match these filters." /> : (() => {
       const grouped = Object.values(data.entries.reduce((acc, entry) => {
         const key = entry.voucher;

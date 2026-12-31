@@ -10,6 +10,7 @@ import type { LucideIcon } from 'lucide-react';
 import { InstallShareModal } from './InstallShareModal';
 import { UserGuideModal } from './UserGuideModal';
 import { ForgotPasswordModal } from './ForgotPasswordModal';
+import { OfflineQueueBadge } from './OfflineQueueBadge';
 import { request, requestBlob } from './api';
 import {
   CompanyFeaturesPanel, CompanyGovernancePanel, CompanyProfilePanel, DirectoryPanel, InventoryPanel, LedgerPanel,
@@ -463,6 +464,7 @@ export default function App() {
         {canAccessModule(user, company, 'approvals') && (
           <button className="top-icon" onClick={() => setModule('approvals')} title="Pending approvals"><Bell size={17} />{(() => { const n = drafts.filter((d) => d.metadata?.doc_type !== 'PROFORMA' && !String(d.narration || '').includes('[PROFORMA INVOICE]')).length; return n > 0 ? <span className="notification">{n}</span> : null; })()}</button>
         )}
+        <OfflineQueueBadge companyId={company.id} onSynced={(msg) => { setMessage(msg); void loadCompany(company); }} />
         <span className="company-pill"><Building2 size={15} />{company.name}<kbd>Esc</kbd></span>
         <div className="profile-wrap">
           <button className="avatar" onClick={() => setShowProfile((open) => !open)} aria-label="User menu">

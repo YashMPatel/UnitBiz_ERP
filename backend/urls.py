@@ -67,6 +67,7 @@ urlpatterns = [
     path("api/companies/<int:company_id>/stock-movements/", views.stock_movements, name="stock-movements"),
     path("api/companies/<int:company_id>/boms/", views.boms, name="boms"),
     path("api/companies/<int:company_id>/boms/<int:bom_id>/", views.bom_detail, name="bom-detail"),
+    path("api/companies/<int:company_id>/mrp-check/", views.mrp_check, name="mrp-check"),
     path("api/companies/<int:company_id>/production-orders/", views.production_orders, name="production-orders"),
     path("api/companies/<int:company_id>/payroll/", views.payroll, name="payroll"),
     path("api/companies/<int:company_id>/payroll/<int:run_id>/pay/", views.payroll_pay, name="payroll-pay"),

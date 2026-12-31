@@ -524,14 +524,19 @@ def post_voucher(*, voucher_id, actor):
         "STOCK_OPENING": "OPN",
     }.get(entry_kind)
     # Reverse any prior GL entries & stock movements if this voucher was previously posted & edited
-    GLEntry.objects.filter(voucher=voucher).delete()
-    for prev_mv in StockMovement.objects.select_for_update().filter(voucher=voucher):
-        prev_lot = InventoryLot.objects.select_for_update().get(pk=prev_mv.lot_id)
-        prev_lot.available_quantity = prev_lot.available_quantity - prev_mv.quantity_in + prev_mv.quantity_out
-        if prev_lot.available_quantity < 0:
-            raise ValidationError(f"Cannot re-approve: lot {prev_lot.lot_number} stock would become negative.")
-        prev_lot.save(update_fields=["available_quantity"])
-    StockMovement.objects.filter(voucher=voucher).delete()
+    # (If Inventory/COGS GL was already posted at Dispatch Challan stage, preserve it cleanly!)
+    challan_gl_already_posted = bool(v_meta.get("challan_gl_posted"))
+    if challan_gl_already_posted:
+        GLEntry.objects.filter(voucher=voucher).exclude(account__code__in=["5300", "1200"]).delete()
+    else:
+        GLEntry.objects.filter(voucher=voucher).delete()
+        for prev_mv in StockMovement.objects.select_for_update().filter(voucher=voucher):
+            prev_lot = InventoryLot.objects.select_for_update().get(pk=prev_mv.lot_id)
+            prev_lot.available_quantity = prev_lot.available_quantity - prev_mv.quantity_in + prev_mv.quantity_out
+            if prev_lot.available_quantity < 0:
+                raise ValidationError(f"Cannot re-approve: lot {prev_lot.lot_number} stock would become negative.")
+            prev_lot.save(update_fields=["available_quantity"])
+        StockMovement.objects.filter(voucher=voucher).delete()
 
     if not voucher.number.startswith("TMP-"):
         pass
@@ -555,50 +560,77 @@ def post_voucher(*, voucher_id, actor):
         voucher.number = f"#{voucher.voucher_type}-{serial:04d}"
     # Release any pieces previously dispatched by this voucher (if edited & re-approved)
     from .models import LotPiece
-    LotPiece.objects.select_for_update().filter(dispatched_voucher=voucher).update(
-        status=LotPiece.Status.IN_STOCK, dispatched_voucher=None, dispatched_date=None
-    )
-    allocations = list(voucher.lot_allocations.select_related("lot").order_by("lot__received_date", "lot__lot_number"))
-    selected_pieces_map = (voucher.metadata or {}).get("selected_pieces") if isinstance(voucher.metadata, dict) else None
-    for allocation in allocations:
-        lot = InventoryLot.objects.select_for_update().get(pk=allocation.lot_id, company=voucher.company)
-        if allocation.direction == VoucherLotAllocation.Direction.OUT:
-            if lot.available_quantity < allocation.quantity:
-                raise ValidationError(
-                    f"Insufficient quantity in lot {lot.lot_number}; available {lot.available_quantity}."
-                )
-            if isinstance(selected_pieces_map, dict):
-                raw_pnos = selected_pieces_map.get(str(lot.id)) or selected_pieces_map.get(lot.id)
-                if isinstance(raw_pnos, list) and raw_pnos:
-                    piece_nos = [int(p) for p in raw_pnos]
-                    pieces_qs = list(LotPiece.objects.select_for_update().filter(lot=lot, piece_no__in=piece_nos))
-                    if len(pieces_qs) != len(set(piece_nos)):
-                        raise ValidationError(f"Some selected piece numbers do not exist in lot {lot.lot_number}.")
-                    already_out = [p.piece_no for p in pieces_qs if p.status != LotPiece.Status.IN_STOCK]
-                    if already_out:
-                        raise ValidationError(
-                            f"Pieces {already_out} in lot {lot.lot_number} are already dispatched or void."
-                        )
-                    piece_qty_sum = sum((p.quantity for p in pieces_qs), Decimal("0.000"))
-                    if piece_qty_sum != allocation.quantity:
-                        raise ValidationError(
-                            f"Selected piece total ({piece_qty_sum}) in lot {lot.lot_number} must equal allocated qty ({allocation.quantity})."
-                        )
-                    LotPiece.objects.filter(pk__in=[p.pk for p in pieces_qs]).update(
-                        status=LotPiece.Status.DISPATCHED,
-                        dispatched_voucher=voucher,
-                        dispatched_date=voucher.voucher_date,
-                    )
-            lot.available_quantity -= allocation.quantity
-            quantity_in, quantity_out = Decimal("0.000"), allocation.quantity
-        else:
-            lot.available_quantity += allocation.quantity
-            quantity_in, quantity_out = allocation.quantity, Decimal("0.000")
-        lot.save(update_fields=["available_quantity"])
-        StockMovement.objects.create(
-            company=voucher.company, lot=lot, voucher=voucher,
-            quantity_in=quantity_in, quantity_out=quantity_out, created_by=actor,
+    if not challan_gl_already_posted:
+        # Release any pieces previously dispatched by this voucher (if edited & re-approved)
+        LotPiece.objects.select_for_update().filter(dispatched_voucher=voucher).update(
+            status=LotPiece.Status.IN_STOCK, dispatched_voucher=None, dispatched_date=None
         )
+        allocations = list(voucher.lot_allocations.select_related("lot").order_by("lot__received_date", "lot__lot_number"))
+        selected_pieces_map = v_meta.get("selected_pieces") if isinstance(v_meta, dict) else None
+        cut_pieces_map = v_meta.get("cut_pieces") if isinstance(v_meta, dict) else None
+        for allocation in allocations:
+            lot = InventoryLot.objects.select_for_update().get(pk=allocation.lot_id, company=voucher.company)
+            if allocation.direction == VoucherLotAllocation.Direction.OUT:
+                if lot.available_quantity < allocation.quantity:
+                    raise ValidationError(
+                        f"Insufficient quantity in lot {lot.lot_number}; available {lot.available_quantity}."
+                    )
+                if isinstance(selected_pieces_map, dict):
+                    raw_pnos = selected_pieces_map.get(str(lot.id)) or selected_pieces_map.get(lot.id)
+                    raw_cuts = (
+                        (cut_pieces_map.get(str(lot.id)) or cut_pieces_map.get(lot.id))
+                        if isinstance(cut_pieces_map, dict) else None
+                    ) or {}
+                    if isinstance(raw_pnos, list) and raw_pnos:
+                        piece_nos = [int(p) for p in raw_pnos]
+                        pieces_qs = list(LotPiece.objects.select_for_update().filter(lot=lot, piece_no__in=piece_nos))
+                        if len(pieces_qs) != len(set(piece_nos)):
+                            raise ValidationError(f"Some selected piece numbers do not exist in lot {lot.lot_number}.")
+                        already_out = [p.piece_no for p in pieces_qs if p.status != LotPiece.Status.IN_STOCK]
+                        if already_out:
+                            raise ValidationError(
+                                f"Pieces {already_out} in lot {lot.lot_number} are already dispatched or void."
+                            )
+                        piece_qty_sum = Decimal("0.000")
+                        piece_updates = []
+                        for p in pieces_qs:
+                            c_raw = raw_cuts.get(str(p.piece_no)) if isinstance(raw_cuts, dict) else None
+                            if c_raw is not None and str(c_raw).strip() != "":
+                                c_qty = Decimal(str(c_raw)).quantize(QTY_QUANT)
+                                if not c_qty.is_finite() or c_qty <= 0 or c_qty > p.quantity:
+                                    raise ValidationError(
+                                        f"Invalid cut quantity {c_qty} for piece /{p.piece_no} in lot {lot.lot_number} (available {p.quantity})."
+                                    )
+                            else:
+                                c_qty = p.quantity
+                            piece_qty_sum += c_qty
+                            piece_updates.append((p, c_qty))
+                        if piece_qty_sum != allocation.quantity:
+                            raise ValidationError(
+                                f"Selected piece total ({piece_qty_sum}) in lot {lot.lot_number} must equal allocated qty ({allocation.quantity})."
+                            )
+                        for p, c_qty in piece_updates:
+                            if c_qty < p.quantity:
+                                orig_qty = p.quantity
+                                p.quantity = (p.quantity - c_qty).quantize(QTY_QUANT)
+                                cut_note = f"OPEN/CUT -{c_qty:g} ({voucher.number}, was {orig_qty:g})"
+                                p.notes = f"{p.notes} | {cut_note}".strip(" |")[:200]
+                                p.save(update_fields=["quantity", "notes"])
+                            else:
+                                p.status = LotPiece.Status.DISPATCHED
+                                p.dispatched_voucher = voucher
+                                p.dispatched_date = voucher.voucher_date
+                                p.save(update_fields=["status", "dispatched_voucher", "dispatched_date"])
+                lot.available_quantity -= allocation.quantity
+                quantity_in, quantity_out = Decimal("0.000"), allocation.quantity
+            else:
+                lot.available_quantity += allocation.quantity
+                quantity_in, quantity_out = allocation.quantity, Decimal("0.000")
+            lot.save(update_fields=["available_quantity"])
+            StockMovement.objects.create(
+                company=voucher.company, lot=lot, voucher=voucher,
+                quantity_in=quantity_in, quantity_out=quantity_out, created_by=actor,
+            )
     for line in lines:
         if line.account.is_cash_or_bank and line.credit:
             totals = GLEntry.objects.filter(company=voucher.company, account=line.account).aggregate(
@@ -618,6 +650,8 @@ def post_voucher(*, voucher_id, actor):
                     raise ValidationError(
                         f"Insufficient {voucher.cost_centre.name} Cash Counter balance ({cc_balance}) to pay {line.credit}. Withdraw cash from Bank first."
                     )
+        if challan_gl_already_posted and line.account.code in {"5300", "1200"}:
+            continue
         GLEntry.objects.create(
             company=voucher.company, voucher=voucher, line=line, account=line.account,
             cost_centre=voucher.cost_centre, debit=line.debit, credit=line.credit,
@@ -690,9 +724,39 @@ def reject_voucher(*, voucher_id, actor):
         raise PermissionDenied("Your company role does not have voucher rejection authority.")
     if voucher.status != Voucher.Status.DRAFT:
         raise ValidationError("Only draft vouchers can be rejected; posted or rejected vouchers cannot be modified.")
+    # Reverse any Inventory/COGS GL & stock deduction that occurred at Dispatch Challan stage
+    if (voucher.metadata or {}).get("challan_gl_posted"):
+        GLEntry.objects.filter(voucher=voucher).delete()
+        for prev_mv in StockMovement.objects.select_for_update().filter(voucher=voucher):
+            prev_lot = InventoryLot.objects.select_for_update().get(pk=prev_mv.lot_id)
+            prev_lot.available_quantity = prev_lot.available_quantity - prev_mv.quantity_in + prev_mv.quantity_out
+            prev_lot.save(update_fields=["available_quantity"])
+        StockMovement.objects.filter(voucher=voucher).delete()
+        from .models import LotPiece
+        LotPiece.objects.select_for_update().filter(dispatched_voucher=voucher).update(
+            status=LotPiece.Status.IN_STOCK, dispatched_voucher=None, dispatched_date=None
+        )
+        # Restore any partially cut piece quantities recorded in metadata.cut_piece_restores
+        cut_restores = (voucher.metadata or {}).get("cut_piece_restores") or {}
+        if isinstance(cut_restores, dict):
+            for lot_key, pc_map in cut_restores.items():
+                if not isinstance(pc_map, dict):
+                    continue
+                for pno_str, add_qty in pc_map.items():
+                    try:
+                        p = LotPiece.objects.select_for_update().get(lot_id=int(lot_key), piece_no=int(pno_str))
+                        p.quantity = (p.quantity + Decimal(str(add_qty))).quantize(QTY_QUANT)
+                        p.status = LotPiece.Status.IN_STOCK
+                        p.save(update_fields=["quantity", "status"])
+                    except (LotPiece.DoesNotExist, ValueError, TypeError):
+                        pass
+        next_meta = dict(voucher.metadata or {})
+        next_meta["challan_gl_posted"] = False
+        next_meta["cut_piece_restores"] = {}
+        voucher.metadata = next_meta
     voucher.status = Voucher.Status.REJECTED
     voucher.approved_by = actor
-    voucher.save(update_fields=["status", "approved_by"])
+    voucher.save(update_fields=["status", "approved_by", "metadata"])
     AuditLog.objects.create(
         company=voucher.company, actor=actor, action="VOUCHER_REJECTED",
         entity_type="Voucher", entity_id=str(voucher.pk),

@@ -1736,3 +1736,165 @@ class EmailOTPRecoveryTests(TestCase):
             self.assertEqual(r_rem.status_code, 200)
             self.assertEqual(len(mail.outbox), 1)
             self.assertIn("otp_alice", mail.outbox[0].body)
+
+
+class UniversalWorkflowUpgradeTests(TestCase):
+    def setUp(self):
+        from django.contrib.auth import get_user_model
+        from .models import BillOfMaterials, BOMLine, LotPiece, ProformaInvoice
+        self.company = Company.objects.create(
+            code="UPG1", name="Upgrade Test Co", country="India", currency="INR", tax_regime="GST"
+        )
+        self.factory_cc = CostCentre.objects.create(company=self.company, code="FACTORY", name="Factory")
+        self.ho_cc = CostCentre.objects.create(company=self.company, code="HO", name="Head Office")
+        self.admin = get_user_model().objects.create_user(username="upg_admin", email="upg@x.com", password="Strong#Password123")
+        Membership.objects.create(user=self.admin, company=self.company, role=Membership.Role.ADMIN)
+        self.fy = FinancialYear.objects.create(
+            company=self.company, start_date=date(2026, 4, 1), end_date=date(2027, 3, 31)
+        )
+        for code, name, kind, is_bank in [
+            ("1000", "Bank", "ASSET", True),
+            ("1100", "Accounts Receivable", "ASSET", False),
+            ("1200", "Inventory", "ASSET", False),
+            ("2210", "CGST Payable", "LIABILITY", False),
+            ("2220", "SGST Payable", "LIABILITY", False),
+            ("4000", "Sales", "INCOME", False),
+            ("5100", "Operating Expenses", "EXPENSE", False),
+            ("5200", "Salaries & Wages", "EXPENSE", False),
+            ("5300", "COGS", "EXPENSE", False),
+        ]:
+            Account.objects.create(company=self.company, code=code, name=name, account_type=kind, is_cash_or_bank=is_bank)
+        self.rm = InventoryItem.objects.create(
+            company=self.company, created_by=self.admin, sku="RM-1", name="Steel Sheet",
+            category="RAW_MATERIAL", unit="Kg",
+        )
+        self.scrap = InventoryItem.objects.create(
+            company=self.company, created_by=self.admin, sku="SCR-1", name="Steel Scrap",
+            category="RAW_MATERIAL", unit="Kg",
+        )
+        self.fg = InventoryItem.objects.create(
+            company=self.company, created_by=self.admin, sku="FG-1", name="Steel Box",
+            category="FINISHED_GOODS", unit="Nos", selling_rate=Decimal("1000.00"),
+        )
+        self.rm_lot = InventoryLot.objects.create(
+            company=self.company, item=self.rm, created_by=self.admin, lot_number="RM-LOT-1",
+            received_date=date(2026, 4, 1), available_quantity=Decimal("50.000"), unit_cost=Decimal("100.0000"),
+        )
+        self.fg_lot = InventoryLot.objects.create(
+            company=self.company, item=self.fg, created_by=self.admin, lot_number="FG-LOT-1",
+            received_date=date(2026, 4, 1), available_quantity=Decimal("20.000"), unit_cost=Decimal("500.0000"),
+        )
+        self.piece = LotPiece.objects.create(
+            company=self.company, lot=self.fg_lot, piece_no=1, quantity=Decimal("20.000"), status=LotPiece.Status.IN_STOCK,
+        )
+        self.bom = BillOfMaterials.objects.create(
+            company=self.company, cost_centre=self.factory_cc, created_by=self.admin, code="BOM-UPG", name="Steel Box BOM",
+            output_item=self.fg, output_quantity=Decimal("1.000"), labor_cost=Decimal("50.00"), overhead_cost=Decimal("50.00"),
+        )
+        BOMLine.objects.create(bom=self.bom, item=self.rm, quantity=Decimal("10.000"), wastage_percent=Decimal("0.00"))
+        self.party = Party.objects.create(company=self.company, party_type="CUSTOMER", name="Acme Buyer")
+        self.client = APIClient()
+        self.client.force_authenticate(user=self.admin)
+        self.ProformaInvoice = ProformaInvoice
+        self.LotPiece = LotPiece
+
+    def test_mrp_check_and_scrap_recovery_gl(self):
+        # MRP check for 3 units -> needs 30 Kg (avail 50) -> OK, max producible 5
+        r_ok = self.client.get(f"/api/companies/{self.company.id}/mrp-check/?bom_id={self.bom.id}&quantity=3")
+        self.assertEqual(r_ok.status_code, 200, r_ok.content)
+        data = r_ok.json()
+        self.assertTrue(data["ready_to_produce"])
+        self.assertEqual(Decimal(data["max_producible_qty"]), Decimal("5.000"))
+
+        # MRP check for 8 units -> needs 80 Kg (avail 50) -> shortage 30 Kg
+        r_short = self.client.get(f"/api/companies/{self.company.id}/mrp-check/?bom_id={self.bom.id}&quantity=8")
+        self.assertEqual(r_short.status_code, 200)
+        self.assertFalse(r_short.json()["ready_to_produce"])
+        self.assertEqual(Decimal(r_short.json()["components"][0]["shortage_qty"]), Decimal("30.000"))
+
+        # Production order for 1 unit with scrap recovery (1000 RM + 50 lab + 50 OH - 200 scrap = 900 FG cost)
+        r_po = self.client.post(f"/api/companies/{self.company.id}/production-orders/", {
+            "bom_id": self.bom.id,
+            "output_quantity": "1.000",
+            "posting_date": "2026-04-05",
+            "labor_cost": "50.00",
+            "overhead_cost": "50.00",
+            "scrap_item_id": self.scrap.id,
+            "scrap_qty": "2.000",
+            "scrap_value": "200.00",
+            "materials": [{"lot_id": self.rm_lot.id, "quantity": "10.000"}],
+        }, format="json")
+        self.assertEqual(r_po.status_code, 201, r_po.content)
+        v_id = r_po.json()["voucher_id"]
+        r_app = self.client.post(f"/api/vouchers/{v_id}/approve/", {}, format="json")
+        self.assertEqual(r_app.status_code, 200, r_app.content)
+        self.assertEqual(ledger_totals(self.company)["variance"], Decimal("0.00"))
+        fg_out_lot = InventoryLot.objects.get(company=self.company, lot_number=r_po.json()["output_lot"])
+        self.assertEqual(fg_out_lot.unit_cost, Decimal("900.0000"))
+        self.assertTrue(InventoryLot.objects.filter(company=self.company, item=self.scrap, available_quantity=Decimal("2.000")).exists())
+
+    def test_three_stage_pi_challan_gl_cut_piece_and_invoice(self):
+        from .models import AuditLog, GLEntry
+        # Stage 1: Create & Approve Proforma Invoice
+        r_pi = self.client.post(f"/api/companies/{self.company.id}/proformas/", {
+            "party_id": self.party.id, "cost_centre_id": self.factory_cc.id, "date": "2026-04-10",
+            "base_amount": "10000.00", "tax_amount": "1800.00", "gross_amount": "11800.00",
+            "line_items": [{"item_id": self.fg.id, "quantity": "10.000", "unit_price": "1000.00"}],
+        }, format="json")
+        self.assertEqual(r_pi.status_code, 201, r_pi.content)
+        pi_id = r_pi.json()["id"]
+        r_pi_app = self.client.patch(f"/api/companies/{self.company.id}/proformas/{pi_id}/", {"status": "APPROVED"}, format="json")
+        self.assertEqual(r_pi_app.status_code, 200, r_pi_app.content)
+        self.assertEqual(r_pi_app.json()["status"], "APPROVED")
+        self.assertTrue(AuditLog.objects.filter(company=self.company, action="PROFORMA_APPROVED").exists())
+
+        # Stage 2: Create Factory Challan & dispatch with CUT piece (10 out of 20) + post_challan_gl=True
+        v = create_draft(
+            company=self.company, actor=self.admin, voucher_type="SAL", voucher_date=date(2026, 4, 11),
+            cost_centre=self.factory_cc, narration="From PI cut box test", party=self.party,
+            gross_amount=Decimal("11800.00"), base_amount=Decimal("10000.00"), tax_amount=Decimal("1800.00"),
+            lines=[
+                {"account_code": "1100", "debit": "11800.00", "credit": "0.00"},
+                {"account_code": "4000", "debit": "0.00", "credit": "10000.00"},
+                {"account_code": "2210", "debit": "0.00", "credit": "900.00"},
+                {"account_code": "2220", "debit": "0.00", "credit": "900.00"},
+                {"account_code": "5300", "debit": "5000.00", "credit": "0.00"},
+                {"account_code": "1200", "debit": "0.00", "credit": "5000.00"},
+            ],
+            metadata={
+                "doc_type": "CHALLAN",
+                "source_proforma_id": pi_id,
+                "line_items": [{"item_id": self.fg.id, "quantity": "10.000", "unit": "Nos"}],
+            },
+            lot_allocations=[{"lot_id": self.fg_lot.id, "quantity": "10.000", "direction": "OUT"}],
+        )
+        r_disp = self.client.patch(f"/api/vouchers/{v.id}/", {
+            "dispatch_only": True,
+            "post_challan_gl": True,
+            "metadata": {
+                "dispatch_status": "DISPATCHED",
+                "transport_ref": "LR-CUT-001 GJ-01-XX-9999",
+                "total_parcels": "1",
+                "selected_pieces": {str(self.fg_lot.id): [1]},
+                "cut_pieces": {str(self.fg_lot.id): {"1": "10.000"}},
+            },
+            "lot_allocations": [{"lot_id": self.fg_lot.id, "quantity": "10.000"}],
+        }, format="json")
+        self.assertEqual(r_disp.status_code, 200, r_disp.content)
+        self.fg_lot.refresh_from_db()
+        self.piece.refresh_from_db()
+        self.assertEqual(self.fg_lot.available_quantity, Decimal("10.000"))
+        self.assertEqual(self.piece.status, self.LotPiece.Status.IN_STOCK)
+        self.assertEqual(self.piece.quantity, Decimal("10.000"))
+        # COGS/Inventory GL posted immediately at Challan stage & balanced!
+        self.assertEqual(GLEntry.objects.filter(voucher=v).count(), 2)
+        self.assertEqual(ledger_totals(self.company)["variance"], Decimal("0.00"))
+
+        # Stage 3: Final Tax Invoice Approval posts AR/Sales/GST without double-deducting stock or COGS!
+        r_inv = self.client.post(f"/api/vouchers/{v.id}/approve/", {}, format="json")
+        self.assertEqual(r_inv.status_code, 200, r_inv.content)
+        self.fg_lot.refresh_from_db()
+        self.assertEqual(self.fg_lot.available_quantity, Decimal("10.000"))
+        self.assertEqual(GLEntry.objects.filter(voucher=v).count(), 6)
+        self.assertEqual(ledger_totals(self.company)["variance"], Decimal("0.00"))
+        self.assertEqual(self.ProformaInvoice.objects.get(pk=pi_id).status, "CONVERTED")

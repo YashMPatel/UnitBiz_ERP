@@ -1,12 +1,18 @@
 from rest_framework.response import Response
+import hashlib
+import hmac
 import json
+import logging
 import re
-from datetime import date
+import secrets
+from datetime import date, timedelta
 from decimal import Decimal, InvalidOperation
 
+from django.conf import settings
 from django.contrib.auth import authenticate, get_user_model
 from django.contrib.auth.hashers import make_password
 from django.contrib.auth.password_validation import validate_password
+from django.core.mail import send_mail
 from django.core.validators import validate_email
 from django.utils.crypto import get_random_string
 from django.utils import timezone
@@ -27,11 +33,13 @@ from rest_framework_simplejwt.tokens import RefreshToken
 from .models import (
     Account, AuditLog, BankReconciliation, BillOfMaterials, BOMLine, CapitalContribution,
     Company, CompanyLoan, CompanyPartner, CostCentre, CrmActivity, CrmLead, DocumentQueryFlag,
-    FinancialYear, FixedAsset, GLEntry, InventoryItem, InventoryLot, JobWorkMaterialEntry,
+    EmailOTP, FinancialYear, FixedAsset, GLEntry, InventoryItem, InventoryLot, JobWorkMaterialEntry,
     LoanRepayment, LotPiece, Membership, MonthlyStockCount, Party, PaymentAllocation, PayrollLine, PayrollRun,
     PendingSignup, ProductionMaterial, ProductionOrder, StockMovement, Voucher,
     ProformaInvoice, VoucherLine, VoucherLotAllocation, default_company_features, default_party_print_prefs,
 )
+
+logger = logging.getLogger(__name__)
 
 ALLOWED_STICKERS_PER_PAGE = (6, 8, 10, 12, 14, 15, 16, 18)
 
@@ -297,6 +305,314 @@ from rest_framework.throttling import AnonRateThrottle
 
 class AuthRateThrottle(AnonRateThrottle):
     scope = "auth"
+
+
+class EmailOTPRateThrottle(AnonRateThrottle):
+    scope = "email_otp"
+
+
+EMAIL_OTP_TTL_MINUTES = 10
+EMAIL_OTP_COOLDOWN_SECONDS = 60
+GENERIC_OTP_SENT_MSG = (
+    "If an active account matches those details and has a registered email, "
+    "a 6-digit OTP has been sent. Please check your inbox (and spam folder) — valid for 10 minutes."
+)
+GENERIC_REMINDER_SENT_MSG = (
+    "If an active account matches those details and has a registered email, "
+    "we have emailed a login reminder (including your Username) to that registered inbox."
+)
+
+
+def _smtp_is_configured():
+    return bool(
+        str(getattr(settings, "EMAIL_HOST", "") or "").strip()
+        and str(getattr(settings, "EMAIL_HOST_USER", "") or "").strip()
+    )
+
+
+def _hash_email_otp(user_id, purpose, code):
+    key = str(settings.SECRET_KEY).encode("utf-8")
+    msg = f"{user_id}:{purpose}:{code}".encode("utf-8")
+    return hmac.new(key, msg, hashlib.sha256).hexdigest()
+
+
+def _find_user_by_identifier(identifier):
+    user_model = get_user_model()
+    return user_model.objects.filter(
+        Q(username__iexact=identifier) | Q(email__iexact=identifier)
+    ).first()
+
+
+@api_view(["GET"])
+@permission_classes([AllowAny])
+def auth_email_status(_request):
+    return JsonResponse({"smtp_configured": _smtp_is_configured()})
+
+
+@csrf_exempt
+@api_view(["POST"])
+@permission_classes([AllowAny])
+@throttle_classes([EmailOTPRateThrottle])
+def forgot_password(request):
+    payload = _json(request)
+    identifier = str(
+        payload.get("identifier") or payload.get("username") or payload.get("email") or ""
+    ).strip()
+    if not identifier:
+        return JsonResponse({"error": "Please enter your Username or Registered Email."}, status=400)
+
+    if not _smtp_is_configured():
+        return JsonResponse(
+            {
+                "error": (
+                    "Email OTP service is not configured on this server yet. "
+                    "Ask your Company Admin to configure SMTP (EMAIL_HOST / EMAIL_HOST_USER) "
+                    "or reset your password from Users & Roles."
+                )
+            },
+            status=503,
+        )
+
+    user = _find_user_by_identifier(identifier)
+    recipient = (user.email or "").strip() if user else ""
+    if not user or not user.is_active or not recipient or "@" not in recipient:
+        return JsonResponse(
+            {"sent": True, "expires_minutes": EMAIL_OTP_TTL_MINUTES, "message": GENERIC_OTP_SENT_MSG},
+            status=200,
+        )
+
+    now = timezone.now()
+    recent_otp = EmailOTP.objects.filter(
+        user=user,
+        purpose=EmailOTP.Purpose.PASSWORD_RESET,
+        used_at__isnull=True,
+        created_at__gte=now - timedelta(seconds=EMAIL_OTP_COOLDOWN_SECONDS),
+    ).first()
+    if recent_otp:
+        return JsonResponse(
+            {
+                "sent": True,
+                "expires_minutes": EMAIL_OTP_TTL_MINUTES,
+                "cooldown_seconds": EMAIL_OTP_COOLDOWN_SECONDS,
+                "message": GENERIC_OTP_SENT_MSG,
+            },
+            status=200,
+        )
+
+    code = f"{secrets.randbelow(1_000_000):06d}"
+    code_hash = _hash_email_otp(user.id, EmailOTP.Purpose.PASSWORD_RESET, code)
+    expires_at = now + timedelta(minutes=EMAIL_OTP_TTL_MINUTES)
+
+    with transaction.atomic():
+        EmailOTP.objects.filter(
+            user=user, purpose=EmailOTP.Purpose.PASSWORD_RESET, used_at__isnull=True
+        ).update(used_at=now)
+        otp_row = EmailOTP.objects.create(
+            user=user,
+            email=recipient,
+            purpose=EmailOTP.Purpose.PASSWORD_RESET,
+            code_hash=code_hash,
+            expires_at=expires_at,
+        )
+
+    try:
+        send_mail(
+            subject="UnitBiz ERP — Password Reset OTP",
+            message=(
+                f"Hello {user.first_name or user.username},\n\n"
+                f"Use the 6-digit One-Time Password (OTP) below to reset your UnitBiz ERP password:\n\n"
+                f"Username: {user.username}\n"
+                f"OTP Code: {code}\n\n"
+                f"This OTP expires in {EMAIL_OTP_TTL_MINUTES} minutes and can only be used once.\n\n"
+                f"If you did not request a password reset, please ignore this email — your password has NOT changed.\n\n"
+                f"— UnitBiz ERP Security"
+            ),
+            from_email=settings.DEFAULT_FROM_EMAIL,
+            recipient_list=[recipient],
+            fail_silently=False,
+        )
+    except Exception:
+        logger.exception("Failed to send password reset OTP email for user_id=%s", user.id)
+        otp_row.delete()
+        return JsonResponse(
+            {"error": "Unable to send OTP email right now. Please try again later or contact your Company Admin."},
+            status=500,
+        )
+
+    return JsonResponse(
+        {"sent": True, "expires_minutes": EMAIL_OTP_TTL_MINUTES, "message": GENERIC_OTP_SENT_MSG},
+        status=200,
+    )
+
+
+@csrf_exempt
+@api_view(["POST"])
+@permission_classes([AllowAny])
+@throttle_classes([EmailOTPRateThrottle])
+def reset_password_with_otp(request):
+    payload = _json(request)
+    identifier = str(
+        payload.get("identifier") or payload.get("username") or payload.get("email") or ""
+    ).strip()
+    otp = str(payload.get("otp") or "").strip()
+    new_password = str(payload.get("new_password") or "")
+
+    if not identifier:
+        return JsonResponse({"error": "Enter your Username or Registered Email."}, status=400)
+    if not re.fullmatch(r"\d{6}", otp):
+        return JsonResponse({"error": "Enter the valid 6-digit OTP code from your email."}, status=400)
+    if not new_password:
+        return JsonResponse({"error": "Enter a new password."}, status=400)
+
+    user = _find_user_by_identifier(identifier)
+    if not user or not user.is_active:
+        return JsonResponse({"error": "Invalid or expired OTP. Please request a new code."}, status=400)
+
+    now = timezone.now()
+    otp_row = (
+        EmailOTP.objects.filter(
+            user=user,
+            purpose=EmailOTP.Purpose.PASSWORD_RESET,
+            used_at__isnull=True,
+        )
+        .order_by("-created_at", "-id")
+        .first()
+    )
+    if not otp_row or otp_row.expires_at < now:
+        return JsonResponse({"error": "Invalid or expired OTP. Please request a new code."}, status=400)
+    if otp_row.attempts >= otp_row.max_attempts:
+        otp_row.used_at = now
+        otp_row.save(update_fields=["used_at"])
+        return JsonResponse({"error": "Too many incorrect OTP attempts. Please request a new code."}, status=400)
+
+    expected_hash = _hash_email_otp(user.id, EmailOTP.Purpose.PASSWORD_RESET, otp)
+    if not hmac.compare_digest(otp_row.code_hash, expected_hash):
+        otp_row.attempts += 1
+        update_fields = ["attempts"]
+        remaining = otp_row.max_attempts - otp_row.attempts
+        if remaining <= 0:
+            otp_row.used_at = now
+            update_fields.append("used_at")
+        otp_row.save(update_fields=update_fields)
+        if remaining <= 0:
+            return JsonResponse({"error": "Too many incorrect OTP attempts. Please request a new code."}, status=400)
+        return JsonResponse(
+            {"error": f"Incorrect OTP code. {remaining} attempt(s) remaining."},
+            status=400,
+        )
+
+    try:
+        validate_password(new_password, user)
+    except ValidationError as exc:
+        return _error(exc)
+
+    with transaction.atomic():
+        user.set_password(new_password)
+        user.save(update_fields=["password"])
+        memberships = list(Membership.objects.filter(user=user))
+        Membership.objects.filter(user=user).update(
+            encrypted_login_secret=encrypt_login_secret(new_password)
+        )
+        EmailOTP.objects.filter(
+            user=user, purpose=EmailOTP.Purpose.PASSWORD_RESET, used_at__isnull=True
+        ).update(used_at=now)
+        for m in memberships:
+            if m.active:
+                AuditLog.objects.create(
+                    company=m.company,
+                    actor=user,
+                    action="PASSWORD_RESET_EMAIL_OTP",
+                    entity_type="User",
+                    entity_id=str(user.id),
+                    details={"username": user.username},
+                )
+
+    return JsonResponse(
+        {
+            "username": user.username,
+            "message": "Password reset successfully! You can now sign in with your new password.",
+        },
+        status=200,
+    )
+
+
+@csrf_exempt
+@api_view(["POST"])
+@permission_classes([AllowAny])
+@throttle_classes([EmailOTPRateThrottle])
+def forgot_email_reminder(request):
+    payload = _json(request)
+    identifier = str(
+        payload.get("identifier") or payload.get("username") or payload.get("email") or ""
+    ).strip()
+    if not identifier:
+        return JsonResponse({"error": "Enter your Username or Registered Email."}, status=400)
+
+    if not _smtp_is_configured():
+        return JsonResponse(
+            {
+                "error": (
+                    "Email reminder service is not configured on this server yet. "
+                    "Please ask your Company Admin (Users & Roles) to confirm your Username or Email."
+                )
+            },
+            status=503,
+        )
+
+    user = _find_user_by_identifier(identifier)
+    recipient = (user.email or "").strip() if user else ""
+    if not user or not user.is_active or not recipient or "@" not in recipient:
+        return JsonResponse({"sent": True, "message": GENERIC_REMINDER_SENT_MSG}, status=200)
+
+    now = timezone.now()
+    # Reuse EmailOTP table for cooldown tracking on EMAIL_VERIFY/reminder requests
+    recent = EmailOTP.objects.filter(
+        user=user,
+        purpose=EmailOTP.Purpose.EMAIL_VERIFY,
+        created_at__gte=now - timedelta(seconds=EMAIL_OTP_COOLDOWN_SECONDS),
+    ).first()
+    if recent:
+        return JsonResponse({"sent": True, "message": GENERIC_REMINDER_SENT_MSG}, status=200)
+
+    companies_list = list(
+        Membership.objects.filter(user=user, active=True)
+        .select_related("company")
+        .values_list("company__name", flat=True)
+    )
+    company_text = ", ".join(companies_list) if companies_list else "UnitBiz ERP"
+    reminder_row = EmailOTP.objects.create(
+        user=user,
+        email=recipient,
+        purpose=EmailOTP.Purpose.EMAIL_VERIFY,
+        code_hash="REMINDER",
+        expires_at=now + timedelta(minutes=EMAIL_OTP_TTL_MINUTES),
+        used_at=now,
+    )
+    try:
+        send_mail(
+            subject="UnitBiz ERP — Login Reminder (Username & Email)",
+            message=(
+                f"Hello {user.first_name or user.username},\n\n"
+                f"Here is your UnitBiz ERP account login reminder:\n\n"
+                f"Username: {user.username}\n"
+                f"Registered Email: {recipient}\n"
+                f"Company Workspace(s): {company_text}\n\n"
+                f"If you also forgot your password, use 'Forgot Password?' → Reset Password (OTP).\n\n"
+                f"— UnitBiz ERP Security"
+            ),
+            from_email=settings.DEFAULT_FROM_EMAIL,
+            recipient_list=[recipient],
+            fail_silently=False,
+        )
+    except Exception:
+        logger.exception("Failed to send login reminder email for user_id=%s", user.id)
+        reminder_row.delete()
+        return JsonResponse(
+            {"error": "Unable to send reminder email right now. Please contact your Company Admin."},
+            status=500,
+        )
+
+    return JsonResponse({"sent": True, "message": GENERIC_REMINDER_SENT_MSG}, status=200)
 
 
 @csrf_exempt

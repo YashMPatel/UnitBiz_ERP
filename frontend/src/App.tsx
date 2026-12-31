@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import type { ChangeEvent, CSSProperties, FormEvent, ReactNode } from 'react';
+import type { ChangeEvent, CSSProperties, FormEvent } from 'react';
 import {
   ArrowLeft, ArrowRight, Bell, BookOpen, Building2, CheckCircle2, ChevronDown,
   ClipboardCheck, CornerUpLeft, Download, Factory, FileText, KeyRound, Landmark, Layers3, Lock,
@@ -9,6 +9,7 @@ import {
 import type { LucideIcon } from 'lucide-react';
 import { InstallShareModal } from './InstallShareModal';
 import { UserGuideModal } from './UserGuideModal';
+import { ForgotPasswordModal } from './ForgotPasswordModal';
 import { request, requestBlob } from './api';
 import {
   CompanyFeaturesPanel, CompanyGovernancePanel, CompanyProfilePanel, DirectoryPanel, InventoryPanel, LedgerPanel,
@@ -743,14 +744,21 @@ function Login(props: {
     </form>
     {props.showShare && <InstallShareModal onClose={props.onCloseShare} />}
     {showGuide && <UserGuideModal onClose={() => setShowGuide(false)} />}
-    {showForgot && <SimpleDialog title="Forgot Password?" onClose={() => setShowForgot(false)}><p>For a secure password reset, contact your company administrator. Password reset requests are not sent to unverified email addresses.</p></SimpleDialog>}
+    {showForgot && (
+      <ForgotPasswordModal
+        initialIdentifier={username}
+        onClose={() => setShowForgot(false)}
+        onResetComplete={(resolvedUsername, message) => {
+          setShowForgot(false);
+          setUsername(resolvedUsername);
+          setPassword('');
+          props.onMessage(message);
+        }}
+      />
+    )}
     {showSignup && <SignupDialog onClose={() => setShowSignup(false)} onRequestAccess={() => { setShowSignup(false); setShowAccessRequest(true); }} onCreated={(note) => { setShowSignup(false); props.onMessage(note); }} />}
     {showAccessRequest && <AccessRequestDialog onClose={() => setShowAccessRequest(false)} onSubmitted={(note) => { setShowAccessRequest(false); props.onMessage(note); }} />}
   </main>;
-}
-
-function SimpleDialog(props: { title: string; children: ReactNode; onClose: () => void }) {
-  return <div className="overlay"><section className="dialog compact" role="dialog" aria-modal="true"><div className="dialog-heading"><h2>{props.title}</h2><button className="icon-button" onClick={props.onClose}><X size={18} /></button></div>{props.children}<button className="button secondary full" onClick={props.onClose}>Close</button></section></div>;
 }
 
 function SignupDialog(props: { onClose: () => void; onRequestAccess: () => void; onCreated: (message: string) => void }) {

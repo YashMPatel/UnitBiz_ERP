@@ -283,7 +283,7 @@ class DemoSignupApiTests(TestCase):
         company = Company.objects.get(code="UBTEST")
         self.assertEqual(company.gl_entries.count(), 0)
         self.assertEqual(company.cost_centres.count(), 3)
-        self.assertEqual(company.accounts.count(), 25)
+        self.assertEqual(company.accounts.count(), 26)
         self.assertTrue(company.accounts.get(code="1005").is_restricted)
         self.assertFalse(company.accounts.get(code="1000").is_restricted)
 
@@ -1599,3 +1599,140 @@ class FullBusinessCycleE2ETest(TestCase):
         self.assertEqual(r_approve.status_code, 200, r_approve.content)
         lot_a.refresh_from_db()
         self.assertEqual(lot_a.available_quantity, Decimal("90.000"))
+
+
+class EmailOTPRecoveryTests(TestCase):
+    def setUp(self):
+        from django.contrib.auth import get_user_model
+        from django.core.cache import cache
+        cache.clear()
+        self.user_model = get_user_model()
+        self.company = Company.objects.create(
+            code="OTPCO", name="OTP Test Co", country="India", currency="INR", tax_regime="GST"
+        )
+        self.user = self.user_model.objects.create_user(
+            username="otp_alice", email="alice@example.com", password="OldPassword#2026",
+            first_name="Alice",
+        )
+        Membership.objects.create(user=self.user, company=self.company, role=Membership.Role.ADMIN)
+        self.client = APIClient()
+
+    def test_unconfigured_smtp_returns_503_and_status_false(self):
+        with self.settings(EMAIL_HOST="", EMAIL_HOST_USER=""):
+            st = self.client.get("/api/auth/email-status/")
+            self.assertEqual(st.status_code, 200)
+            self.assertFalse(st.json()["smtp_configured"])
+
+            r1 = self.client.post("/api/auth/forgot-password/", {"identifier": "otp_alice"}, format="json")
+            self.assertEqual(r1.status_code, 503)
+
+            r2 = self.client.post("/api/auth/forgot-email/", {"identifier": "alice@example.com"}, format="json")
+            self.assertEqual(r2.status_code, 503)
+
+    def test_email_otp_full_flow_and_security_guards(self):
+        import re
+        from datetime import timedelta
+        from django.core import mail
+        from django.utils import timezone
+        from .models import AuditLog, EmailOTP
+
+        with self.settings(
+            EMAIL_BACKEND="django.core.mail.backends.locmem.EmailBackend",
+            EMAIL_HOST="smtp.test.local",
+            EMAIL_HOST_USER="noreply@test.local",
+            DEFAULT_FROM_EMAIL="noreply@test.local",
+        ):
+            st = self.client.get("/api/auth/email-status/")
+            self.assertTrue(st.json()["smtp_configured"])
+
+            # Non-existent user gets identical generic 200 response with 0 emails sent
+            r_missing = self.client.post("/api/auth/forgot-password/", {"identifier": "nobody@x.com"}, format="json")
+            self.assertEqual(r_missing.status_code, 200)
+            self.assertEqual(len(mail.outbox), 0)
+
+            # Real user receives 6-digit OTP email; OTP is hashed in DB and absent from API response
+            r_send = self.client.post("/api/auth/forgot-password/", {"identifier": "otp_alice"}, format="json")
+            self.assertEqual(r_send.status_code, 200)
+            self.assertEqual(r_send.json()["message"], r_missing.json()["message"])
+            self.assertEqual(len(mail.outbox), 1)
+            match = re.search(r"OTP Code:\s*(\d{6})", mail.outbox[0].body)
+            self.assertIsNotNone(match)
+            code = match.group(1)
+            self.assertNotIn(code, str(r_send.json()))
+            otp_row = EmailOTP.objects.filter(user=self.user, purpose=EmailOTP.Purpose.PASSWORD_RESET).first()
+            self.assertIsNotNone(otp_row)
+            self.assertNotEqual(otp_row.code_hash, code)
+
+            # Cooldown prevents duplicate OTP email inside 60s
+            r_dup = self.client.post("/api/auth/forgot-password/", {"identifier": "alice@example.com"}, format="json")
+            self.assertEqual(r_dup.status_code, 200)
+            self.assertEqual(len(mail.outbox), 1)
+
+            # Wrong OTP increments attempts and rejects
+            bad_code = "000000" if code != "000000" else "999999"
+            r_bad = self.client.post("/api/auth/reset-password/", {
+                "identifier": "otp_alice", "otp": bad_code, "new_password": "NewStrong#Password99",
+            }, format="json")
+            self.assertEqual(r_bad.status_code, 400)
+            otp_row.refresh_from_db()
+            self.assertEqual(otp_row.attempts, 1)
+
+            # Valid OTP resets password and marks OTP used (no replay)
+            r_ok = self.client.post("/api/auth/reset-password/", {
+                "identifier": "otp_alice", "otp": code, "new_password": "NewStrong#Password99",
+            }, format="json")
+            self.assertEqual(r_ok.status_code, 200, r_ok.content)
+            r_replay = self.client.post("/api/auth/reset-password/", {
+                "identifier": "otp_alice", "otp": code, "new_password": "Another#Password99",
+            }, format="json")
+            self.assertEqual(r_replay.status_code, 400)
+
+            # Login works with new password and fails with old password
+            self.assertEqual(
+                self.client.post("/api/auth/login/", {"username": "otp_alice", "password": "OldPassword#2026"}, format="json").status_code,
+                400,
+            )
+            self.assertEqual(
+                self.client.post("/api/auth/login/", {"username": "otp_alice", "password": "NewStrong#Password99"}, format="json").status_code,
+                200,
+            )
+            self.assertTrue(
+                AuditLog.objects.filter(company=self.company, action="PASSWORD_RESET_EMAIL_OTP").exists()
+            )
+
+            # Expired OTP rejected
+            r_send2 = self.client.post("/api/auth/forgot-password/", {"identifier": "otp_alice"}, format="json")
+            self.assertEqual(r_send2.status_code, 200)
+            code2 = re.search(r"OTP Code:\s*(\d{6})", mail.outbox[-1].body).group(1)
+            EmailOTP.objects.filter(user=self.user, used_at__isnull=True).update(
+                expires_at=timezone.now() - timedelta(minutes=1)
+            )
+            r_exp = self.client.post("/api/auth/reset-password/", {
+                "identifier": "otp_alice", "otp": code2, "new_password": "Expired#Password99",
+            }, format="json")
+            self.assertEqual(r_exp.status_code, 400)
+
+            # Max-attempts lockout (5 wrong attempts) — clear throttle bucket to test DB lockout directly
+            from django.core.cache import cache
+            cache.clear()
+            EmailOTP.objects.filter(user=self.user).delete()
+            r_send3 = self.client.post("/api/auth/forgot-password/", {"identifier": "otp_alice"}, format="json")
+            self.assertEqual(r_send3.status_code, 200)
+            code3 = re.search(r"OTP Code:\s*(\d{6})", mail.outbox[-1].body).group(1)
+            wrong3 = "111111" if code3 != "111111" else "222222"
+            for _ in range(5):
+                r_w = self.client.post("/api/auth/reset-password/", {
+                    "identifier": "otp_alice", "otp": wrong3, "new_password": "Lockout#Password99",
+                }, format="json")
+                self.assertEqual(r_w.status_code, 400)
+            r_locked = self.client.post("/api/auth/reset-password/", {
+                "identifier": "otp_alice", "otp": code3, "new_password": "Lockout#Password99",
+            }, format="json")
+            self.assertEqual(r_locked.status_code, 400)
+
+            # Forgot Username / Email reminder emails username
+            mail.outbox.clear()
+            r_rem = self.client.post("/api/auth/forgot-email/", {"identifier": "alice@example.com"}, format="json")
+            self.assertEqual(r_rem.status_code, 200)
+            self.assertEqual(len(mail.outbox), 1)
+            self.assertIn("otp_alice", mail.outbox[0].body)

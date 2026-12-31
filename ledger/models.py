@@ -962,3 +962,33 @@ class PaymentAllocation(models.Model):
 
     def __str__(self):
         return f"{self.payment_voucher.number} → {self.invoice_voucher.number}: {self.allocated_amount}"
+
+
+class EmailOTP(models.Model):
+    """Short-lived hashed 6-digit OTPs for secure password reset and email verification."""
+    class Purpose(models.TextChoices):
+        PASSWORD_RESET = "PASSWORD_RESET", "Password Reset"
+        EMAIL_VERIFY = "EMAIL_VERIFY", "Email Verification"
+
+    user = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name="email_otps"
+    )
+    email = models.CharField(max_length=150)
+    purpose = models.CharField(
+        max_length=24, choices=Purpose.choices, default=Purpose.PASSWORD_RESET
+    )
+    code_hash = models.CharField(max_length=128)
+    attempts = models.PositiveSmallIntegerField(default=0)
+    max_attempts = models.PositiveSmallIntegerField(default=5)
+    expires_at = models.DateTimeField()
+    used_at = models.DateTimeField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        indexes = [
+            models.Index(fields=["user", "purpose", "used_at"]),
+        ]
+        ordering = ["-created_at", "-id"]
+
+    def __str__(self):
+        return f"OTP({self.purpose}) for {self.user_id} expires {self.expires_at}"

@@ -1022,6 +1022,7 @@ function Workspace(props: {
   const [busy, setBusy] = useState(false);
   const [viewDraft, setViewDraft] = useState<any | null>(null);
   const [queryVoucher, setQueryVoucher] = useState<{ id: number; number: string } | null>(null);
+  const [showRecentList, setShowRecentList] = useState(false);
   const displayVouchers = useMemo(() => {
     if (props.costCentre === 'ALL' || props.staffLocked) return props.vouchers;
     return props.vouchers.filter((voucher) => voucher.cost_centre === props.costCentre);
@@ -1167,8 +1168,26 @@ function Workspace(props: {
       {props.module === 'tax' && <TaxCompliancePanel company={props.company} costCentre={props.costCentre} />}
       {(props.module === 'customers' || props.module === 'suppliers') && <DirectoryPanel title={heading} company={props.company} module={props.module} onMessage={props.onMessage} />}
       {showRecentVouchers && (
-        <section className="panel"><div className="panel-heading"><div><h3>Recent Vouchers</h3><p>Every posted voucher shares this company’s unified ledger.</p></div><span className="count-chip">{displayVouchers.length} records</span></div>
-          {displayVouchers.length === 0 ? <EmptyState text="No vouchers yet. Create a draft to record a real transaction." /> : <div className="table-scroll" style={{ maxHeight: '520px', overflowY: 'auto' }}><table><thead><tr><th>Number</th><th>Date</th><th>Type</th><th>Status</th><th>Cost Centre</th><th>Narration</th><th>Query</th></tr></thead><tbody>{displayVouchers.map((voucher) => { const cleanNarr = String(voucher.narration || '').replace(/(\[DISPATCHED:[^\]]+\])(?:\s*\1)+/g, '$1'); return <tr key={voucher.id}><td className="mono">{voucher.number}</td><td>{voucher.date}</td><td>{voucher.type}</td><td><span className={`status ${voucher.status.toLowerCase()}`}>{voucher.status}</span></td><td>{voucher.cost_centre}</td><td>{cleanNarr}</td><td><button type="button" className="button secondary small-button" onClick={() => setQueryVoucher({ id: voucher.id, number: voucher.number })}>Query</button></td></tr>; })}</tbody></table></div>}
+        <section className="panel">
+          <div className="panel-heading" style={{ marginBottom: showRecentList ? undefined : 0 }}>
+            <div>
+              <h3>Recent Vouchers</h3>
+              <p>Every posted voucher shares this company’s unified ledger.</p>
+            </div>
+            <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
+              <span className="count-chip">{displayVouchers.length} records</span>
+              <button
+                type="button"
+                className={showRecentList ? 'button secondary small-button' : 'button primary small-button'}
+                onClick={() => setShowRecentList((v) => !v)}
+              >
+                {showRecentList ? '▾ Hide Recent Vouchers' : `▸ Show Recent Vouchers (${displayVouchers.length})`}
+              </button>
+            </div>
+          </div>
+          {showRecentList && (
+            displayVouchers.length === 0 ? <EmptyState text="No vouchers yet. Create a draft to record a real transaction." /> : <div className="table-scroll" style={{ maxHeight: '520px', overflowY: 'auto' }}><table><thead><tr><th>Number</th><th>Date</th><th>Type</th><th>Status</th><th>Cost Centre</th><th>Narration</th><th>Query</th></tr></thead><tbody>{displayVouchers.map((voucher) => { const cleanNarr = String(voucher.narration || '').replace(/(\[DISPATCHED:[^\]]+\])(?:\s*\1)+/g, '$1'); return <tr key={voucher.id}><td className="mono">{voucher.number}</td><td>{voucher.date}</td><td>{voucher.type}</td><td><span className={`status ${voucher.status.toLowerCase()}`}>{voucher.status}</span></td><td>{voucher.cost_centre}</td><td>{cleanNarr}</td><td><button type="button" className="button secondary small-button" onClick={() => setQueryVoucher({ id: voucher.id, number: voucher.number })}>Query</button></td></tr>; })}</tbody></table></div>
+          )}
           {props.module !== 'approvals' && queryVoucher && <DocumentQueryModal voucherId={queryVoucher.id} voucherNumber={queryVoucher.number} onClose={() => setQueryVoucher(null)} onChanged={() => { void props.onRefresh(); }} />}
         </section>
       )}

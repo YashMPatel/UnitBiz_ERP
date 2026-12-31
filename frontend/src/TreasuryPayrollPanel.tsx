@@ -60,7 +60,7 @@ const EXPENSE_CATEGORIES = [
   'Other Operating Expense',
 ];
 
-type Party = { id: number; party_type: string; name: string; email: string; phone: string; tax_id: string };
+type Party = { id: number; party_type: string; name: string; email: string; phone: string; tax_id: string; city?: string; address?: string };
 type UnitBalance = { cost_centre_id: number; code: string; name: string; cash_in: string; cash_spent: string; available_cash: string };
 type BankAccountBalance = { code: string; name: string; balance: string; is_restricted?: boolean };
 type TreasuryTxn = {
@@ -126,11 +126,24 @@ export function TreasuryPayrollPanel(props: PanelProps) {
   const [ledgerFilter, setLedgerFilter] = useState<'ALL' | 'PLUS' | 'MINUS'>('ALL');
   const [ledgerSearch, setLedgerSearch] = useState('');
 
-  // Inline Quick Add Employee
+  // Popup modals for Add Employee & Employee List (filterable by Cost Centre)
   const [newWorkerName, setNewWorkerName] = useState('');
   const [newWorkerPhone, setNewWorkerPhone] = useState('');
   const [newWorkerUnit, setNewWorkerUnit] = useState(props.staffLocked ? (props.company.default_cost_centre || 'FACTORY') : 'FACTORY');
   const [newWorkerRole, setNewWorkerRole] = useState('');
+  const [showAddEmpModal, setShowAddEmpModal] = useState(false);
+  const [showEmpListModal, setShowEmpListModal] = useState(false);
+  const [empListUnit, setEmpListUnit] = useState('ALL');
+
+  const companyCountryLower = String(props.company.country || '').toLowerCase();
+  const isIndiaCompany = companyCountryLower.includes('india') || props.company.currency === 'INR';
+  const isCanadaCompany = companyCountryLower.includes('canada') || props.company.currency === 'CAD';
+  const scopedPayrollRegions = PAYROLL_REGIONS.filter((reg) => {
+    if (isIndiaCompany) return reg.id.startsWith('IN_');
+    if (isCanadaCompany) return reg.id.startsWith('CA_');
+    return !reg.id.startsWith('IN_') && !reg.id.startsWith('CA_');
+  });
+  const activePayrollRegions = scopedPayrollRegions.length > 0 ? scopedPayrollRegions : PAYROLL_REGIONS;
 
   // Print states
   const [slipsPrint, setSlipsPrint] = useState<PayslipPrintData[] | null>(null);
@@ -615,9 +628,21 @@ export function TreasuryPayrollPanel(props: PanelProps) {
         <div className="panel-heading">
           <div>
             <h3>Cost-Centre Petty Cash, Wages &amp; Treasury</h3>
-            <p>Maker-Checker TMP-* drafts: Bank Cash Withdrawals (+), Expenses &amp; Advances (-), Worker Salary Sheets &amp; Lumpsum Requests.</p>
+            <p>
+              Maker-Checker TMP-* drafts: Bank Cash Withdrawals (+), Expenses &amp; Advances (-), Worker Salary Sheets &amp; Lumpsum Requests.
+              {' '}
+              <span style={{ display: 'inline-block', padding: '1px 7px', borderRadius: '999px', fontSize: '11px', fontWeight: 700, background: '#e0f2fe', color: '#0369a1' }}>
+                {props.company.country || 'Global'} · {props.company.currency} Standard
+              </span>
+            </p>
           </div>
           <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+            <button type="button" className="button secondary small-button" onClick={() => { setError(''); setShowAddEmpModal(true); }}>
+              <Plus size={14} /> Add Employee
+            </button>
+            <button type="button" className="button secondary small-button" onClick={() => { setError(''); setEmpListUnit('ALL'); setShowEmpListModal(true); }}>
+              <Users size={14} /> Employee List ({workers.length})
+            </button>
             <button type="button" className="button primary small-button" style={{ background: '#4f46e5', borderColor: '#4f46e5' }} onClick={openSalaryModal}>
               <Users size={14} /> + Salary &amp; Wages
             </button>
@@ -677,23 +702,83 @@ export function TreasuryPayrollPanel(props: PanelProps) {
         </div>
       </section>
 
-      {/* Employee Directory Quick Bar */}
-      <section className="panel">
-        <form className="form-grid" onSubmit={(e) => void handleCreateWorker(e)}>
-          <label>Employee Name *<input required value={newWorkerName} onChange={(e) => setNewWorkerName(e.target.value)} placeholder="e.g. Ramesh Kumar" /></label>
-          <label>Phone (10 digits)<input type="tel" inputMode="numeric" maxLength={10} pattern="\d{10}" value={newWorkerPhone} onChange={(e) => setNewWorkerPhone(e.target.value.replace(/\D/g, '').slice(0, 10))} placeholder="10-digit mobile" /></label>
-          <label>Unit / Cost Centre
-            <select disabled={props.staffLocked} value={newWorkerUnit} onChange={(e) => setNewWorkerUnit(e.target.value)}>
-              {props.costCentres.map((c) => <option key={c.code} value={c.code}>{c.name} ({c.code})</option>)}
-            </select>
-          </label>
-          <label>Designation<input value={newWorkerRole} onChange={(e) => setNewWorkerRole(e.target.value)} placeholder="e.g. Operator, Supervisor, Helper" /></label>
-          <div className="form-actions form-wide">
-            <span className="muted">{workers.length} registered employee(s)</span>
-            <button className="button secondary" disabled={busy}><Plus size={14} /> Add Employee</button>
-          </div>
-        </form>
-      </section>
+      {/* Add Employee Modal */}
+      {showAddEmpModal && (
+        <div className="overlay" role="presentation" onMouseDown={(e) => { if (e.target === e.currentTarget) setShowAddEmpModal(false); }}>
+          <section className="dialog" role="dialog" aria-modal="true" style={{ maxWidth: '520px' }}>
+            <div className="dialog-heading">
+              <div>
+                <p className="eyebrow">{props.company.name} · {props.company.country}</p>
+                <h3>Add Employee / Worker</h3>
+              </div>
+              <button type="button" className="icon-button" onClick={() => setShowAddEmpModal(false)}><X size={18} /></button>
+            </div>
+            <form className="form-grid" onSubmit={async (e) => { await handleCreateWorker(e); setShowAddEmpModal(false); }}>
+              <label>Employee Name *<input required value={newWorkerName} onChange={(e) => setNewWorkerName(e.target.value)} placeholder="e.g. Ramesh Kumar" /></label>
+              <label>Phone (10 digits)<input type="tel" inputMode="numeric" maxLength={10} pattern="\d{10}" value={newWorkerPhone} onChange={(e) => setNewWorkerPhone(e.target.value.replace(/\D/g, '').slice(0, 10))} placeholder="10-digit mobile" /></label>
+              <label>Unit / Cost Centre
+                <select disabled={props.staffLocked} value={newWorkerUnit} onChange={(e) => setNewWorkerUnit(e.target.value)}>
+                  {props.costCentres.map((c) => <option key={c.code} value={c.code}>{c.name} ({c.code})</option>)}
+                </select>
+              </label>
+              <label>Designation<input value={newWorkerRole} onChange={(e) => setNewWorkerRole(e.target.value)} placeholder="e.g. Operator, Supervisor, Helper" /></label>
+              <div className="dialog-actions form-wide">
+                <button type="button" className="button secondary" onClick={() => setShowAddEmpModal(false)}>Cancel</button>
+                <button className="button primary" disabled={busy}><Plus size={14} /> Save Employee</button>
+              </div>
+            </form>
+          </section>
+        </div>
+      )}
+
+      {/* Employee List Modal (Cost-Centre Filtered) */}
+      {showEmpListModal && (
+        <div className="overlay" role="presentation" onMouseDown={(e) => { if (e.target === e.currentTarget) setShowEmpListModal(false); }}>
+          <section className="dialog" role="dialog" aria-modal="true" style={{ maxWidth: '680px' }}>
+            <div className="dialog-heading">
+              <div>
+                <p className="eyebrow">{props.company.name} · {workers.length} Total</p>
+                <h3>Employee List by Cost Centre</h3>
+              </div>
+              <button type="button" className="icon-button" onClick={() => setShowEmpListModal(false)}><X size={18} /></button>
+            </div>
+            <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', marginBottom: '12px' }}>
+              <button type="button" className={empListUnit === 'ALL' ? 'button primary small-button' : 'button secondary small-button'} onClick={() => setEmpListUnit('ALL')}>
+                All ({workers.length})
+              </button>
+              {props.costCentres.map((c) => {
+                const cnt = workers.filter((w) => String(w.city || '').toUpperCase() === c.code.toUpperCase()).length;
+                return (
+                  <button key={c.code} type="button" className={empListUnit === c.code ? 'button primary small-button' : 'button secondary small-button'} onClick={() => setEmpListUnit(c.code)}>
+                    {c.name} List ({cnt})
+                  </button>
+                );
+              })}
+            </div>
+            <div className="table-scroll" style={{ maxHeight: '380px', overflowY: 'auto' }}>
+              <table>
+                <thead><tr><th>Name</th><th>Phone</th><th>Role / Designation</th><th>Unit / Cost Centre</th></tr></thead>
+                <tbody>
+                  {workers
+                    .filter((w) => empListUnit === 'ALL' || String(w.city || '').toUpperCase() === empListUnit.toUpperCase())
+                    .map((w) => (
+                      <tr key={w.id}>
+                        <td><strong>{w.name}</strong></td>
+                        <td className="mono">{w.phone || '—'}</td>
+                        <td>{w.address || '—'}</td>
+                        <td>{w.city || '—'}</td>
+                      </tr>
+                    ))}
+                </tbody>
+              </table>
+            </div>
+            <div className="dialog-actions" style={{ marginTop: '12px' }}>
+              <button type="button" className="button secondary" onClick={() => setShowEmpListModal(false)}>Close</button>
+              <button type="button" className="button primary" onClick={() => { setShowEmpListModal(false); setShowAddEmpModal(true); }}>+ Add Employee</button>
+            </div>
+          </section>
+        </div>
+      )}
 
       {/* Salary Sheets, Worker Advances & Treasury Approvals Card */}
       <section className="panel">
@@ -897,9 +982,9 @@ export function TreasuryPayrollPanel(props: PanelProps) {
                     {props.costCentres.map((c) => <option key={c.code} value={c.code}>{c.name} ({c.code})</option>)}
                   </select>
                 </label>
-                <label>Country / State Payroll Rules
+                <label>Country / State Payroll Rules ({props.company.country} · {props.company.currency})
                   <select value={payrollRegionId} onChange={(e) => handleSelectRegion(e.target.value)}>
-                    {PAYROLL_REGIONS.map((reg) => <option key={reg.id} value={reg.id}>{reg.label}</option>)}
+                    {activePayrollRegions.map((reg) => <option key={reg.id} value={reg.id}>{reg.label}</option>)}
                   </select>
                 </label>
                 <label>Salary Period / Sheet Title *

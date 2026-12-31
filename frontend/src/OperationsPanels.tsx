@@ -2466,7 +2466,43 @@ export function LedgerPanel({ company, costCentre, onMessage }: {
     status: getLedgerStatus(entry) === 'UNPAID' ? 'UNPAID' : 'PAID',
   }));
   return <section className="panel">
-    <div className="panel-heading"><div><h3>Unified General Ledger &amp; folders</h3><p>All folders read the same company-wide double-entry ledger.</p></div><div className="ledger-totals">Dr {fmt.format(Number(data?.totals.debit || 0))}<br />Cr {fmt.format(Number(data?.totals.credit || 0))}<small>Variance {fmt.format(Number(data?.totals.variance || 0))}</small></div></div>
+    <div className="panel-heading"><div><h3>Unified General Ledger &amp; folders</h3><p>All folders read the same company-wide double-entry ledger — click any folder card below to filter instantly.</p></div><div className="ledger-totals">Dr {fmt.format(Number(data?.totals.debit || 0))}<br />Cr {fmt.format(Number(data?.totals.credit || 0))}<small>Variance {fmt.format(Number(data?.totals.variance || 0))}</small></div></div>
+    <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(185px, 1fr))', gap: '10px', marginBottom: '14px' }}>
+      {([
+        ['ALL', 'All Ledgers', 'Complete chart & parties', '#334155', '#f1f5f9'],
+        ['DEBTORS', 'Sundry Debtors', 'Customer receivables (AR)', '#0284c7', '#e0f2fe'],
+        ['CREDITORS', 'Sundry Creditors', 'Supplier payables (AP)', '#dc2626', '#fee2e2'],
+        ['WORKERS', 'Staff & Workers', 'Salaries, wages & advances', '#15803d', '#dcfce7'],
+        ['EXPENSES_TAX', 'Expenses & Tax', 'Purchases, GST/VAT & ops', '#4f46e5', '#e0e7ff'],
+        ['BANK_CASH', 'Bank & Cash', 'Operating, reserve & petty', '#7c3aed', '#ede9fe'],
+        ['PARTNERS', 'Partners & Loans', 'Capital, equity & loans', '#b45309', '#fef3c7'],
+      ] as const).map(([key, label, desc, accent, bg]) => {
+        const active = folder === key;
+        return (
+          <button
+            key={key}
+            type="button"
+            onClick={() => setFolder(key)}
+            style={{
+              textAlign: 'left',
+              padding: '11px 13px',
+              borderRadius: '10px',
+              border: active ? `2px solid ${accent}` : '1px solid #e2e8f0',
+              borderLeft: `4px solid ${accent}`,
+              background: active ? bg : '#fff',
+              cursor: 'pointer',
+              display: 'flex',
+              flexDirection: 'column',
+              gap: '3px',
+              boxShadow: active ? '0 2px 6px rgba(15,23,42,0.08)' : '0 1px 2px rgba(15,23,42,0.03)',
+            }}
+          >
+            <strong style={{ fontSize: '12px', color: active ? accent : '#0f172a', textTransform: 'uppercase', letterSpacing: '0.02em' }}>{label}</strong>
+            <span style={{ fontSize: '11px', color: '#64748b' }}>{desc}</span>
+          </button>
+        );
+      })}
+    </div>
     <div className="form-grid">
       <label>Folder<select value={folder} onChange={(event) => setFolder(event.target.value)}>{[['ALL', 'All Ledgers'], ['DEBTORS', 'Sundry Debtors'], ['CREDITORS', 'Sundry Creditors'], ['WORKERS', 'Staff & Workers'], ['EXPENSES_TAX', 'Expenses / Tax'], ['BANK_CASH', 'Bank / Cash'], ['PARTNERS', 'Partners']].map(([value, name]) => <option key={value} value={value}>{name}</option>)}</select></label>
       <label>Ledger account<select value={accountCode} onChange={(event) => setAccountCode(event.target.value)}><option value="">All accounts in folder</option>{company.accounts.map((account) => <option key={account.code} value={account.code}>{account.code} · {account.name}</option>)}</select></label>
@@ -2652,6 +2688,7 @@ export function LedgerPanel({ company, costCentre, onMessage }: {
 export function ReportPanel({ company, costCentre, module }: { company: CompanyDetails; costCentre: string; module: 'reports' | 'tax' }) {
   const [from, setFrom] = useState('');
   const [to, setTo] = useState('');
+  const [reportTab, setReportTab] = useState<'statements' | 'cost_centre' | 'aging' | 'trial_balance'>('statements');
   const [data, setData] = useState<ReportData | null>(null);
   const [error, setError] = useState('');
   useEffect(() => {
@@ -2697,12 +2734,110 @@ export function ReportPanel({ company, costCentre, module }: { company: CompanyD
     { debit: 0, credit: 0 },
   );
 
+  const printFinancialStatements = () => {
+    if (!data) return;
+    const win = window.open('', '_blank', 'width=1024,height=800');
+    if (!win) return;
+    const esc = (v: unknown) => String(v ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    const rowHtml = (code: string, label: string, amt: number) =>
+      `<tr><td style="font-family:monospace;color:#64748b;">${esc(code)}</td><td>${esc(label)}</td><td class="num">${esc(fmt.format(amt))}</td></tr>`;
+    win.document.write(`<!doctype html><html><head><title>Financial Statements — ${esc(company.name)}</title><style>
+      body{font-family:Arial,sans-serif;font-size:11px;color:#111;margin:18px;}
+      h1{font-size:16px;margin:0 0 2px;} .sub{font-size:11px;color:#444;margin-bottom:12px;}
+      .grid{display:grid;grid-template-columns:1fr 1fr;gap:14px;}
+      h2{font-size:13px;margin:0 0 6px;border-bottom:2px solid #0f172a;padding-bottom:3px;}
+      table{width:100%;border-collapse:collapse;margin-bottom:10px;} td,th{border:1px solid #cbd5e1;padding:4px 6px;text-align:left;}
+      th{background:#f1f5f9;font-size:10px;text-transform:uppercase;} .num{text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap;}
+      .tot td{font-weight:700;background:#f8fafc;} .net td{font-weight:800;background:#eef2ff;font-size:12px;}
+      .sig{margin-top:28px;display:flex;justify-content:space-between;font-size:11px;}
+      @media print{@page{size:A4 landscape;margin:10mm;}}
+    </style></head><body>
+      <h1>${esc(company.name)} — Profit &amp; Loss &amp; Balance Sheet</h1>
+      <div class="sub">Scope: ${esc(costCentre === 'ALL' ? 'Consolidated' : costCentre)} · Currency: ${esc(company.currency)} · Period: ${esc(from || 'Start')} to ${esc(to || 'Today')}</div>
+      <div class="grid">
+        <div>
+          <h2>Income Statement (Profit &amp; Loss)</h2>
+          <table><thead><tr><th>Code</th><th>Income</th><th>Amount</th></tr></thead><tbody>
+            ${incomeAccounts.map((r) => rowHtml(r.code, r.account, Number(r.amount || 0))).join('') || '<tr><td colspan="3">No income entries</td></tr>'}
+            <tr class="tot"><td colspan="2">Total Income</td><td class="num">${esc(fmt.format(Number(data.profit_and_loss.income || 0)))}</td></tr>
+          </tbody></table>
+          <table><thead><tr><th>Code</th><th>Expenses &amp; COGS</th><th>Amount</th></tr></thead><tbody>
+            ${expenseAccounts.map((r) => rowHtml(r.code, r.account, Number(r.amount || 0))).join('') || '<tr><td colspan="3">No expense entries</td></tr>'}
+            <tr class="tot"><td colspan="2">Total Expenses</td><td class="num">${esc(fmt.format(Number(data.profit_and_loss.expenses || 0)))}</td></tr>
+            <tr class="net"><td colspan="2">Net Profit / (Loss)</td><td class="num">${esc(fmt.format(Number(data.profit_and_loss.net || 0)))}</td></tr>
+          </tbody></table>
+        </div>
+        <div>
+          <h2>Balance Sheet (Assets = Liabilities + Equity)</h2>
+          <table><thead><tr><th>Code</th><th>Assets</th><th>Amount</th></tr></thead><tbody>
+            ${assetAccounts.map((r) => rowHtml(r.code, r.account, Number(r.balance || 0))).join('')}
+            <tr class="tot"><td colspan="2">Total Assets</td><td class="num">${esc(fmt.format(totalAssets))}</td></tr>
+          </tbody></table>
+          <table><thead><tr><th>Code</th><th>Liabilities &amp; Equity</th><th>Amount</th></tr></thead><tbody>
+            ${liabilityAccounts.map((r) => rowHtml(r.code, r.account, Number(r.balance || 0))).join('')}
+            ${equityAccounts.map((r) => rowHtml(r.code, r.account, Number(r.balance || 0))).join('')}
+            <tr><td>—</td><td>Current Period Net Profit / (Loss)</td><td class="num">${esc(fmt.format(retainedNetProfit))}</td></tr>
+            <tr class="net"><td colspan="2">Total Liabilities &amp; Equity</td><td class="num">${esc(fmt.format(totalLiabAndEquity))}</td></tr>
+          </tbody></table>
+        </div>
+      </div>
+      <div class="sig"><span>Prepared By</span><span>Checked By (CA / Auditor)</span><span>Authorized Signatory</span></div>
+      <script>window.onload=()=>window.print();</script>
+    </body></html>`);
+    win.document.close();
+  };
+
   return <section className="panel">
-    <div className="panel-heading"><div><h3>{module === 'tax' ? `${company.tax_regime} tax register` : 'P&L, Balance Sheet & Trial Balance'}</h3><p>Totals derive only from posted General Ledger entries.</p></div><span className="count-chip">{costCentre === 'ALL' ? 'Consolidated' : costCentre}</span></div>
+    <div className="panel-heading">
+      <div>
+        <h3>{module === 'tax' ? `${company.tax_regime} tax register` : 'P&L, Balance Sheet & Trial Balance'}</h3>
+        <p>Totals derive only from posted General Ledger entries.</p>
+      </div>
+      <div style={{ display: 'flex', gap: '8px', alignItems: 'center', flexWrap: 'wrap' }}>
+        <span className="count-chip">{costCentre === 'ALL' ? 'Consolidated' : costCentre}</span>
+        {module === 'reports' && data && (
+          <button type="button" className="button primary small-button" onClick={printFinancialStatements}>
+            <Printer size={14} /> Print Statements (PDF)
+          </button>
+        )}
+      </div>
+    </div>
     <div className="form-grid"><label>From<input type="date" value={from} onChange={(event) => setFrom(event.target.value)} /></label><label>To<input type="date" value={to} onChange={(event) => setTo(event.target.value)} /></label></div>
     {!data ? <PanelEmpty text="Loading financial report…" /> : <>
       {module === 'reports' && <>
-        <div className="report-statements-grid">
+        <div style={{ display: 'flex', gap: '10px', flexWrap: 'wrap', margin: '14px 0 16px' }}>
+          {([
+            ['statements', 'P&L & Balance Sheet', '#0284c7', '#e0f2fe', '#0369a1'],
+            ['cost_centre', `Cost Centre P&L (${ccRows.length})`, '#7c3aed', '#ede9fe', '#6d28d9'],
+            ['aging', 'AR / AP Aging', '#d97706', '#fef3c7', '#b45309'],
+            ['trial_balance', `Trial Balance (${tbRows.length})`, '#059669', '#d1fae5', '#047857'],
+          ] as const).map(([key, label, activeBg, softBg, softText]) => {
+            const isActive = reportTab === key;
+            return (
+              <button
+                key={key}
+                type="button"
+                onClick={() => setReportTab(key)}
+                style={{
+                  padding: '10px 18px',
+                  fontSize: '13.5px',
+                  fontWeight: 700,
+                  borderRadius: '10px',
+                  cursor: 'pointer',
+                  border: `2px solid ${activeBg}`,
+                  background: isActive ? activeBg : softBg,
+                  color: isActive ? '#ffffff' : softText,
+                  boxShadow: isActive ? '0 3px 8px rgba(15,23,42,0.16)' : 'none',
+                  transition: 'all 0.15s ease',
+                }}
+              >
+                {label}
+              </button>
+            );
+          })}
+        </div>
+
+        {reportTab === 'statements' && <div className="report-statements-grid">
           <div className="report-statement-card">
             <h4 className="report-statement-title">
               <span>Income Statement (Profit &amp; Loss)</span>
@@ -2781,8 +2916,9 @@ export function ReportPanel({ company, costCentre, module }: { company: CompanyD
               <span style={{ color: '#0f172a' }}>{fmt.format(totalLiabAndEquity)}</span>
             </div>
           </div>
-        </div>
+        </div>}
 
+        {reportTab === 'cost_centre' && (<>
         <h4>Cost Centre P&amp;L Bifurcation (HO / Trading / Factory)</h4>
         {ccRows.length === 0 ? (
           <PanelEmpty text="No cost centres configured for P&L bifurcation." />
@@ -2828,9 +2964,11 @@ export function ReportPanel({ company, costCentre, module }: { company: CompanyD
             </table>
           </div>
         )}
+        </>)}
 
-        <AgingReportPanel company={company} />
+        {reportTab === 'aging' && <AgingReportPanel company={company} />}
 
+        {reportTab === 'trial_balance' && (<>
         <h4>Trial Balance</h4>{tbRows.length === 0 ? <PanelEmpty text="No posted ledger entries." /> : <div className="table-scroll"><table><thead><tr><th>Code</th><th>Account</th><th>Type</th><th>Debit</th><th>Credit</th><th>Balance</th></tr></thead><tbody>
           {tbRows.map((row) => <tr key={row.code}><td className="mono">{row.code}</td><td>{row.account}</td><td><span className="status neutral">{row.type}</span></td><td>{fmt.format(Number(row.debit))}</td><td>{fmt.format(Number(row.credit))}</td><td style={{ fontWeight: 600 }}>{fmt.format(Number(row.balance))}</td></tr>)}
           <tr style={{ background: '#f8fafc', fontWeight: 700 }}>
@@ -2840,6 +2978,7 @@ export function ReportPanel({ company, costCentre, module }: { company: CompanyD
             <td><span className={`status ${Math.abs(tbTotals.debit - tbTotals.credit) < 0.005 ? 'posted' : 'unpaid'}`}>{Math.abs(tbTotals.debit - tbTotals.credit) < 0.005 ? 'Dr == Cr' : fmt.format(tbTotals.debit - tbTotals.credit)}</span></td>
           </tr>
         </tbody></table></div>}
+        </>)}
       </>}
       {module === 'tax' && <>
         {data.tax_summary && (

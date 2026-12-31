@@ -207,8 +207,41 @@ const GUIDES: Record<GuideLang, GuideContent> = {
           'Phase C — Receivables / Payables Aging (0–30 / 31–60 / 61–90 / 90+ Days): Under Reports, expand any party to inspect overdue invoices and send 1-click ₹0 WhatsApp / Email Payment Reminders (EN / GU / HI + UPI ID).',
         ],
       },
+      {
+        heading: '12. Universal Core Pack: Loans & EMI Auto-GL, Query Flags & Bill-by-Bill Allocation',
+        intro: 'Designed for any country and business type on ONE unified company-wide General Ledger (Zero Variance):',
+        bullets: [
+          'Loans & Borrowed Funds Tracker (Company Settings → Partners Capital, Fixed Assets & Loans): Track Bank Term Loans, Private/Unsecured Loans, Equipment Finance, Owner/Director Loans, and Credit Lines. Taking a loan auto-posts Dr Bank/Cash, Cr 2000 Loans Payable. Repayments/EMIs auto-post Dr 2000 Principal + Dr 5400 Interest & Finance Charges, Cr Bank/Cash — over-repayment is blocked and loans auto-close at 0.00 balance.',
+          'Partners Equity & Live P&L Share Summary: View Partner Name, Share %, Cash/Bank Capital, Assets Brought, Current P&L Share, and Net Equity in one clean formatted table alongside Bank Statement Balance Cards (Current Balance, Inflow Dr, Outflow Cr).',
+          'Maker-Checker Document Query Flags (Approvals & Recent Vouchers): Instead of rejecting a draft immediately, click "Query Flag" to raise a question (e.g. confirm tax rate / attach bill copy), reply with a note, Resolve, or Reopen — full AuditLog history preserved.',
+          'Bill-by-Bill Payment Allocation (Payments → Bill-by-Bill Allocation): Knock off posted Receipts (REC) against Sales (SAL) or Payments (PAY) against Purchases (PUR). Click "Auto-Fill (FIFO Oldest)" or enter partial amounts — invoice status updates automatically (PAID / PARTIAL / UNPAID) and AR/AP Aging immediately reflects the exact remaining Balance Due! Unlink anytime without breaking GL.',
+        ],
+        table: {
+          headers: ['Workflow Event', 'Debit Account', 'Credit Account', 'Auto Guard'],
+          rows: [
+            ['Take Loan ($10,000)', '1000 Bank ($10,000)', '2000 Loans Payable ($10,000)', 'Fiscal Year + Bank Role Check'],
+            ['Loan EMI ($4,000 + $250 Int.)', '2000 Principal ($4,000) + 5400 Interest ($250)', '1000 Bank ($4,250)', 'Blocks Over-Repayment & Low Balance'],
+            ['Bill-by-Bill Knock-Off', 'No duplicate GL (links existing REC↔SAL)', 'Updates invoice balance due', 'Exact Party & Amount Guard + Live Aging'],
+            ['Total Double-Entry Check', 'Sum(Dr)', 'Sum(Cr)', 'Variance MUST always equal 0.00'],
+          ],
+        },
+      },
+      {
+        heading: '13. Global Tax Returns, Bank Statements, GL Folder Cards, Regional Payroll & Deployment',
+        intro: 'Clean tabbed workspaces built to stay fast even with 500+ transactions per month:',
+        bullets: [
+          'Payments & Bank Reconciliation (4 Clean Tabs): Payment Entries | Bill-by-Bill Allocation | Bank Reconciliation | Bank Statement (Monthly / Yearly). Pick any Bank + Month or Year to see Opening, Inflow (Dr), Outflow (Cr), Running Balance, Print PDF, and formula-safe CSV export.',
+          'Universal Tax Returns (GST / Tax Compliance — 5 Tabs): In India (GST): GSTR-3B Summary, GSTR-1 B2B/B2C, HSN Table-12 (CGST | SGST | IGST columns + 8-digit master HSN), GSTR-2B ITC & Voucher Register. Outside India (HST_VAT): VAT/HST/Sales Tax Return Summary, B2B/B2C Register, Tax Code Summary & Input Tax Register. Includes 1-click A4 Landscape Print PDF + formula-safe CSV.',
+          'Unified General Ledger Folder Cards: Click any folder card (All Ledgers, Sundry Debtors, Sundry Creditors, Staff & Workers, Expenses & Tax, Bank & Cash, Partners & Loans) to filter immediately. Always displays live Dr == Cr and Variance 0.00.',
+          'Country-Locked Payroll & Compact UI: Under Petty Cash, Advances & Salary, use "+ Add Employee" and "Employee List (HO / Trading / Factory)" popups. Country/State Payroll Rules automatically match your Company Country & Currency (India: PF/ESI/PT states; Canada: CPP/EI/Tax/Vac; Global: Custom).',
+          'Clean Collapsible Workspaces: Approvals → "Recent Vouchers" and Sales → "Monthly Performance: Sales vs Purchases" open on click so daily entry screens stay uncluttered. Stock Items & Master shows KPIs + Item table by default; Add Item, Receive Lot, Monthly Count, Stickers (up to 5,000 copies) & Barcode Scanner open cleanly as popups.',
+          'Server-Side Factory Dispatch Guard: Before any Factory Challan can be approved into a Tax Invoice, the backend requires dispatch_status = DISPATCHED, a non-empty LR / Vehicle number, and EXACT item-wise lot allocation quantities (0.001 precision).',
+          'Production Docker Stack (deploy/): Self-host on any Linux server using Dockerfile + frontend/Dockerfile + deploy/docker-compose.yml (PostgreSQL 16 + Gunicorn + Nginx + daily backup-db.sh).',
+        ],
+        note: 'IMPORTANT P&L vs Balance Sheet Rule: Never mix Liabilities (like PF Payable / PT Payable / GST Payable / Loans Payable) into P&L Expenses. Balance Sheet must always satisfy Assets = Liabilities + Equity (including Current Period Net Profit).',
+      },
     ],
-    footerNote: 'UnitBiz ERP · Comprehensive Generic Training Manual · Replace all <placeholder> values with your own data.',
+    footerNote: 'UnitBiz ERP · Complete Start-to-End Generic Training Manual · Replace all <placeholder> values with your own data.',
   },
 
   gu: {
@@ -376,8 +409,32 @@ const GUIDES: Record<GuideLang, GuideContent> = {
           'Phase C — Receivables / Payables Aging (0–30 / 31–60 / 61–90 / 90+): Reports માં overdue bills જોઈ 1-click ₹0 WhatsApp / Email Payment Reminder મોકલો.',
         ],
       },
+      {
+        heading: '12. Universal Core ફીચર્સ: Loans & EMI Auto-GL, Query Flags અને Bill-by-Bill Allocation',
+        intro: 'એક જ Unified Company GL પર ભારત અને વિદેશના દરેક બિઝનેસ માટે (Zero Variance — Dr == Cr):',
+        bullets: [
+          'Loans & Borrowed Funds Tracker (Company Settings → Partners Capital, Fixed Assets & Loans): Bank Term Loan, Private Loan, Equipment Finance, Owner/Director Loan, Credit Line track કરો. Loan લેતાં Dr Bank/Cash, Cr 2000 Loans Payable અને Repayment/EMI વખતે Dr 2000 Principal + Dr 5400 Interest, Cr Bank/Cash આપમેળે post થાય છે. Over-repayment અટકાવે છે અને 0.00 balance પર CLOSED થાય છે.',
+          'Partners Equity & Live P&L Share Summary: એક જ ટેબલમાં Partner Name, Share %, Cash/Bank Capital, Assets Brought, Current P&L Share અને Net Equity (Indian Lakhs/Crores formatting સાથે). બાજુમાં Bank Settings માં Bank Statement Balance Cards (Inflow Dr / Outflow Cr / Current Balance).',
+          'Maker-Checker Document Query Flags (Approvals અને Recent Vouchers): Bill reject કર્યા વગર "Query Flag" દબાવી પ્રશ્ન પૂછો, Reply સાથે Resolve અથવા Reopen કરો (AuditLog સાથે).',
+          'Bill-by-Bill Payment Allocation (Payments → Bill-by-Bill Allocation): REC ને SAL સામે અથવા PAY ને PUR સામે 1-click "Auto-Fill (FIFO Oldest)" થી અથવા partial રકમથી settle કરો. PAID / PARTIAL / UNPAID status અને AR/AP Aging આપમેળે અપડેટ થાય છે!',
+        ],
+      },
+      {
+        heading: '13. Global Tax Returns, Bank Statement Sheet, GL Folder Cards અને Regional Payroll',
+        intro: '500+ entries હોય તો પણ સ્ક્રીન clean અને fast રહે તે માટે નવું tabbed layout:',
+        bullets: [
+          'Payments & Bank Reconciliation (4 Tabs): Payment Entries | Bill-by-Bill Allocation | Bank Reconciliation | Bank Statement (Monthly / Yearly). કોઈપણ Bank + Month/Year પસંદ કરી Opening, Deposit (Dr), Withdrawal (Cr), Running Balance, Print PDF અને CSV export કરો.',
+          'Universal Tax Returns (5 Tabs): ભારત (GST) માટે GSTR-3B Summary, GSTR-1 B2B/B2C, HSN Table-12 (અલગ CGST | SGST | IGST + 8-digit master HSN), GSTR-2B ITC અને Register. વિદેશ (HST_VAT) માટે VAT/HST/Sales Tax Return. દરેક report માટે 1-click A4 Landscape Print PDF + safe CSV!',
+          'General Ledger Folder Cards: All Ledgers, Sundry Debtors, Sundry Creditors, Staff & Workers, Expenses & Tax, Bank & Cash, Partners & Loans — કોઈપણ card પર ક્લિક કરતાં તરત filter થાય છે (live Dr == Cr · Variance 0.00).',
+          'Country-Locked Payroll અને Clean Popups: Petty Cash, Advances & Salary માં "+ Add Employee" અને "Employee List (HO / Trading / Factory)" popup buttons છે. Company નો Country/Currency મુજબ જ Payroll Rules દેખાય છે (India હોય તો ફક્ત PF/ESI/PT state rules — Canada/Global સાથે mix નહીં થાય!).',
+          'Collapsible Sections & A4 Stickers: Approvals માં "Recent Vouchers" અને Sales માં "Monthly Performance Chart" બટન દબાવો ત્યારે જ ખુલે છે. A4 Sticker Printer હવે એક સાથે 5,000 copies સુધી support કરે છે.',
+          'Server-Side Factory Dispatch Guard: Factory Challan પર LR/Vehicle નંબર અને દરેક item ની exact lot quantity (0.001 precision) વગર Tax Invoice approve નહીં થાય.',
+          'Production Docker Stack (deploy/): Linux server / tallybiz.yantresh.com માટે Dockerfile + frontend/Dockerfile + deploy/docker-compose.yml + daily backup-db.sh તૈયાર છે.',
+        ],
+        note: 'ખાસ એકાઉન્ટિંગ નિયમ: PF Payable, PT Payable, GST Payable કે Loans Payable એ Balance Sheet ની Liabilities છે — તેને P&L Expenses માં ક્યારેય ન ગણવું. Balance Sheet હંમેશા Assets = Liabilities + Equity રહેવી જોઈએ.',
+      },
     ],
-    footerNote: 'UnitBiz ERP · સંપૂર્ણ Demo ગાઈડ (બધા <placeholder> ની જગ્યાએ તમારી સાચી વિગતો ભરવી.)',
+    footerNote: 'UnitBiz ERP · સંપૂર્ણ Start-to-End Demo ગાઈડ (બધા <placeholder> ની જગ્યાએ તમારી સાચી વિગતો ભરવી.)',
   },
 
   hi: {
@@ -509,8 +566,31 @@ const GUIDES: Record<GuideLang, GuideContent> = {
           'Phase C — Receivables / Payables Aging (0–30 / 31–60 / 61–90 / 90+): Reports में बकाया बिल देखकर 1-click ₹0 WhatsApp / Email Payment Reminder भेजें।',
         ],
       },
+      {
+        heading: '10. Universal Core फ़ीचर्स: Loans & EMI Auto-GL, Query Flags और Bill-by-Bill Allocation',
+        intro: 'एक ही Unified Company GL पर भारत और दुनिया के सभी बिज़नेस के लिए (Zero Variance — Dr == Cr):',
+        bullets: [
+          'Loans & Borrowed Funds Tracker (Company Settings → Partners Capital, Fixed Assets & Loans): Bank Loan, Private Loan, Equipment Finance, Owner Loan और Credit Line ट्रैक करें। Loan लेने पर Dr Bank/Cash, Cr 2000 Loans Payable और EMI भुगतान पर Dr 2000 Principal + Dr 5400 Interest, Cr Bank/Cash ऑटो पोस्ट होता है।',
+          'Partners Equity & Live P&L Share Summary: Partner Name, Share %, Cash/Bank Capital, Assets Brought, Current P&L Share और Net Equity एक ही साफ़ टेबल में। साथ में Bank Statement Balance Cards (Inflow Dr, Outflow Cr, Balance)।',
+          'Maker-Checker Document Query Flags: ड्राफ्ट reject किए बिना "Query Flag" से सवाल पूछें, reply के साथ Resolve या Reopen करें (AuditLog सहित)।',
+          'Bill-by-Bill Payment Allocation: Payments में "Auto-Fill (FIFO Oldest)" या आंशिक राशि से REC↔SAL और PAY↔PUR बिल सेटल करें — PAID / PARTIAL / UNPAID और AR/AP Aging तुरंत अपडेट होता है।',
+        ],
+      },
+      {
+        heading: '11. Global Tax Returns, Bank Statement Sheet, GL Folder Cards व Regional Payroll',
+        intro: '500+ एंट्री होने पर भी स्क्रीन साफ़ और तेज़ रहे:',
+        bullets: [
+          'Payments & Bank Reconciliation (4 Tabs): Payment Entries | Bill-by-Bill Allocation | Bank Reconciliation | Bank Statement (Monthly / Yearly)। किसी भी बैंक का Opening, Deposits (Dr), Withdrawals (Cr), Running Balance, Print PDF और CSV एक्सपोर्ट देखें।',
+          'Universal Tax Returns (5 Tabs): भारत (GST) के लिए GSTR-3B, GSTR-1 B2B/B2C, HSN Table-12 (CGST | SGST | IGST कॉलम + 8-digit master HSN), GSTR-2B ITC। अन्य देशों (HST_VAT) के लिए VAT/HST/Sales Tax Return — हर रिपोर्ट का A4 Landscape Print PDF + सुरक्षित CSV।',
+          'General Ledger Folder Cards: All Ledgers, Sundry Debtors, Sundry Creditors, Staff & Workers, Expenses & Tax, Bank & Cash, Partners & Loans कार्ड क्लिक करते ही तुरंत फ़िल्टर।',
+          'Country-Locked Payroll व Clean Popups: Petty Cash व Salary में "+ Add Employee" और "Employee List" popup बटन हैं। Payroll Rules आपकी कंपनी के देश और करेंसी के अनुसार ही दिखते हैं।',
+          'Collapsible UI, 5,000 Stickers व Dispatch Guard: Recent Vouchers और Monthly Sales vs Purchases चार्ट क्लिक करने पर ही खुलते हैं। A4 Sticker में 5,000 copies तक संभव। Factory Challan पर LR और सटीक Lot Quantity के बिना Tax Invoice approve नहीं होता।',
+          'Production Docker Pack (deploy/): Linux सर्वर / tallybiz.yantresh.com के लिए Dockerfile + docker-compose.yml + nginx.conf + backup-db.sh तैयार है।',
+        ],
+        note: 'महत्वपूर्ण लेखांकन नियम: PF Payable, PT Payable, GST Payable और Loans Payable हमेशा Balance Sheet Liabilities हैं — इन्हें P&L Expenses में कभी न जोड़ें।',
+      },
     ],
-    footerNote: 'UnitBiz ERP · विस्तृत Demo मैनुअल (सभी <placeholder> की जगह अपना वास्तविक डेटा भरें।)',
+    footerNote: 'UnitBiz ERP · संपूर्ण Start-to-End Demo मैनुअल (सभी <placeholder> की जगह अपना वास्तविक डेटा भरें।)',
   },
 };
 

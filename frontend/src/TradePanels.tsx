@@ -15,6 +15,7 @@ import {
 } from './StickerPrinterModal';
 import { SalesPurchaseChart } from './SalesPurchaseChart';
 import { PaymentAllocationPanel } from './PaymentAllocationPanel';
+import { BankStatementPanel } from './BankStatementPanel';
 import type { CompanyDetails, InventoryLotRecord, LotPieceRecord, PartyPrintPrefs } from './types';
 
 const newIdemKey = () => (typeof crypto !== 'undefined' && crypto.randomUUID
@@ -722,9 +723,11 @@ export function SellingPanel(props: PanelProps) {
   const postedSales = visibleVouchers.filter((v) => v.status === 'POSTED').reduce((s, v) => s + Number(v.gross || 0), 0);
   const draftCount = visibleVouchers.filter((v) => v.status === 'DRAFT' && !(v.metadata as Record<string, unknown> | undefined)?._is_proforma_table).length;
 
+  const [showChart, setShowChart] = useState(false);
+
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
-      <SalesPurchaseChart vouchers={chartVouchers} currency={props.company.currency} />
+      {showChart && <SalesPurchaseChart vouchers={chartVouchers} currency={props.company.currency} />}
       <section className="panel">
         <div className="panel-heading">
           <div>
@@ -732,6 +735,13 @@ export function SellingPanel(props: PanelProps) {
             <p>Saves as TMP-INV-* draft for Checker approval; deducts exact picked FIFO lots &amp; posts GL once approved.</p>
           </div>
           <div className="button-row">
+            <button
+              type="button"
+              className={showChart ? 'button primary small-button' : 'button secondary small-button'}
+              onClick={() => setShowChart((v) => !v)}
+            >
+              {showChart ? '▾ Hide Monthly Performance' : '▸ Monthly Performance: Sales vs Purchases'}
+            </button>
             <button type="button" className="button secondary small-button" onClick={() => exportCsv(visibleVouchers.map((v) => ({
               Invoice: v.number, Customer: v.party, Date: v.date, DueDate: v.metadata?.due_date || '',
               Net: v.base, Tax: v.tax, Gross: v.gross, Status: v.status, Payment: v.payment_status,
@@ -3056,7 +3066,7 @@ export function PaymentsPanel(props: PanelProps) {
   const [showPayModal, setShowPayModal] = useState(false);
   const [showRecoModal, setShowRecoModal] = useState(false);
   const [printPay, setPrintPay] = useState<VoucherRow | null>(null);
-  const [payTab, setPayTab] = useState<'entries' | 'allocations' | 'reco'>('entries');
+  const [payTab, setPayTab] = useState<'entries' | 'allocations' | 'reco' | 'statement'>('entries');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [idemKey, setIdemKey] = useState(() => newIdemKey());
@@ -3170,28 +3180,36 @@ export function PaymentsPanel(props: PanelProps) {
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
       <div style={{ display: 'flex', gap: '10px', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between' }}>
-        <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
-          <button
-            type="button"
-            className={payTab === 'entries' ? 'button primary' : 'button secondary'}
-            onClick={() => setPayTab('entries')}
-          >
-            Payment Entries ({payVouchers.length})
-          </button>
-          <button
-            type="button"
-            className={payTab === 'allocations' ? 'button primary' : 'button secondary'}
-            onClick={() => setPayTab('allocations')}
-          >
-            Bill-by-Bill Allocation
-          </button>
-          <button
-            type="button"
-            className={payTab === 'reco' ? 'button primary' : 'button secondary'}
-            onClick={() => setPayTab('reco')}
-          >
-            Bank Reconciliation ({recos.length})
-          </button>
+        <div style={{ display: 'flex', gap: '10px', flexWrap: 'wrap' }}>
+          {([
+            ['entries', `Payment Entries (${payVouchers.length})`, '#0284c7', '#e0f2fe', '#0369a1'],
+            ['allocations', 'Bill-by-Bill Allocation', '#7c3aed', '#ede9fe', '#6d28d9'],
+            ['reco', `Bank Reconciliation (${recos.length})`, '#d97706', '#fef3c7', '#b45309'],
+            ['statement', 'Bank Statement (Monthly / Yearly)', '#059669', '#d1fae5', '#047857'],
+          ] as const).map(([key, label, activeBg, softBg, softText]) => {
+            const isActive = payTab === key;
+            return (
+              <button
+                key={key}
+                type="button"
+                onClick={() => setPayTab(key)}
+                style={{
+                  padding: '10px 16px',
+                  fontSize: '13.5px',
+                  fontWeight: 700,
+                  borderRadius: '10px',
+                  cursor: 'pointer',
+                  border: `2px solid ${activeBg}`,
+                  background: isActive ? activeBg : softBg,
+                  color: isActive ? '#ffffff' : softText,
+                  boxShadow: isActive ? '0 3px 8px rgba(15,23,42,0.16)' : 'none',
+                  transition: 'all 0.15s ease',
+                }}
+              >
+                {label}
+              </button>
+            );
+          })}
         </div>
         <div className="button-row">
           <button type="button" className="button secondary" onClick={() => { setError(''); setShowRecoModal(true); }}>
@@ -3377,6 +3395,10 @@ export function PaymentsPanel(props: PanelProps) {
           onRefresh={async () => { await Promise.all([refresh(), props.onRefresh()]); }}
           refreshKey={vouchers.length}
         />
+      )}
+
+      {payTab === 'statement' && (
+        <BankStatementPanel company={props.company} />
       )}
 
       {printPay && (

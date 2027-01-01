@@ -5,6 +5,10 @@
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")"
 
+# One updater at a time on this host: another stack's image prune breaks a pull in progress.
+exec 9<"$(command -v docker)"
+flock -w 900 9
+
 # Git trouble must not block image deploys, but still fail the unit so it shows up.
 sync_ok=1
 git pull --ff-only --quiet || sync_ok=0

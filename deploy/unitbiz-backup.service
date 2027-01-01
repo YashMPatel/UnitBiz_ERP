@@ -1,0 +1,14 @@
+# Install: see deploy/README.md. Edit User/paths if the clone isn't /opt/unitbiz.
+[Unit]
+Description=Dump the UnitBiz ERP Postgres database
+After=docker.service
+Requires=docker.service
+
+[Service]
+Type=oneshot
+User=debian
+Group=docker
+WorkingDirectory=/opt/unitbiz/deploy
+EnvironmentFile=-/opt/unitbiz/deploy/.env
+ExecStart=/opt/unitbiz/deploy/backup-db.sh
+NoNewPrivileges=true

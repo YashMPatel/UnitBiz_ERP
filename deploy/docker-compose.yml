@@ -1,5 +1,7 @@
-# UnitBiz ERP (Universal Core) — Production Stack (PostgreSQL + Django API + Nginx Web)
-# Configure secrets in deploy/.env (copy from deploy/.env.example).
+# UnitBiz ERP production stack: Postgres + Django API + nginx web.
+# Images are built and pushed by .github/workflows/build-push.yml; the server
+# only pulls (deploy/pull-update.sh on a systemd timer). Config: deploy/.env.
+# Only unitbiz-web joins the outside proxy's network; no host ports are published.
 
 name: unitbiz
 
@@ -8,42 +10,46 @@ services:
     image: postgres:16-alpine
     restart: unless-stopped
     environment:
-      POSTGRES_DB: ${POSTGRES_DB:-unitbiz_erp}
-      POSTGRES_USER: ${POSTGRES_USER:-unitbiz}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in deploy/.env}
+      POSTGRES_DB: unitbiz_erp
+      POSTGRES_USER: unitbiz
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set in deploy/.env}
     volumes:
       - unitbiz_pgdata:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-unitbiz} -d ${POSTGRES_DB:-unitbiz_erp}"]
+      test: ["CMD", "pg_isready", "-U", "unitbiz", "-d", "unitbiz_erp"]
       interval: 10s
       timeout: 5s
       retries: 5
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 512M
     logging: &logging
       driver: json-file
       options:
-        max-size: "10m"
-        max-file: "3"
+        max-size: "5m"
+        max-file: "2"
 
   unitbiz-api:
-    build:
-      context: ..
-      dockerfile: Dockerfile
+    image: ghcr.io/${UNITBIZ_GHCR_OWNER:?set in deploy/.env}/unitbiz-api:${UNITBIZ_IMAGE_TAG:-main}
     restart: unless-stopped
     depends_on:
       unitbiz-db:
         condition: service_healthy
+    # Runs `migrate` on start, then gunicorn on :8000.
     environment:
       DEBUG: "0"
-      DJANGO_SECRET_KEY: ${DJANGO_SECRET_KEY:?set DJANGO_SECRET_KEY in deploy/.env}
-      DJANGO_ALLOWED_HOSTS: ${DJANGO_ALLOWED_HOSTS:-localhost,127.0.0.1}
-      CORS_ALLOWED_ORIGINS: ${CORS_ALLOWED_ORIGINS:-http://localhost:8080}
+      DJANGO_SECRET_KEY: ${DJANGO_SECRET_KEY:?set in deploy/.env}
+      # 127.0.0.1 is for the healthcheck below.
+      DJANGO_ALLOWED_HOSTS: ${UNITBIZ_ADDRESS:?set in deploy/.env},127.0.0.1
+      CORS_ALLOWED_ORIGINS: https://${UNITBIZ_ADDRESS}
       DB_ENGINE: django.db.backends.postgresql
       DB_HOST: unitbiz-db
-      DB_PORT: "5432"
-      DB_NAME: ${POSTGRES_DB:-unitbiz_erp}
-      DB_USER: ${POSTGRES_USER:-unitbiz}
+      DB_NAME: unitbiz_erp
+      DB_USER: unitbiz
       DB_PASSWORD: ${POSTGRES_PASSWORD}
-      # Optional SMTP for Email OTP Password Reset & Forgot Username/Email reminders
+      # Optional SMTP for Email OTP password reset; disabled while EMAIL_HOST is empty.
       EMAIL_HOST: ${EMAIL_HOST:-}
       EMAIL_PORT: ${EMAIL_PORT:-587}
       EMAIL_USE_TLS: ${EMAIL_USE_TLS:-True}
@@ -51,32 +57,54 @@ services:
       EMAIL_HOST_USER: ${EMAIL_HOST_USER:-}
       EMAIL_HOST_PASSWORD: ${EMAIL_HOST_PASSWORD:-}
       DEFAULT_FROM_EMAIL: ${DEFAULT_FROM_EMAIL:-}
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m,mode=1777
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
     healthcheck:
-      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8000/api/health/"]
+      test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:8000/api/health/', timeout=3)"]
       interval: 30s
       timeout: 5s
       retries: 3
-      start_period: 30s
+      start_period: 60s
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 512M
     logging: *logging
 
   unitbiz-web:
-    build:
-      context: ..
-      dockerfile: frontend/Dockerfile
-      args:
-        VITE_API_BASE: /api
+    image: ghcr.io/${UNITBIZ_GHCR_OWNER}/unitbiz-web:${UNITBIZ_IMAGE_TAG:-main}
     restart: unless-stopped
-    depends_on:
-      unitbiz-api:
-        condition: service_healthy
-    ports:
-      - "${WEB_PORT:-8080}:8080"
+    read_only: true
+    tmpfs:
+      - /tmp:size=32m,mode=1777
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    networks: [default, edge]
     healthcheck:
       test: ["CMD", "wget", "--spider", "-q", "http://127.0.0.1:8080/"]
       interval: 30s
       timeout: 5s
       retries: 3
+    deploy:
+      resources:
+        limits:
+          cpus: "0.25"
+          memory: 64M
     logging: *logging
+
+networks:
+  # Existing Docker network of the reverse proxy that owns ports 80/443.
+  edge:
+    external: true
+    name: ${EDGE_NETWORK:?set in deploy/.env}
 
 volumes:
   unitbiz_pgdata:

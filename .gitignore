@@ -9,3 +9,4 @@ frontend/dist/
 .DS_Store
 clone_local_to_neon.bat
 clone_local_to_neon.ps1
+deploy/backups/

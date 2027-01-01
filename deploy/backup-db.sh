@@ -1,19 +1,18 @@
 #!/usr/bin/env bash
-# Daily gzipped PostgreSQL backup for UnitBiz ERP with 14-day retention.
+# Daily Postgres dump (custom format), run by unitbiz-backup.timer.
+# Keeps the newest $BACKUP_KEEP dumps. Restore steps: deploy/README.md.
 set -euo pipefail
+umask 077  # dumps hold business data: owner-only
+cd "$(dirname "${BASH_SOURCE[0]}")"
 
-BACKUP_DIR="${BACKUP_DIR:-/opt/unitbiz/backups}"
-RETENTION_DAYS="${RETENTION_DAYS:-14}"
-COMPOSE_FILE="${COMPOSE_FILE:-/opt/unitbiz/deploy/docker-compose.yml}"
-DB_USER="${POSTGRES_USER:-unitbiz}"
-DB_NAME="${POSTGRES_DB:-unitbiz_erp}"
+dest="${BACKUP_DIR:-./backups}"
+keep="${BACKUP_KEEP:-14}"
+mkdir -p "$dest"
+out="$dest/unitbiz_$(date -u +%Y%m%dT%H%M%SZ).dump"
 
-mkdir -p "$BACKUP_DIR"
-STAMP="$(date +%Y-%m-%d_%H%M%S)"
-OUT="$BACKUP_DIR/unitbiz_${STAMP}.sql.gz"
+# Write to a temp name first so a failed dump never looks like a good one.
+docker compose exec -T unitbiz-db pg_dump -U unitbiz -d unitbiz_erp -Fc > "$out.part"
+mv "$out.part" "$out"
 
-docker compose -f "$COMPOSE_FILE" exec -T unitbiz-db \
-  pg_dump -U "$DB_USER" -d "$DB_NAME" --clean --if-exists | gzip > "$OUT"
-
-find "$BACKUP_DIR" -name 'unitbiz_*.sql.gz' -type f -mtime +"$RETENTION_DAYS" -delete
-echo "Backup saved: $OUT"
+ls -1t "$dest"/unitbiz_*.dump | tail -n +"$((keep + 1))" | xargs -r rm -f
+echo "backup: $out (keeping $keep)"

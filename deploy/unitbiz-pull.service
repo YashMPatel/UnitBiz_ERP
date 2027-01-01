@@ -1,6 +1,6 @@
 # Install: see deploy/README.md. Edit User/paths if clone isn't /opt/unitbiz.
 [Unit]
-Description=Pull latest UnitBiz ERP from GitHub and rebuild changed containers
+Description=Pull latest UnitBiz ERP images and recreate changed containers
 After=docker.service
 Requires=docker.service
 

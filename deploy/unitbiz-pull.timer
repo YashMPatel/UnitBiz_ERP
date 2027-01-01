@@ -1,5 +1,5 @@
 [Unit]
-Description=Poll GitHub for UnitBiz ERP updates every 3 minutes
+Description=Poll for UnitBiz ERP updates every 3 minutes
 
 [Timer]
 OnBootSec=2min

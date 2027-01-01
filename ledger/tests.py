@@ -346,6 +346,8 @@ class DemoSignupApiTests(TestCase):
 
 class JwtAndCapitalRegisterApiTests(TestCase):
     def setUp(self):
+        from django.core.cache import cache
+        cache.clear()  # login throttle counters outlive each test
         user_model = get_user_model()
         self.admin = user_model.objects.create_user(username="register-admin", password="Strong-test-pass-2026!")
         self.company = Company.objects.create(

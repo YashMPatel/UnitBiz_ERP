@@ -11,6 +11,7 @@ import { InstallShareModal } from './InstallShareModal';
 import { UserGuideModal } from './UserGuideModal';
 import { ForgotPasswordModal } from './ForgotPasswordModal';
 import { OfflineQueueBadge } from './OfflineQueueBadge';
+import { AppVersionBanner } from './AppVersionBanner';
 import { request, requestBlob } from './api';
 import {
   CompanyFeaturesPanel, CompanyGovernancePanel, CompanyProfilePanel, DirectoryPanel, InventoryPanel, LedgerPanel,
@@ -456,7 +457,7 @@ export default function App() {
     <main className="hub-shell">
       <header className="topbar">
         <button className="topbar-back" onClick={() => setCompany(null)}><ArrowLeft size={15} /><span>Companies</span><kbd>Esc</kbd></button>
-        <div className="hub-title">GATEWAY OF UNITBIZ <span className="version-badge">v1.0.0</span></div>
+        <div className="hub-title">GATEWAY OF UNITBIZ <AppVersionBanner inline /></div>
         <label className="centre-select"><span>COST CENTRE</span><select value={costCentre} disabled={isStaff} onChange={(event) => setCostCentre(event.target.value)}>
           <option value="ALL">All Cost Centres (Consolidated)</option>
           {company.cost_centres.map((centre) => <option key={centre.id} value={centre.code}>{centre.name} ({centre.code})</option>)}
@@ -941,6 +942,7 @@ function CompanyGateway(props: {
       </div>
       {props.message && <div className="gateway-notice"><span>{props.message}</span><button onClick={() => props.onMessage('')}>×</button></div>}
       <div className="gateway-body">
+        <AppVersionBanner />
         <div className="gateway-toolbar">
           <span>Select Company (Press <strong>Enter</strong> to open default):</span>
           {canAdminCompanies && (

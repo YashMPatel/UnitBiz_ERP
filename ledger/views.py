@@ -1334,8 +1334,27 @@ def delete_voucher_view(request, voucher_id):
                     filtered = {k: v for k, v in raw_meta_in.items() if k in allowed_dispatch_keys}
                     merged_meta.update(filtered)
 
-                    # Replace picked lots / pieces only while DRAFT (before Tax Invoice is posted)
+                    # Replace picked lots / pieces only while DRAFT and BEFORE challan Inventory GL is posted
                     incoming_allocs = payload.get("lot_allocations")
+                    if voucher.status == Voucher.Status.DRAFT and isinstance(incoming_allocs, list) and len(incoming_allocs) > 0:
+                        if merged_meta.get("challan_gl_posted"):
+                            # Ignore identical unchanged allocations; reject attempts to alter already-posted stock/GL
+                            existing_map = {
+                                a.lot_id: a.quantity for a in VoucherLotAllocation.objects.filter(
+                                    voucher=voucher, direction=VoucherLotAllocation.Direction.OUT
+                                )
+                            }
+                            req_map = {}
+                            for row in incoming_allocs:
+                                if isinstance(row, dict) and row.get("lot_id"):
+                                    lid = int(row["lot_id"])
+                                    q = Decimal(str(row.get("quantity", "0"))).quantize(Decimal("0.001"))
+                                    req_map[lid] = req_map.get(lid, Decimal("0.000")) + q
+                            if req_map != existing_map:
+                                raise ValidationError(
+                                    "Inventory GL and stock are already posted on this Challan. Reject it to change lots/pieces, or update only LR / Vehicle / Parcels."
+                                )
+                            incoming_allocs = None
                     if voucher.status == Voucher.Status.DRAFT and isinstance(incoming_allocs, list) and len(incoming_allocs) > 0:
                         from decimal import Decimal as _Dec
                         from .models import LotPiece
@@ -5355,6 +5374,8 @@ def proforma_detail(request, company_id, proforma_id):
     if "status" in data and str(data["status"]).upper() == ProformaInvoice.Status.APPROVED:
         if not (_has_module_access(membership, "approvals") or membership.role in {Membership.Role.ADMIN, Membership.Role.OWNER, Membership.Role.MANAGER, Membership.Role.GM, Membership.Role.CEO, Membership.Role.CA, Membership.Role.ACCOUNTANT}):
             return _error(PermissionDenied("Only Admin, Manager, Accountant or CA can approve a Proforma Invoice."))
+    if "status" in data and data["status"] not in ProformaInvoice.Status.values:
+        return _error(ValidationError(f"Invalid Proforma status '{data['status']}'."))
     for field in ("payment_mode", "tax_type", "narration", "status"):
         if field in data:
             setattr(pi, field, data[field])

@@ -437,10 +437,11 @@ export function ProductionPanel(props: {
       return;
     }
     const isDraft = v.status === 'DRAFT';
+    const canEditLots = isDraft && !Boolean(v.metadata?.challan_gl_posted);
     let lotAllocPayload: { lot_id: number; quantity: string; direction: 'OUT' }[] | undefined;
     let selectedPiecesPayload: Record<string, number[]> | undefined;
     let cutPiecesPayload: Record<string, Record<string, string>> | undefined;
-    if (isDraft) {
+    if (canEditLots) {
       const entries = Object.entries(dispatchLotsDraft)
         .map(([lid, q]) => ({ lot_id: Number(lid), qty: Number(q || 0) }))
         .filter((e) => e.qty > 0);
@@ -496,7 +497,7 @@ export function ProductionPanel(props: {
     try {
       const bodyObj: Record<string, unknown> = {
         dispatch_only: true,
-        post_challan_gl: isDraft,
+        post_challan_gl: canEditLots,
         metadata: {
           doc_type: 'CHALLAN',
           transport_ref: lrText,
@@ -2796,7 +2797,7 @@ export function ProductionPanel(props: {
                           <td>
                             <strong>{li.item_name || li.name || 'Item'}</strong>
                             {(li.sku || itObj?.sku) && <span className="muted" style={{ fontSize: '11.5px', marginLeft: '6px' }}>({li.sku || itObj?.sku})</span>}
-                            {!isDraft || !canSubmitDispatch ? (
+                            {!isDraft || !canSubmitDispatch || Boolean(d.metadata?.challan_gl_posted) ? (
                               <>
                                 {lotRackReadonly && (
                                   <div style={{ fontSize: '11.5px', color: '#0369a1', fontWeight: 700, marginTop: '3px' }}>

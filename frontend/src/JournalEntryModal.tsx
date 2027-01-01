@@ -120,7 +120,7 @@ export function JournalEntryModal({ company, costCentre, accounts, onClose, onSa
     setError('');
     const endpoint = `/companies/${company.id}/vouchers/`;
     const payload = {
-      type: 'JRN',
+      voucher_type: 'JRN',
       date,
       cost_centre: selectedCc,
       narration: narration.trim(),

@@ -757,6 +757,13 @@ def reject_voucher(*, voucher_id, actor):
     voucher.status = Voucher.Status.REJECTED
     voucher.approved_by = actor
     voucher.save(update_fields=["status", "approved_by", "metadata"])
+    if voucher.voucher_type == Voucher.VoucherType.SALES:
+        from .models import ProformaInvoice
+        ProformaInvoice.objects.filter(
+            company=voucher.company,
+            converted_voucher=voucher,
+            status=ProformaInvoice.Status.SENT_TO_FACTORY,
+        ).update(status=ProformaInvoice.Status.APPROVED, converted_voucher=None)
     AuditLog.objects.create(
         company=voucher.company, actor=actor, action="VOUCHER_REJECTED",
         entity_type="Voucher", entity_id=str(voucher.pk),

@@ -111,7 +111,7 @@ const GUIDES: Record<GuideLang, GuideContent> = {
         },
       },
       {
-        heading: '6. Complete Worked Example (Step 1 → Step 10 — Exact Dr == Cr Math)',
+        heading: '6. Complete Worked Example (Step 1 → Step 9 — Exact Dr == Cr Math; Step 10 in Section 7)',
         intro: 'Every single debit and credit below balances cleanly to ₹0.00 variance. Follow Steps 1–9 in order to test the entire ERP:',
         table: {
           headers: ['Step', 'Action (Sample Values)', 'Voucher #', 'Exact Accounting Entry (Dr == Cr)'],

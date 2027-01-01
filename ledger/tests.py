@@ -1898,3 +1898,69 @@ class UniversalWorkflowUpgradeTests(TestCase):
         self.assertEqual(GLEntry.objects.filter(voucher=v).count(), 6)
         self.assertEqual(ledger_totals(self.company)["variance"], Decimal("0.00"))
         self.assertEqual(self.ProformaInvoice.objects.get(pk=pi_id).status, "CONVERTED")
+
+    def test_copilot_fixes_tax_returns_proforma_bypass_and_loan_restore(self):
+        from .models import CompanyLoan, LoanRepayment
+        # 1) Proforma create ignores client-supplied status="APPROVED" (always forces OPEN)
+        r_pi = self.client.post(f"/api/companies/{self.company.id}/proformas/", {
+            "party_id": self.party.id, "cost_centre_id": self.factory_cc.id, "date": "2026-04-10",
+            "status": "APPROVED",
+            "base_amount": "1000.00", "tax_amount": "180.00", "gross_amount": "1180.00",
+        }, format="json")
+        self.assertEqual(r_pi.status_code, 201, r_pi.content)
+        self.assertEqual(r_pi.json()["status"], "OPEN")
+
+        # 2) Tax Return subtracts posted Credit Note (Sales ₹5000+₹900 GST - CN ₹1000+₹180 GST = ₹4000+₹720)
+        sal = create_draft(
+            company=self.company, actor=self.admin, voucher_type="SAL", voucher_date=date(2026, 4, 12),
+            cost_centre=self.ho_cc, narration="Sale for GST return test", party=self.party,
+            gross_amount=Decimal("5900.00"), base_amount=Decimal("5000.00"), tax_amount=Decimal("900.00"),
+            lines=[
+                {"account_code": "1100", "debit": "5900.00", "credit": "0.00"},
+                {"account_code": "4000", "debit": "0.00", "credit": "5000.00"},
+                {"account_code": "2210", "debit": "0.00", "credit": "450.00"},
+                {"account_code": "2220", "debit": "0.00", "credit": "450.00"},
+            ],
+            metadata={"tax_type": "CGST_SGST", "tax_rate": "18", "line_items": [{"item_id": self.fg.id, "item_name": "Steel Box", "unit": "Nos", "quantity": "5.000", "line_total": "5000.00"}]},
+            lot_allocations=[{"lot_id": self.fg_lot.id, "quantity": "5.000", "direction": "OUT"}],
+        )
+        cn = create_draft(
+            company=self.company, actor=self.admin, voucher_type="RET", voucher_date=date(2026, 4, 13),
+            cost_centre=self.ho_cc, narration="Credit Note for return", party=self.party,
+            gross_amount=Decimal("1180.00"), base_amount=Decimal("1000.00"), tax_amount=Decimal("180.00"),
+            lines=[
+                {"account_code": "4000", "debit": "1000.00", "credit": "0.00"},
+                {"account_code": "2210", "debit": "90.00", "credit": "0.00"},
+                {"account_code": "2220", "debit": "90.00", "credit": "0.00"},
+                {"account_code": "1100", "debit": "0.00", "credit": "1180.00"},
+            ],
+            metadata={"return_kind": "CUSTOMER", "tax_type": "CGST_SGST", "tax_rate": "18", "line_items": [{"item_id": self.fg.id, "item_name": "Steel Box", "unit": "Nos", "quantity": "1.000", "line_total": "1000.00"}]},
+            lot_allocations=[{"lot_id": self.fg_lot.id, "quantity": "1.000", "direction": "IN"}],
+        )
+        self.assertEqual(self.client.post(f"/api/vouchers/{sal.id}/approve/", {}, format="json").status_code, 200)
+        self.assertEqual(self.client.post(f"/api/vouchers/{cn.id}/approve/", {}, format="json").status_code, 200)
+        tr = self.client.get(f"/api/companies/{self.company.id}/tax-returns/")
+        self.assertEqual(tr.status_code, 200, tr.content)
+        summary = tr.json()["summary"]
+        self.assertEqual(Decimal(summary["out_taxable"]), Decimal("4000.00"))
+        self.assertEqual(Decimal(summary["out_total_tax"]), Decimal("720.00"))
+        self.assertEqual(Decimal(summary["out_cgst"]), Decimal("360.00"))
+        self.assertEqual(Decimal(summary["out_sgst"]), Decimal("360.00"))
+
+        # 3) Company backup & restore succeeds cleanly when CompanyLoan + LoanRepayment exist
+        loan = CompanyLoan.objects.create(
+            company=self.company, loan_code="LN-001", lender_name="Test Bank",
+            principal_amount=Decimal("100000.00"), start_date=date(2026, 4, 1), created_by=self.admin,
+        )
+        LoanRepayment.objects.create(
+            company=self.company, loan=loan, payment_date=date(2026, 4, 15),
+            principal_paid=Decimal("10000.00"), interest_paid=Decimal("500.00"), created_by=self.admin,
+        )
+        bk = self.client.get(f"/api/companies/{self.company.id}/backup/")
+        self.assertEqual(bk.status_code, 200, bk.content)
+        from django.core.files.uploadedfile import SimpleUploadedFile
+        upload = SimpleUploadedFile("backup.json", bk.content, content_type="application/json")
+        res_restore = self.client.post(f"/api/companies/{self.company.id}/restore/", {"file": upload}, format="multipart")
+        self.assertEqual(res_restore.status_code, 200, res_restore.content)
+        self.assertEqual(CompanyLoan.objects.filter(company=self.company).count(), 1)
+        self.assertEqual(LoanRepayment.objects.filter(company=self.company).count(), 1)

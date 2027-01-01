@@ -3312,6 +3312,10 @@ def company_restore(request, company_id):
                 company = membership.company
                 AuditLog.objects.filter(company=company).delete()
                 PendingSignup.objects.filter(company=company).delete()
+                DocumentQueryFlag.objects.filter(company=company).delete()
+                PaymentAllocation.objects.filter(company=company).delete()
+                LoanRepayment.objects.filter(company=company).delete()
+                CompanyLoan.objects.filter(company=company).delete()
                 BankReconciliation.objects.filter(company=company).delete()
                 FixedAsset.objects.filter(company=company).delete()
                 CapitalContribution.objects.filter(partner__company=company).delete()
@@ -5340,7 +5344,7 @@ def proformas(request, company_id):
             base_amount=base_amount,
             tax_amount=tax_amount,
             gross_amount=gross_amount,
-            status=data.get("status") or ProformaInvoice.Status.OPEN,
+            status=ProformaInvoice.Status.OPEN,
             created_by=request.user,
         )
     return Response(_serialize_proforma(pi), status=201)
@@ -6871,7 +6875,7 @@ def tax_returns(request, company_id):
 
         qs = Voucher.objects.filter(
             company=membership.company,
-            voucher_type__in=[Voucher.VoucherType.SALES, Voucher.VoucherType.PURCHASE],
+            voucher_type__in=[Voucher.VoucherType.SALES, Voucher.VoucherType.PURCHASE, Voucher.VoucherType.RETURN],
             status=Voucher.Status.POSTED,
         ).select_related("party", "cost_centre").order_by("voucher_date", "id")
 
@@ -6909,38 +6913,52 @@ def tax_returns(request, company_id):
             cgst, sgst, igst, other = _split_voucher_tax(v)
             tax_id = (v.party.tax_id if v.party_id else "") or ""
             tax_rate = str(meta.get("tax_rate") or "0")
+            is_ret = v.voucher_type == Voucher.VoucherType.RETURN
+            ret_kind_str = str(meta.get("return_kind") or "").upper()
+            party_type_str = str(v.party.party_type or "").upper() if v.party_id else ""
+            narr_lower = str(v.narration or "").lower()
+            is_credit_note = is_ret and (
+                ret_kind_str in {"CUSTOMER", "CREDIT_NOTE", "SALES_RETURN", "SALES"}
+                or str(meta.get("stock_direction") or "").upper() == "IN"
+                or party_type_str == "CUSTOMER"
+                or "credit note" in narr_lower
+            )
+            is_debit_note = is_ret and not is_credit_note
+            sign = Decimal("-1") if is_ret else Decimal("1")
+            doc_kind = "CREDIT_NOTE" if is_credit_note else ("DEBIT_NOTE" if is_debit_note else ("SALES" if v.voucher_type == Voucher.VoucherType.SALES else "PURCHASE"))
             row = {
                 "id": v.id,
                 "number": v.number,
                 "date": v.voucher_date.isoformat(),
+                "doc_kind": doc_kind,
                 "party_name": v.party.name if v.party_id else "Walk-in / Cash",
                 "party_tax_id": tax_id.strip(),
                 "place_of_supply": (v.party.state if v.party_id and getattr(v.party, "state", "") else "") or (membership.company.state or ""),
                 "tax_rate": tax_rate,
-                "taxable_value": str(base),
-                "cgst": str(cgst),
-                "sgst": str(sgst),
-                "igst": str(igst),
-                "other_tax": str(other),
-                "total_tax": str(tax),
-                "gross_amount": str(gross),
+                "taxable_value": str(base * sign),
+                "cgst": str(cgst * sign),
+                "sgst": str(sgst * sign),
+                "igst": str(igst * sign),
+                "other_tax": str(other * sign),
+                "total_tax": str(tax * sign),
+                "gross_amount": str(gross * sign),
                 "cost_centre": v.cost_centre.code,
             }
-            if v.voucher_type == Voucher.VoucherType.SALES:
-                totals["out_taxable"] += base
-                totals["out_cgst"] += cgst
-                totals["out_sgst"] += sgst
-                totals["out_igst"] += igst
-                totals["out_other"] += other
-                totals["out_total_tax"] += tax
-                totals["out_gross"] += gross
+            if v.voucher_type == Voucher.VoucherType.SALES or is_credit_note:
+                totals["out_taxable"] += base * sign
+                totals["out_cgst"] += cgst * sign
+                totals["out_sgst"] += sgst * sign
+                totals["out_igst"] += igst * sign
+                totals["out_other"] += other * sign
+                totals["out_total_tax"] += tax * sign
+                totals["out_gross"] += gross * sign
                 if tax_id.strip():
-                    totals["b2b_gross"] += gross
+                    totals["b2b_gross"] += gross * sign
                     b2b_sales.append(row)
                 else:
-                    totals["b2c_gross"] += gross
+                    totals["b2c_gross"] += gross * sign
                     b2c_sales.append(row)
-                # HSN / SAC Table-12 aggregation from sales line_items
+                # HSN / SAC Table-12 aggregation from sales & credit-note line_items
                 rate_dec = Decimal(str(meta.get("tax_rate") or "0")) if str(meta.get("tax_rate") or "").replace(".", "", 1).isdigit() else Decimal("0")
                 lines = meta.get("line_items") if isinstance(meta.get("line_items"), list) else []
                 for ln in lines:
@@ -6949,12 +6967,19 @@ def tax_returns(request, company_id):
                     iid = int(ln.get("item_id") or 0)
                     hsn = (item_hsn_map.get(iid) or str(ln.get("hsn_code") or "")).strip() or "UNSPECIFIED"
                     unit = str(ln.get("unit") or "Nos").strip()
-                    qty = Decimal(str(ln.get("quantity") or "0"))
-                    lt_val = Decimal(str(ln.get("line_total") or "0")).quantize(Decimal("0.01"))
-                    l_tax = (lt_val * rate_dec / Decimal("100")).quantize(Decimal("0.01"))
-                    key = (hsn, unit, str(rate_dec))
+                    qty = Decimal(str(ln.get("quantity") or "0")) * sign
+                    lt_val = Decimal(str(ln.get("line_total") or "0")).quantize(Decimal("0.01")) * sign
+                    # Derive exact tax from voucher ratio when return tax_rate isn't stored in metadata
+                    if is_credit_note and rate_dec == 0 and base > 0 and tax > 0:
+                        l_tax = ((Decimal(str(ln.get("line_total") or "0")) * tax) / base).quantize(Decimal("0.01")) * sign
+                    else:
+                        l_tax = (lt_val * rate_dec / Decimal("100")).quantize(Decimal("0.01"))
+                    eff_rate = rate_dec if rate_dec > 0 else (
+                        ((tax * Decimal("100")) / base).quantize(Decimal("0.01")) if (base > 0 and tax > 0) else Decimal("0")
+                    )
+                    key = (hsn, unit, str(eff_rate))
                     rec = hsn_map.setdefault(key, {
-                        "hsn_code": hsn, "unit": unit, "tax_rate": str(rate_dec),
+                        "hsn_code": hsn, "unit": unit, "tax_rate": str(eff_rate),
                         "description": str(ln.get("item_name") or ""),
                         "quantity": Decimal("0.000"), "taxable_value": Decimal("0.00"),
                         "cgst": Decimal("0.00"), "sgst": Decimal("0.00"),
@@ -6978,13 +7003,13 @@ def tax_returns(request, company_id):
                     rec["tax_amount"] += l_tax
                     rec["total_value"] += (lt_val + l_tax)
             else:
-                totals["in_taxable"] += base
-                totals["in_cgst"] += cgst
-                totals["in_sgst"] += sgst
-                totals["in_igst"] += igst
-                totals["in_other"] += other
-                totals["in_total_tax"] += tax
-                totals["in_gross"] += gross
+                totals["in_taxable"] += base * sign
+                totals["in_cgst"] += cgst * sign
+                totals["in_sgst"] += sgst * sign
+                totals["in_igst"] += igst * sign
+                totals["in_other"] += other * sign
+                totals["in_total_tax"] += tax * sign
+                totals["in_gross"] += gross * sign
                 row["supplier_bill_no"] = str(meta.get("supplier_bill_no") or "")
                 itc_purchases.append(row)
 

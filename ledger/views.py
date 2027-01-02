@@ -1166,7 +1166,7 @@ def vouchers(request, company_id):
             result = Voucher.objects.filter(company=membership.company)
             factory_staff_only = _is_factory_staff_only(membership)
             if membership.role == Membership.Role.STAFF:
-                if factory_staff_only:
+                if factory_staff_only or _has_module_access(membership, "selling"):
                     result = result.filter(
                         Q(created_by=request.user, cost_centre=membership.default_cost_centre)
                         | Q(voucher_type="SAL", metadata__doc_type="CHALLAN")
@@ -4574,8 +4574,6 @@ def production_orders(request, company_id):
             orders = ProductionOrder.objects.filter(company=membership.company).select_related(
                 "bom", "bom__output_item", "cost_centre", "voucher"
             ).order_by("-posting_date", "-id")
-            if membership.role == Membership.Role.STAFF:
-                orders = orders.filter(created_by=request.user)
             order_ids = [o.id for o in orders]
             mat_rows = ProductionMaterial.objects.filter(order_id__in=order_ids).select_related("lot", "lot__item")
             mats_by_order = {}

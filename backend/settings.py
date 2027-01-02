@@ -130,7 +130,7 @@ REST_FRAMEWORK = {
 }
 
 # Optional SMTP configuration for Email OTP Password Reset & Login Reminders.
-# Set EMAIL_HOST, EMAIL_HOST_USER, EMAIL_HOST_PASSWORD in .env / Render / Docker.
+# Set EMAIL_HOST, EMAIL_HOST_USER, EMAIL_HOST_PASSWORD in .env.
 EMAIL_HOST = os.environ.get("EMAIL_HOST", "").strip()
 EMAIL_PORT = int(os.environ.get("EMAIL_PORT", "587") or 587)
 EMAIL_USE_TLS = os.environ.get("EMAIL_USE_TLS", "True").lower() in {"1", "true", "yes", "on"}

@@ -1734,15 +1734,50 @@ export function InventoryPanel(props: PanelProps & { module: 'stock' | 'stock_le
               </button>
             </div>
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '12px', flexWrap: 'wrap', marginBottom: '12px', flexShrink: 0 }}>
-              <label style={{ display: 'flex', alignItems: 'center', gap: '8px', margin: 0, flexDirection: 'row' }}>
-                <span style={{ fontWeight: 600, whiteSpace: 'nowrap' }}>Select Month:</span>
+              <div style={{ display: 'grid', gridTemplateColumns: 'max-content 34px 34px 175px', alignItems: 'center', gap: '6px' }}>
+                <span style={{ fontWeight: 600, whiteSpace: 'nowrap', fontSize: '13px', paddingRight: '4px' }}>Select Month:</span>
+                <button
+                  type="button"
+                  className="button secondary small-button"
+                  title="Previous Month"
+                  style={{ width: '34px', height: '34px', minHeight: '34px', padding: 0, display: 'grid', placeItems: 'center' }}
+                  onClick={() => {
+                    const [yy, mm] = (statementMonth || '2027-01').split('-').map(Number);
+                    const prev = new Date(yy, (mm || 1) - 2, 1);
+                    const nextVal = `${prev.getFullYear()}-${String(prev.getMonth() + 1).padStart(2, '0')}`;
+                    setStatementMonth(nextVal);
+                    void openMonthlyStatement(nextVal);
+                  }}
+                >
+                  ◀
+                </button>
+                <button
+                  type="button"
+                  className="button secondary small-button"
+                  title="Next Month"
+                  style={{ width: '34px', height: '34px', minHeight: '34px', padding: 0, display: 'grid', placeItems: 'center' }}
+                  onClick={() => {
+                    const [yy, mm] = (statementMonth || '2027-01').split('-').map(Number);
+                    const next = new Date(yy, mm || 1, 1);
+                    const nextVal = `${next.getFullYear()}-${String(next.getMonth() + 1).padStart(2, '0')}`;
+                    setStatementMonth(nextVal);
+                    void openMonthlyStatement(nextVal);
+                  }}
+                >
+                  ▶
+                </button>
                 <input
                   type="month"
                   value={statementMonth}
-                  onChange={(e) => { setStatementMonth(e.target.value); void openMonthlyStatement(e.target.value); }}
-                  style={{ width: 'auto' }}
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    if (!val) return;
+                    setStatementMonth(val);
+                    void openMonthlyStatement(val);
+                  }}
+                  style={{ height: '34px', minHeight: '34px', margin: 0 }}
                 />
-              </label>
+              </div>
               <div className="button-row" style={{ margin: 0 }}>
                 <button type="button" className="button primary small-button" onClick={() => void saveMonthlyCounts()} disabled={statementLoading || statementSaving}>
                   {statementSaving ? 'Saving…' : 'Save Physical Counts (DB)'}

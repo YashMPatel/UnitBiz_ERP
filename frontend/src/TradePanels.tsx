@@ -16,6 +16,8 @@ import {
 import { SalesPurchaseChart } from './SalesPurchaseChart';
 import { PaymentAllocationPanel } from './PaymentAllocationPanel';
 import { BankStatementPanel } from './BankStatementPanel';
+import { printGrnGateSlip } from './InwardGrnModal';
+import type { GrnRecord } from './InwardGrnModal';
 import type { CompanyDetails, InventoryLotRecord, LotPieceRecord, PartyPrintPrefs } from './types';
 
 const newIdemKey = () => (typeof crypto !== 'undefined' && crypto.randomUUID
@@ -1740,6 +1742,8 @@ export function BuyingPanel(props: PanelProps) {
   const [suppliers, setSuppliers] = useState<Party[]>([]);
   const [items, setItems] = useState<Item[]>([]);
   const [lots, setLots] = useState<Lot[]>([]);
+  const [grns, setGrns] = useState<GrnRecord[]>([]);
+  const [sourceGrn, setSourceGrn] = useState<GrnRecord | null>(null);
   const [bills, setBills] = useState<VoucherRow[]>([]);
   const [search, setSearch] = useState('');
   const [showModal, setShowModal] = useState(false);
@@ -1780,16 +1784,18 @@ export function BuyingPanel(props: PanelProps) {
   const [lines, setLines] = useState<BuyLineDraft[]>([makeBlankLine(today(), [], [])]);
 
   const refresh = async () => {
-    const [partyRows, itemRows, lotRows, vRows] = await Promise.all([
+    const [partyRows, itemRows, lotRows, vRows, grnRows] = await Promise.all([
       request<Party[]>(`/companies/${props.company.id}/parties/?type=SUPPLIER`),
       request<Item[]>(`/companies/${props.company.id}/items/`),
       request<Lot[]>(`/companies/${props.company.id}/lots/`),
       request<VoucherRow[]>(`/companies/${props.company.id}/vouchers/`),
+      request<GrnRecord[]>(`/companies/${props.company.id}/grns/?status=PENDING_BILL`).catch(() => [] as GrnRecord[]),
     ]);
     setSuppliers(partyRows);
     setItems(itemRows);
     setLots(lotRows);
     setBills(vRows.filter((v) => v.type === 'PUR'));
+    setGrns(grnRows || []);
   };
 
   useEffect(() => {
@@ -1984,6 +1990,7 @@ export function BuyingPanel(props: PanelProps) {
             tax_lines: taxLines,
             cost_centre: props.staffLocked ? props.company.default_cost_centre : form.cost_centre,
             narration: form.narration.trim(),
+            ...(sourceGrn ? { source_grn_id: sourceGrn.id } : {}),
             items: computedBuyLines.map((l) => ({
               item_id: Number(l.item_id),
               lot_number: l.lot_number.trim(),
@@ -2007,7 +2014,7 @@ export function BuyingPanel(props: PanelProps) {
         });
       }
       setIdemKey(newIdemKey());
-      setShowModal(false); setEditingId(null);
+      setShowModal(false); setEditingId(null); setSourceGrn(null);
       setLines([makeBlankLine(form.received_date, lots, [])]);
       await refresh();
       await props.onRefresh();
@@ -2038,6 +2045,134 @@ export function BuyingPanel(props: PanelProps) {
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
+      {grns.length > 0 && (
+        <section className="panel" style={{ borderLeft: '4px solid #0369a1', background: '#f0f9ff' }}>
+          <div className="panel-heading" style={{ marginBottom: '10px' }}>
+            <div>
+              <h3 style={{ color: '#0369a1', margin: 0 }}>Pending Factory GRNs ({grns.length}) — Awaiting Rate &amp; Purchase Bill</h3>
+              <p style={{ margin: '2px 0 0' }}>Material already arrived at Factory Gate (0 GL impact). Click <strong>Convert → Purchase Bill</strong> to reuse exact printed Lot # &amp; stickers — just enter Rate &amp; GST%.</p>
+            </div>
+          </div>
+          <div className="table-scroll">
+            <table>
+              <thead>
+                <tr>
+                  <th>GRN #</th>
+                  <th>Date</th>
+                  <th>Supplier</th>
+                  <th>Challan #</th>
+                  <th>Vehicle / LR</th>
+                  <th>Items &amp; Lots</th>
+                  <th>Centre</th>
+                  <th>Actions</th>
+                </tr>
+              </thead>
+              <tbody>
+                {grns.map((g) => (
+                  <tr key={g.id} style={{ background: '#fff' }}>
+                    <td className="mono" style={{ fontWeight: 700, color: '#0369a1' }}>{g.number}</td>
+                    <td>{g.date}</td>
+                    <td><strong>{g.supplier_name}</strong></td>
+                    <td className="mono">{g.challan_no || '—'}</td>
+                    <td className="mono">{g.vehicle_lr_no || '—'}</td>
+                    <td>
+                      {(g.line_items || []).map((ln, idx) => (
+                        <div key={idx} style={{ fontSize: '12px' }}>
+                          <strong>{ln.item_name}</strong>: {Number(ln.quantity)} {ln.unit} · <span className="mono">{ln.lot_number}</span>
+                          {ln.pieces_created > 0 ? ` (${ln.pieces_created} stickers)` : ''}
+                        </div>
+                      ))}
+                    </td>
+                    <td>{g.cost_centre}</td>
+                    <td>
+                      <div className="button-row">
+                        <button
+                          type="button"
+                          className="button primary small-button"
+                          style={{ background: '#0369a1', borderColor: '#0369a1' }}
+                          onClick={() => {
+                            const matchedSup = g.supplier_id
+                              ? suppliers.find((s) => s.id === g.supplier_id)
+                              : suppliers.find((s) => s.name.trim().toLowerCase() === g.supplier_name.trim().toLowerCase());
+                            const detected = inferGstSplitFromParty(props.company, matchedSup);
+                            setError('');
+                            setEditingId(null);
+                            setDualDraft({});
+                            setSourceGrn(g);
+                            setForm({
+                              ...form,
+                              supplier_id: matchedSup ? String(matchedSup.id) : '',
+                              supplier_bill_no: g.challan_no || '',
+                              vehicle_lr_no: g.vehicle_lr_no || '',
+                              received_date: g.date || today(),
+                              due_date: addDays(g.date || today(), 30),
+                              cost_centre: props.staffLocked ? (props.company.default_cost_centre || 'FACTORY') : (g.cost_centre || defaultCC),
+                              tax_type: detected.taxType,
+                              narration: `Against ${g.number}${g.challan_no ? ` · Challan ${g.challan_no}` : ''}${g.remarks ? ` · ${g.remarks}` : ''}`,
+                            });
+                            setLines((g.line_items || []).map((ln) => {
+                              const itemObj = items.find((it) => it.id === ln.item_id);
+                              return {
+                                ...makeBlankLine(g.date || today(), lots, []),
+                                item_id: String(ln.item_id),
+                                itemObj,
+                                billed_unit: ln.unit || itemObj?.unit || '',
+                                lot_number: ln.lot_number,
+                                lot_manual: true,
+                                quantity: String(Number(ln.quantity || 0)),
+                                unit_cost: Number(itemObj?.purchase_rate || 0) > 0 ? String(itemObj?.purchase_rate) : '0',
+                                discount_percentage: '0',
+                                is_foc: false,
+                                batch_specs: `GRN ${g.number}${g.challan_no ? ` · Challan ${g.challan_no}` : ''}`,
+                                work_type: 'TD',
+                                lot_category: 'RM',
+                                qc_status: ln.qc_status || 'OK',
+                                pack_type: ln.pack_type || '',
+                                qty_per_pack: Number(ln.qty_per_pack || 0) > 0 ? String(ln.qty_per_pack) : '',
+                                pack_count: Number(ln.pack_count || 0) > 0 ? String(ln.pack_count) : '',
+                                loose_qty: Number(ln.loose_qty || 0) > 0 ? String(ln.loose_qty) : '',
+                                rack_location: ln.rack_location || '',
+                              };
+                            }));
+                            setShowModal(true);
+                          }}
+                        >
+                          Convert → Purchase Bill
+                        </button>
+                        <button type="button" className="button secondary small-button" onClick={() => printGrnGateSlip(props.company, g)}>
+                          <Printer size={12} /> Print Slip
+                        </button>
+                        <button
+                          type="button"
+                          className="button danger small-button"
+                          disabled={busy}
+                          onClick={async () => {
+                            if (!window.confirm(`Delete pending GRN ${g.number}? Unused placeholder lot(s) will also be removed.`)) return;
+                            setBusy(true);
+                            setError('');
+                            try {
+                              await request(`/companies/${props.company.id}/grns/${g.id}/`, { method: 'DELETE' });
+                              props.onMessage(`Deleted pending GRN ${g.number}.`);
+                              await refresh();
+                              await props.onRefresh();
+                            } catch (err) {
+                              setError(err instanceof Error ? err.message : 'Unable to delete GRN.');
+                            } finally {
+                              setBusy(false);
+                            }
+                          }}
+                        >
+                          Delete
+                        </button>
+                      </div>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </section>
+      )}
       <section className="panel">
         <div className="panel-heading">
           <div>
@@ -2066,7 +2201,7 @@ export function BuyingPanel(props: PanelProps) {
               className="button primary"
               onClick={() => {
                 setError('');
-                setEditingId(null); setDualDraft({});
+                setEditingId(null); setSourceGrn(null); setDualDraft({});
                 setLines([makeBlankLine(form.received_date, lots, [])]);
                 setShowModal(true);
               }}
@@ -2191,10 +2326,16 @@ export function BuyingPanel(props: PanelProps) {
           <section style={{ background: '#fff', width: '100%', maxWidth: '1360px', margin: '0 auto', padding: '12px 20px', borderRadius: 10, boxShadow: '0 4px 16px rgba(15,23,42,0.06)', border: '1px solid #e2e8f0', boxSizing: 'border-box' }}>
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '8px' }}>
               <div>
-                <h3 style={{ margin: 0, fontSize: '19px' }}>Record Purchase Bill</h3>
-                <span className="muted" style={{ fontSize: '12px' }}>Saves as TMP-PUR draft · Auto GSTIN split, HSN, locked Item Unit &amp; default Lot #</span>
+                <h3 style={{ margin: 0, fontSize: '19px' }}>
+                  {sourceGrn ? `Convert ${sourceGrn.number} → Purchase Bill` : 'Record Purchase Bill'}
+                </h3>
+                <span className="muted" style={{ fontSize: '12px' }}>
+                  {sourceGrn
+                    ? `Reusing ${sourceGrn.number} placeholder lot(s) & printed stickers · Just enter Supplier Inv #, Rate & GST%`
+                    : 'Saves as TMP-PUR draft · Auto GSTIN split, HSN, locked Item Unit & default Lot #'}
+                </span>
               </div>
-              <button type="button" className="icon-button" onClick={() => setShowModal(false)}><X size={16} /></button>
+              <button type="button" className="icon-button" onClick={() => { setShowModal(false); setSourceGrn(null); }}><X size={16} /></button>
             </div>
             {error && <div className="error-box" style={{ marginBottom: '10px' }}>{error}</div>}
             <form onSubmit={(e) => void submitBill(e)} style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>

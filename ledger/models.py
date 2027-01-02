@@ -139,7 +139,7 @@ class Membership(models.Model):
     @property
     def can_approve(self):
         return self.role in {
-            self.Role.ADMIN, self.Role.ACCOUNTANT, self.Role.CA,
+            self.Role.ADMIN, self.Role.OWNER, self.Role.ACCOUNTANT, self.Role.CA,
             self.Role.MANAGER, self.Role.GM, self.Role.CEO,
         }
 
@@ -993,3 +993,39 @@ class EmailOTP(models.Model):
 
     def __str__(self):
         return f"OTP({self.purpose}) for {self.user_id} expires {self.expires_at}"
+
+
+class GoodsReceiptNote(models.Model):
+    """Factory gate Challan-wise Inward (GRN) with zero rates/GST & zero GL impact until billed in Buying."""
+    class Status(models.TextChoices):
+        PENDING_BILL = "PENDING_BILL", "Pending Purchase Bill (Awaiting Rate)"
+        BILLED = "BILLED", "Converted to Purchase Bill"
+        CANCELLED = "CANCELLED", "Cancelled"
+
+    company = models.ForeignKey(Company, on_delete=models.PROTECT, related_name="goods_receipt_notes")
+    number = models.CharField(max_length=32)
+    date = models.DateField()
+    supplier = models.ForeignKey(Party, on_delete=models.SET_NULL, null=True, blank=True, related_name="goods_receipt_notes")
+    supplier_name = models.CharField(max_length=180)
+    challan_no = models.CharField(max_length=80, blank=True, default="")
+    vehicle_lr_no = models.CharField(max_length=120, blank=True, default="")
+    cost_centre = models.ForeignKey(CostCentre, on_delete=models.PROTECT, related_name="goods_receipt_notes")
+    qc_status = models.CharField(max_length=16, default="OK")
+    line_items = models.JSONField(default=list, blank=True)
+    remarks = models.CharField(max_length=500, blank=True, default="")
+    status = models.CharField(max_length=16, choices=Status.choices, default=Status.PENDING_BILL)
+    converted_voucher = models.ForeignKey(
+        Voucher, on_delete=models.SET_NULL, null=True, blank=True, related_name="source_grns"
+    )
+    created_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name="created_grns")
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=["company", "number"], name="unique_company_grn_number"),
+        ]
+        ordering = ["-date", "-id"]
+
+    def __str__(self):
+        return f"{self.number} — {self.supplier_name} ({self.challan_no})"

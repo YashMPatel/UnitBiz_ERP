@@ -7,8 +7,9 @@ import { request } from './api';
 import { BarcodeLookupModal } from './BarcodeLookupModal';
 import { JobWorkMaterialPanel } from './JobWorkMaterialPanel';
 import { buildDispatchAlertMsg, buildMailtoUrl, buildWhatsAppUrl } from './commTemplates';
+import { InwardGrnModal } from './InwardGrnModal';
 import { StickerPrinterModal } from './StickerPrinterModal';
-import type { CompanyDetails, InventoryLotRecord, LotPieceRecord, StockItemRecord } from './types';
+import type { CompanyDetails, InventoryLotRecord, LotPieceRecord, PartyRecord, StockItemRecord } from './types';
 
 type LotRecord = InventoryLotRecord;
 
@@ -120,6 +121,8 @@ export function ProductionPanel(props: {
   const [subTab, setSubTab] = useState<'orders' | 'boms' | 'requests' | 'jobwork' | 'dispatch'>('boms');
   const [items, setItems] = useState<StockItemRecord[]>([]);
   const [lots, setLots] = useState<LotRecord[]>([]);
+  const [suppliers, setSuppliers] = useState<PartyRecord[]>([]);
+  const [showInwardGrn, setShowInwardGrn] = useState(false);
   const [boms, setBoms] = useState<BomRecord[]>([]);
   const [orders, setOrders] = useState<ProductionOrderRecord[]>([]);
   const [loading, setLoading] = useState(false);
@@ -216,6 +219,7 @@ export function ProductionPanel(props: {
       setLots(lotRows);
       setBoms(bomRows);
       setOrders(orderRows);
+      setSuppliers((partyRows || []).filter((pt: any) => String(pt.party_type || '').toUpperCase() === 'SUPPLIER'));
       setDispatches(
         (vRows || [])
           .filter((v: any) => {
@@ -1419,6 +1423,15 @@ export function ProductionPanel(props: {
           </p>
         </div>
         <div style={{ display: 'flex', gap: '10px', flexWrap: 'wrap' }}>
+          <button
+            type="button"
+            onClick={() => setShowInwardGrn(true)}
+            className="button primary"
+            style={{ background: '#0369a1', borderColor: '#0369a1' }}
+            title="Receive material against supplier challan (no rates / zero GL impact)"
+          >
+            <Plus size={15} /> Inward / GRN (No Rates)
+          </button>
           <button
             type="button"
             onClick={() => setShowBarcodeModal(true)}
@@ -3124,6 +3137,19 @@ export function ProductionPanel(props: {
         );
       })()}
 
+      {showInwardGrn && (
+        <InwardGrnModal
+          company={props.company}
+          items={items}
+          suppliers={suppliers}
+          defaultCostCentre={props.staffLocked ? (props.company.default_cost_centre || 'FACTORY') : 'FACTORY'}
+          onClose={() => setShowInwardGrn(false)}
+          onCreated={async (grn) => {
+            props.onMessage(`Inward ${grn.number} saved (0 GL impact · Pending Bill in Buying)!`);
+            await Promise.all([fetchData(), props.onRefresh()]);
+          }}
+        />
+      )}
       {stickerLot && (
         <StickerPrinterModal
           company={props.company}

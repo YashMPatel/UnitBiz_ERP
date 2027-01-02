@@ -57,7 +57,7 @@ const groups: { title: string; modules: [ModuleKey, string, string, LucideIcon, 
   { title: '4. Reports & Governance', modules: [
     ['reports', 'P&L, Balance Sheet & Trial Balance', 'Financial statements from posted ledger entries.', FileText, '#2563eb'],
     ['tax', 'GST / HST Tax Returns & Register', 'Tax register and return preparation.', ReceiptText, '#d97706'],
-    ['users', 'Users Management & RBAC (17 Permissions)', 'User roles, cost-centre lock and module permissions.', Users, '#dc2626'],
+    ['users', 'Users Management & RBAC (18 Permissions)', 'User roles, cost-centre lock and module permissions.', Users, '#dc2626'],
     ['settings', 'Company Settings, Capital, Assets & Audit Trail', 'Company setup, bank QR, partner capital, fixed assets & audit history.', Settings, '#0f172a'],
   ] },
 ];

@@ -67,6 +67,10 @@ class UnifiedLedgerTests(TestCase):
         with self.assertRaises(PermissionDenied):
             post_voucher(voucher_id=voucher.id, actor=self.staff)
         self.assertEqual(GLEntry.objects.count(), 0)
+        owner = get_user_model().objects.create_user(username="co-owner", password="test-pass")
+        Membership.objects.create(user=owner, company=self.company, role=Membership.Role.OWNER, active=True)
+        posted = post_voucher(voucher_id=voucher.id, actor=owner)
+        self.assertEqual(posted.status, Voucher.Status.POSTED)
 
     def test_accountant_approval_limit_is_enforced(self):
         accountant = get_user_model().objects.create_user(username="limited-ca", password="test-pass")
@@ -1966,3 +1970,106 @@ class UniversalWorkflowUpgradeTests(TestCase):
         self.assertEqual(res_restore.status_code, 200, res_restore.content)
         self.assertEqual(CompanyLoan.objects.filter(company=self.company).count(), 1)
         self.assertEqual(LoanRepayment.objects.filter(company=self.company).count(), 1)
+
+    def test_factory_inward_grn_to_purchase_bill_flow(self):
+        from .models import GLEntry, GoodsReceiptNote
+        Account.objects.get_or_create(company=self.company, code="2100", defaults={"name": "Accounts Payable", "account_type": "LIABILITY"})
+        Account.objects.get_or_create(company=self.company, code="1310", defaults={"name": "Input CGST", "account_type": "ASSET"})
+        Account.objects.get_or_create(company=self.company, code="1320", defaults={"name": "Input SGST", "account_type": "ASSET"})
+        supplier = Party.objects.create(
+            company=self.company, party_type=Party.PartyType.SUPPLIER,
+            name="Gujarat Steel Corp", tax_id="24ABCDE1234F1Z5",
+        )
+        # 1) Factory records Challan-wise Inward GRN with NO rates & auto-generated /1../4 stickers
+        r_grn = self.client.post(f"/api/companies/{self.company.id}/grns/", {
+            "date": "2026-04-20",
+            "supplier_id": supplier.id,
+            "supplier_name": supplier.name,
+            "challan_no": "DC-2026-099",
+            "vehicle_lr_no": "GJ-01-XX-4321",
+            "cost_centre": "FACTORY",
+            "remarks": "Weighbridge slip attached",
+            "line_items": [{
+                "item_id": self.rm.id,
+                "pack_type": "Roll",
+                "qty_per_pack": "25",
+                "pack_count": 4,
+                "loose_qty": "0",
+                "quantity": "100",
+                "rack_location": "RACK-A1",
+                "qc_status": "OK",
+                "generate_pieces": True,
+            }],
+        }, format="json")
+        self.assertEqual(r_grn.status_code, 201, r_grn.content)
+        grn_data = r_grn.json()
+        self.assertEqual(grn_data["status"], "PENDING_BILL")
+        self.assertEqual(len(grn_data["line_items"]), 1)
+        lot_id = grn_data["line_items"][0]["lot_id"]
+        lot_number = grn_data["line_items"][0]["lot_number"]
+        self.assertEqual(grn_data["line_items"][0]["pieces_created"], 4)
+
+        # Placeholder lot starts at 0 qty / 0 cost & 0 GL entries
+        lot = InventoryLot.objects.get(pk=lot_id)
+        self.assertEqual(lot.available_quantity, Decimal("0.000"))
+        self.assertEqual(lot.unit_cost, Decimal("0.0000"))
+        self.assertEqual(self.LotPiece.objects.filter(lot=lot).count(), 4)
+        gl_count_before = GLEntry.objects.filter(company=self.company).count()
+        lot_count_before = InventoryLot.objects.filter(company=self.company).count()
+
+        # 2) Accounts converts GRN -> Purchase Bill reusing the EXACT placeholder lot & stickers
+        r_bill = self.client.post(f"/api/companies/{self.company.id}/lots/", {
+            "voucher_type": "PUR",
+            "party_id": supplier.id,
+            "received_date": "2026-04-20",
+            "due_date": "2026-05-20",
+            "supplier_bill_no": "INV-GSC-555",
+            "cost_centre": "FACTORY",
+            "tax_rate": "18",
+            "tax_type": "CGST_SGST",
+            "tax_amount": "1800.00",
+            "tax_lines": [
+                {"account_code": "1310", "amount": "900.00"},
+                {"account_code": "1320", "amount": "900.00"},
+            ],
+            "source_grn_id": grn_data["id"],
+            "items": [{
+                "item_id": self.rm.id,
+                "lot_number": lot_number,
+                "quantity": "100.000",
+                "unit_cost": "100.0000",
+                "rack_location": "RACK-A1",
+                "qc_status": "OK",
+            }],
+        }, format="json")
+        self.assertEqual(r_bill.status_code, 201, r_bill.content)
+        self.assertEqual(InventoryLot.objects.filter(company=self.company).count(), lot_count_before)
+        self.assertEqual(r_bill.json()["lot_ids"], [lot_id])
+        self.assertEqual(GLEntry.objects.filter(company=self.company).count(), gl_count_before)
+
+        # 3) Approving the Purchase Bill posts stock, unit_cost, GL & marks GRN BILLED
+        v_id = r_bill.json()["voucher_id"]
+        r_app = self.client.post(f"/api/vouchers/{v_id}/approve/", {}, format="json")
+        self.assertEqual(r_app.status_code, 200, r_app.content)
+        lot.refresh_from_db()
+        self.assertEqual(lot.available_quantity, Decimal("100.000"))
+        self.assertEqual(lot.unit_cost, Decimal("100.0000"))
+        self.assertEqual(lot.bill_ref, "INV-GSC-555")
+        self.assertEqual(self.LotPiece.objects.filter(lot=lot).count(), 4)
+        grn_obj = GoodsReceiptNote.objects.get(pk=grn_data["id"])
+        self.assertEqual(grn_obj.status, GoodsReceiptNote.Status.BILLED)
+        self.assertEqual(grn_obj.converted_voucher_id, v_id)
+        self.assertEqual(ledger_totals(self.company)["variance"], Decimal("0.00"))
+
+        # 4) Deleting a billed GRN is blocked; deleting a pending GRN removes its unused placeholder lot
+        r_del_billed = self.client.delete(f"/api/companies/{self.company.id}/grns/{grn_data['id']}/")
+        self.assertEqual(r_del_billed.status_code, 400)
+        r_grn2 = self.client.post(f"/api/companies/{self.company.id}/grns/", {
+            "date": "2026-04-21", "supplier_name": supplier.name, "cost_centre": "FACTORY",
+            "line_items": [{"item_id": self.rm.id, "quantity": "10", "generate_pieces": False}],
+        }, format="json")
+        self.assertEqual(r_grn2.status_code, 201, r_grn2.content)
+        lot2_id = r_grn2.json()["line_items"][0]["lot_id"]
+        r_del_pending = self.client.delete(f"/api/companies/{self.company.id}/grns/{r_grn2.json()['id']}/")
+        self.assertEqual(r_del_pending.status_code, 200)
+        self.assertFalse(InventoryLot.objects.filter(pk=lot2_id).exists())

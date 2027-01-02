@@ -33,7 +33,7 @@ from rest_framework_simplejwt.tokens import RefreshToken
 from .models import (
     Account, AuditLog, BankReconciliation, BillOfMaterials, BOMLine, CapitalContribution,
     Company, CompanyLoan, CompanyPartner, CostCentre, CrmActivity, CrmLead, DocumentQueryFlag,
-    EmailOTP, FinancialYear, FixedAsset, GLEntry, InventoryItem, InventoryLot, JobWorkMaterialEntry,
+    EmailOTP, FinancialYear, FixedAsset, GLEntry, GoodsReceiptNote, InventoryItem, InventoryLot, JobWorkMaterialEntry,
     LoanRepayment, LotPiece, Membership, MonthlyStockCount, Party, PaymentAllocation, PayrollLine, PayrollRun,
     PendingSignup, ProductionMaterial, ProductionOrder, StockMovement, Voucher,
     ProformaInvoice, VoucherLine, VoucherLotAllocation, default_company_features, default_party_print_prefs,
@@ -1956,8 +1956,8 @@ def financial_years(request, company_id):
                 "end_date": year.end_date.isoformat(), "is_locked": year.is_locked,
                 "locked_at": year.locked_at.isoformat() if year.locked_at else None,
             } for year in FinancialYear.objects.filter(company=membership.company).order_by("start_date")], safe=False)
-        if membership.role not in {Membership.Role.ADMIN, Membership.Role.CA}:
-            return _error(PermissionDenied("Only Admin or CA can lock financial years."))
+        if membership.role not in {Membership.Role.ADMIN, Membership.Role.OWNER, Membership.Role.CA}:
+            return _error(PermissionDenied("Only Admin, Owner or CA can lock financial years."))
         payload = _json(request)
         start, end = date.fromisoformat(payload["start_date"]), date.fromisoformat(payload["end_date"])
         if end < start:
@@ -2474,7 +2474,7 @@ def capital_register(request, company_id):
         payload = _json(request)
         idempotency_ref = payload.get("reference") or request.headers.get("Idempotency-Key") or None
         action = payload.get("action")
-        auto_post = membership.role == Membership.Role.ADMIN
+        auto_post = membership.role in {Membership.Role.ADMIN, Membership.Role.OWNER}
         raw_amount_val = payload.get("amount", payload.get("purchase_value", "0"))
         amount = Decimal(str(raw_amount_val if raw_amount_val not in (None, "") else "0")).quantize(Decimal("0.01"))
         if action != "fixed_asset" and (not amount.is_finite() or amount <= 0):
@@ -2831,6 +2831,15 @@ def inventory_lots(request, company_id):
                 total_qty = Decimal("0.000")
                 line_meta = []
                 seen_lot_nums = set()
+                source_grn_id = payload.get("source_grn_id") or None
+                grn_obj = None
+                grn_lot_ids = set()
+                if source_grn_id:
+                    grn_obj = GoodsReceiptNote.objects.filter(
+                        company=membership.company, pk=int(source_grn_id), status=GoodsReceiptNote.Status.PENDING_BILL
+                    ).first()
+                    if grn_obj:
+                        grn_lot_ids = {int(ln["lot_id"]) for ln in (grn_obj.line_items or []) if ln.get("lot_id")}
                 for row in line_rows:
                     item = InventoryItem.objects.get(company=membership.company, pk=row["item_id"])
                     lot_number = str(row["lot_number"]).strip()
@@ -2845,7 +2854,11 @@ def inventory_lots(request, company_id):
                         or not unit_cost.is_finite() or unit_cost < 0 or (not is_foc and unit_cost <= 0)
                     ):
                         raise ValidationError("Each row needs a unique lot number and positive quantity and unit cost.")
-                    if InventoryLot.objects.filter(company=membership.company, lot_number=lot_number).exists():
+                    existing_lot = InventoryLot.objects.filter(company=membership.company, lot_number=lot_number).first()
+                    reuse_grn_lot = bool(
+                        existing_lot and existing_lot.id in grn_lot_ids and existing_lot.available_quantity == Decimal("0.000")
+                    )
+                    if existing_lot and not reuse_grn_lot:
                         raise ValidationError(f"Lot number {lot_number} already exists; receive a distinct lot.")
                     seen_lot_nums.add(lot_number)
                     if is_foc:
@@ -2860,13 +2873,20 @@ def inventory_lots(request, company_id):
                         default_bill_ref=str(payload.get("supplier_bill_no") or payload.get("bill_ref") or ""),
                         unit=item.unit,
                     )
-                    lot = InventoryLot.objects.create(
-                        company=membership.company, item=item, lot_number=lot_number,
-                        received_date=rec_date, available_quantity=Decimal("0.000"),
-                        unit_cost=effective_lot_cost, batch_specs=str(row.get("batch_specs", "")),
-                        created_by=request.user,
-                        **row_extras,
-                    )
+                    if reuse_grn_lot and existing_lot:
+                        existing_lot.unit_cost = effective_lot_cost
+                        if row_extras.get("bill_ref"):
+                            existing_lot.bill_ref = row_extras["bill_ref"]
+                        existing_lot.save(update_fields=["unit_cost", "bill_ref"])
+                        lot = existing_lot
+                    else:
+                        lot = InventoryLot.objects.create(
+                            company=membership.company, item=item, lot_number=lot_number,
+                            received_date=rec_date, available_quantity=Decimal("0.000"),
+                            unit_cost=effective_lot_cost, batch_specs=str(row.get("batch_specs", "")),
+                            created_by=request.user,
+                            **row_extras,
+                        )
                     total_base += line_total
                     total_qty += quantity
                     created_lots.append(lot)
@@ -2925,6 +2945,7 @@ def inventory_lots(request, company_id):
                         "vehicle_lr_no": str(payload.get("vehicle_lr_no") or payload.get("transport_ref") or "").strip(),
                         "transport_ref": str(payload.get("vehicle_lr_no") or payload.get("transport_ref") or "").strip(),
                         "line_items": line_meta,
+                        **({"source_grn_id": grn_obj.id, "source_grn_number": grn_obj.number} if grn_obj else {}),
                     },
                     lot_allocations=lot_allocations,
                 )
@@ -3175,7 +3196,7 @@ def inventory_lot_pieces(request, company_id, lot_id):
 BACKUP_MODELS = [
     CostCentre, Account, FinancialYear, Membership, Party, InventoryItem, InventoryLot, LotPiece,
     MonthlyStockCount, JobWorkMaterialEntry,
-    CompanyPartner, BillOfMaterials, BOMLine, Voucher, ProformaInvoice, CrmLead, CrmActivity,
+    CompanyPartner, BillOfMaterials, BOMLine, Voucher, ProformaInvoice, GoodsReceiptNote, CrmLead, CrmActivity,
     CompanyLoan, LoanRepayment, DocumentQueryFlag, PaymentAllocation,
     CapitalContribution, FixedAsset,
     VoucherLine, GLEntry, VoucherLotAllocation,
@@ -3189,8 +3210,8 @@ BACKUP_MODELS = [
 def company_backup(request, company_id):
     try:
         membership = _membership(request.user, company_id)
-        if membership.role not in {Membership.Role.ADMIN, Membership.Role.CA}:
-            return _error(PermissionDenied("Only Admin or CA can create a company backup."))
+        if membership.role not in {Membership.Role.ADMIN, Membership.Role.OWNER, Membership.Role.CA}:
+            return _error(PermissionDenied("Only Admin, Owner or CA can create a company backup."))
         user_model = get_user_model()
         objects = []
         for model in BACKUP_MODELS:
@@ -3240,8 +3261,8 @@ def company_backup(request, company_id):
 def company_restore(request, company_id):
     try:
         membership = _membership(request.user, company_id)
-        if membership.role not in {Membership.Role.ADMIN, Membership.Role.CA}:
-            return _error(PermissionDenied("Only Admin or CA can restore company data."))
+        if membership.role not in {Membership.Role.ADMIN, Membership.Role.OWNER, Membership.Role.CA}:
+            return _error(PermissionDenied("Only Admin, Owner or CA can restore company data."))
         backup_file = request.FILES.get("file")
         if not backup_file or backup_file.size > 50 * 1024 * 1024:
             raise ValidationError("Select a JSON backup no larger than 50 MB.")
@@ -3333,6 +3354,7 @@ def company_restore(request, company_id):
                 CrmActivity.objects.filter(company=company).delete()
                 CrmLead.objects.filter(company=company).delete()
                 ProformaInvoice.objects.filter(company=company).delete()
+                GoodsReceiptNote.objects.filter(company=company).delete()
                 Voucher.objects.filter(company=company).delete()
                 LotPiece.objects.filter(company=company).delete()
                 MonthlyStockCount.objects.filter(company=company).delete()
@@ -4039,7 +4061,7 @@ def stock_transfers(request, company_id):
                     {"lot_id": dest_lot.id, "quantity": str(qty), "direction": "IN"},
                 ],
             )
-            if membership.role == Membership.Role.ADMIN:
+            if membership.role in {Membership.Role.ADMIN, Membership.Role.OWNER}:
                 voucher = post_voucher(voucher_id=voucher.id, actor=request.user)
         return JsonResponse({"id": voucher.id, "number": voucher.number, "status": voucher.status, "dest_lot": dest_lot.lot_number}, status=201)
     except Membership.DoesNotExist:
@@ -5216,6 +5238,224 @@ def bank_accounts(request, company_id):
     except (Membership.DoesNotExist, Account.DoesNotExist) as exc:
         return _error(ValidationError("Bank account is not available for this company.") if isinstance(exc, Account.DoesNotExist) else PermissionDenied("You do not have access to this company."))
     except (KeyError, ValueError, ValidationError, PermissionDenied) as exc:
+        return _error(exc if isinstance(exc, (ValidationError, PermissionDenied)) else ValidationError(str(exc)))
+
+
+def _serialize_grn(grn):
+    return {
+        "id": grn.id,
+        "number": grn.number,
+        "date": grn.date.isoformat(),
+        "supplier_id": grn.supplier_id,
+        "supplier_name": grn.supplier_name or (grn.supplier.name if grn.supplier_id else ""),
+        "challan_no": grn.challan_no,
+        "vehicle_lr_no": grn.vehicle_lr_no,
+        "cost_centre": grn.cost_centre.code if grn.cost_centre_id else "FACTORY",
+        "qc_status": grn.qc_status,
+        "line_items": grn.line_items or [],
+        "remarks": grn.remarks,
+        "status": grn.status,
+        "converted_voucher_id": grn.converted_voucher_id,
+        "converted_voucher_number": grn.converted_voucher.number if grn.converted_voucher_id else "",
+        "converted_voucher_status": grn.converted_voucher.status if grn.converted_voucher_id else "",
+        "created_by": (grn.created_by.get_full_name() or grn.created_by.username) if grn.created_by_id else "",
+        "created_at": grn.created_at.isoformat() if grn.created_at else "",
+    }
+
+
+@api_view(["GET", "POST"])
+@permission_classes([IsAuthenticated])
+def goods_receipt_notes(request, company_id):
+    """Factory Challan-wise Inward (GRN) with zero rates/GST & zero GL impact until converted to Purchase Bill."""
+    try:
+        membership = _membership(request.user, company_id)
+        if not any(_has_module_access(membership, m) for m in ("stock", "production", "buying", "approvals")):
+            return _error(PermissionDenied("Your role does not have access to Inward GRNs."))
+        if request.method == "GET":
+            qs = GoodsReceiptNote.objects.filter(company=membership.company).select_related(
+                "supplier", "cost_centre", "converted_voucher", "created_by"
+            ).order_by("-date", "-id")
+            status_f = str(request.query_params.get("status") or "").strip().upper()
+            if status_f and status_f != "ALL":
+                qs = qs.filter(status=status_f)
+            return JsonResponse([_serialize_grn(g) for g in qs], safe=False)
+
+        payload = _json(request)
+        centre = _cost_centre_for(membership, payload.get("cost_centre") or "FACTORY")
+        grn_date = date.fromisoformat(str(payload.get("date") or date.today().isoformat()))
+        supplier_id = payload.get("supplier_id") or None
+        supplier = None
+        if supplier_id:
+            supplier = Party.objects.get(company=membership.company, pk=int(supplier_id), active=True)
+        supplier_name = str(payload.get("supplier_name") or (supplier.name if supplier else "")).strip()[:180]
+        if not supplier_name:
+            raise ValidationError("Select a Supplier or enter Supplier name.")
+        challan_no = str(payload.get("challan_no") or "").strip()[:80]
+        vehicle_lr_no = str(payload.get("vehicle_lr_no") or "").strip()[:120]
+        remarks = str(payload.get("remarks") or "").strip()[:500]
+        qc_default = str(payload.get("qc_status") or "OK").strip().upper()[:16]
+        raw_lines = payload.get("line_items") or []
+        if not isinstance(raw_lines, list) or len(raw_lines) == 0:
+            raise ValidationError("Add at least one received item row.")
+
+        with transaction.atomic():
+            Company.objects.select_for_update().get(pk=membership.company_id)
+            existing_nums = GoodsReceiptNote.objects.filter(company=membership.company).values_list("number", flat=True)
+            max_num = 0
+            for n in existing_nums:
+                m = re.match(r"^GRN-(\d+)$", str(n or "").strip(), re.IGNORECASE)
+                if m:
+                    max_num = max(max_num, int(m.group(1)))
+            grn_no = f"GRN-{max_num + 1:04d}"
+            while GoodsReceiptNote.objects.filter(company=membership.company, number=grn_no).exists():
+                max_num += 1
+                grn_no = f"GRN-{max_num + 1:04d}"
+
+            stored_lines = []
+            for idx, ln in enumerate(raw_lines, start=1):
+                item = InventoryItem.objects.get(company=membership.company, pk=int(ln["item_id"]))
+                qty_per_pack = _opt_nonneg_decimal(ln.get("qty_per_pack"), "Qty per pack") or Decimal("0.000")
+                pack_count = _opt_nonneg_int(ln.get("pack_count"), "Full packs") or 0
+                loose_qty = _opt_nonneg_decimal(ln.get("loose_qty"), "Loose qty") or Decimal("0.000")
+                qty_raw = _opt_nonneg_decimal(ln.get("quantity"), "Quantity") or Decimal("0.000")
+                total_qty = qty_raw if qty_raw > 0 else (qty_per_pack * pack_count + loose_qty).quantize(Decimal("0.001"))
+                if total_qty <= 0:
+                    raise ValidationError(f"Line {idx} ({item.name}): enter a valid positive quantity.")
+                pack_type = str(ln.get("pack_type") or "").strip()[:32]
+                rack = str(ln.get("rack_location") or "").strip()[:60]
+                wt_kg = _opt_nonneg_decimal(ln.get("weight_kg"), "Weight Kg") or Decimal("0.000")
+                line_qc = str(ln.get("qc_status") or qc_default or "OK").strip().upper()[:16]
+                gen_pcs = bool(ln.get("generate_pieces", True))
+                lot_no = str(ln.get("lot_number") or f"{grn_no}-{idx}").strip()[:40]
+                if InventoryLot.objects.filter(company=membership.company, lot_number=lot_no).exists():
+                    lot_no = f"{grn_no}-{idx}-{int(timezone.now().timestamp()) % 1000}"[:40]
+
+                # Create 0-balance, 0-cost placeholder FIFO lot ready for stickers; cost & stock post on Bill Approval!
+                lot = InventoryLot.objects.create(
+                    company=membership.company,
+                    item=item,
+                    lot_number=lot_no,
+                    received_date=grn_date,
+                    available_quantity=Decimal("0.000"),
+                    unit_cost=Decimal("0.0000"),
+                    supplier_name=supplier_name[:160],
+                    bill_ref=(challan_no or grn_no)[:80],
+                    rack_location=rack,
+                    pack_type=pack_type[:24],
+                    qty_per_pack=qty_per_pack if qty_per_pack > 0 else None,
+                    pack_count=pack_count if pack_count > 0 else None,
+                    loose_qty=loose_qty if loose_qty > 0 else None,
+                    packing_text=_build_packing_text(pack_type, qty_per_pack or None, pack_count or None, loose_qty or None, item.unit),
+                    qc_status=line_qc if line_qc in InventoryLot.QCStatus.values else InventoryLot.QCStatus.PENDING,
+                    lot_category=InventoryLot.LotCategory.RM,
+                    work_type=InventoryLot.WorkType.TD,
+                    batch_specs=f"GRN {grn_no}" + (f" · Challan {challan_no}" if challan_no else ""),
+                    notes=remarks[:240],
+                    created_by=request.user,
+                )
+                pieces_created = 0
+                if gen_pcs and (pack_count > 0 or loose_qty > 0) and pack_count <= 500:
+                    objs = []
+                    for i in range(pack_count):
+                        if qty_per_pack > 0:
+                            objs.append(LotPiece(company=membership.company, lot=lot, piece_no=i + 1, quantity=qty_per_pack))
+                    if loose_qty > 0:
+                        objs.append(LotPiece(company=membership.company, lot=lot, piece_no=pack_count + 1, quantity=loose_qty, notes="Loose/Cut"))
+                    if objs:
+                        LotPiece.objects.bulk_create(objs)
+                        pieces_created = len(objs)
+
+                stored_lines.append({
+                    "item_id": item.id,
+                    "item_name": item.name,
+                    "sku": item.sku,
+                    "unit": item.unit,
+                    "hsn_code": item.hsn_code or "",
+                    "pack_type": pack_type,
+                    "qty_per_pack": str(qty_per_pack),
+                    "pack_count": pack_count,
+                    "loose_qty": str(loose_qty),
+                    "quantity": str(total_qty),
+                    "weight_kg": str(wt_kg),
+                    "rack_location": rack,
+                    "qc_status": line_qc,
+                    "lot_id": lot.id,
+                    "lot_number": lot.lot_number,
+                    "pieces_created": pieces_created,
+                })
+
+            grn = GoodsReceiptNote.objects.create(
+                company=membership.company,
+                number=grn_no,
+                date=grn_date,
+                supplier=supplier,
+                supplier_name=supplier_name,
+                challan_no=challan_no,
+                vehicle_lr_no=vehicle_lr_no,
+                cost_centre=centre,
+                qc_status=qc_default,
+                line_items=stored_lines,
+                remarks=remarks,
+                status=GoodsReceiptNote.Status.PENDING_BILL,
+                created_by=request.user,
+            )
+            AuditLog.objects.create(
+                company=membership.company, actor=request.user, action="GRN_INWARD_CREATED",
+                entity_type="GoodsReceiptNote", entity_id=str(grn.id),
+                details={"number": grn.number, "supplier": supplier_name, "challan_no": challan_no, "lines": len(stored_lines)},
+            )
+        return JsonResponse(_serialize_grn(grn), status=201)
+    except (Membership.DoesNotExist, Party.DoesNotExist, InventoryItem.DoesNotExist, CostCentre.DoesNotExist, KeyError, ValueError, InvalidOperation, ValidationError, PermissionDenied) as exc:
+        return _error(exc if isinstance(exc, (ValidationError, PermissionDenied)) else ValidationError(str(exc)))
+
+
+@api_view(["GET", "PATCH", "DELETE"])
+@permission_classes([IsAuthenticated])
+def goods_receipt_note_detail(request, company_id, grn_id):
+    try:
+        membership = _membership(request.user, company_id)
+        if not any(_has_module_access(membership, m) for m in ("stock", "production", "buying", "approvals")):
+            return _error(PermissionDenied("Your role does not have access to Inward GRNs."))
+        grn = GoodsReceiptNote.objects.select_related("supplier", "cost_centre", "converted_voucher", "created_by").get(
+            company=membership.company, pk=grn_id
+        )
+        if request.method == "GET":
+            return JsonResponse(_serialize_grn(grn))
+        if request.method == "DELETE":
+            if grn.status == GoodsReceiptNote.Status.BILLED:
+                raise ValidationError("Cannot delete a GRN that has already been billed.")
+            with transaction.atomic():
+                for ln in (grn.line_items or []):
+                    lid = ln.get("lot_id")
+                    if lid:
+                        lt = InventoryLot.objects.filter(company=membership.company, pk=lid, available_quantity=Decimal("0.000")).first()
+                        if lt and not StockMovement.objects.filter(lot=lt).exists() and not VoucherLotAllocation.objects.filter(lot=lt).exists():
+                            lt.delete()
+                grn.delete()
+            return JsonResponse({"deleted": True})
+        payload = _json(request)
+        if "status" in payload:
+            st = str(payload["status"]).upper()
+            if st not in GoodsReceiptNote.Status.values:
+                raise ValidationError("Invalid GRN status.")
+            grn.status = st
+        if "converted_voucher_id" in payload:
+            cv_id = payload.get("converted_voucher_id")
+            if cv_id:
+                grn.converted_voucher = Voucher.objects.get(company=membership.company, pk=int(cv_id))
+            else:
+                grn.converted_voucher = None
+        if "challan_no" in payload:
+            grn.challan_no = str(payload["challan_no"] or "").strip()[:80]
+        if "vehicle_lr_no" in payload:
+            grn.vehicle_lr_no = str(payload["vehicle_lr_no"] or "").strip()[:120]
+        if "remarks" in payload:
+            grn.remarks = str(payload["remarks"] or "").strip()[:500]
+        grn.save()
+        return JsonResponse(_serialize_grn(grn))
+    except GoodsReceiptNote.DoesNotExist:
+        return JsonResponse({"error": "GRN not found."}, status=404)
+    except (Membership.DoesNotExist, Voucher.DoesNotExist, ValueError, ValidationError, PermissionDenied) as exc:
         return _error(exc if isinstance(exc, (ValidationError, PermissionDenied)) else ValidationError(str(exc)))
 
 

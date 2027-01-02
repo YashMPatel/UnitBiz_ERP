@@ -1,5 +1,5 @@
 {
-  "version": "1.2.0",
-  "build": "202701020001",
-  "releaseNotes": "Email OTP reset, Manual Journal UI, MRP & Scrap Recovery GL, 3-stage Dispatch/Cut-Box chips, Offline IndexedDB Sync, 3-min Auto-Pull CD & Executive CRM Dashboard"
+  "version": "1.2.1",
+  "build": "202701020002",
+  "releaseNotes": "Factory Gate Inward/GRN (no rates) -> Buying Pending GRNs -> Purchase Bill, RBAC 18 Permissions with CRM toggle, OWNER voucher approval & admin checks fix"
 }

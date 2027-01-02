@@ -5,6 +5,7 @@ import { request } from './api';
 import { BarcodeLookupModal } from './BarcodeLookupModal';
 import { AgingReportPanel } from './AgingReportPanel';
 import { JournalEntryModal } from './JournalEntryModal';
+import { InwardGrnModal } from './InwardGrnModal';
 import {
   LedgerStatementPrint, PayslipPrint, ReturnNotePrint, SalesInvoicePrint,
 } from './PrintSuite';
@@ -928,9 +929,11 @@ export function InventoryPanel(props: PanelProps & { module: 'stock' | 'stock_le
   });
   const [items, setItems] = useState<Item[]>([]);
   const [lots, setLots] = useState<Lot[]>([]);
+  const [suppliers, setSuppliers] = useState<Party[]>([]);
   const [movements, setMovements] = useState<Record<string, string>[]>([]);
   const [movementDateAsc, setMovementDateAsc] = useState(true);
   const [showReceiveLot, setShowReceiveLot] = useState(false);
+  const [showInwardGrn, setShowInwardGrn] = useState(false);
   const [showLotsRegister, setShowLotsRegister] = useState(false);
   const [error, setError] = useState('');
   const [modalError, setModalError] = useState('');
@@ -1191,12 +1194,14 @@ export function InventoryPanel(props: PanelProps & { module: 'stock' | 'stock_le
   const fmt = money(props.company.currency);
 
   const refresh = async (lotFilter = selectedLotFilter, itemFilter = selectedItemFilter) => {
-    const [itemRows, lotRows] = await Promise.all([
+    const [itemRows, lotRows, partyRows] = await Promise.all([
       request<Item[]>(`/companies/${props.company.id}/items/`),
       request<Lot[]>(`/companies/${props.company.id}/lots/`),
+      request<Party[]>(`/companies/${props.company.id}/parties/?type=SUPPLIER`).catch(() => [] as Party[]),
     ]);
     setItems(itemRows);
     setLots(lotRows);
+    setSuppliers(partyRows || []);
     if (props.module === 'stock_ledger') {
       const params = new URLSearchParams();
       if (lotFilter) params.set('lot', lotFilter);
@@ -1446,6 +1451,14 @@ export function InventoryPanel(props: PanelProps & { module: 'stock' | 'stock_le
       </div>
       {props.module === 'stock' ? (
         <div className="button-row">
+          <button
+            type="button"
+            className="button primary"
+            style={{ background: '#0369a1', borderColor: '#0369a1' }}
+            onClick={() => setShowInwardGrn(true)}
+          >
+            <Plus size={15} /> Inward / GRN (No Rates)
+          </button>
           <button
             type="button"
             className={showReceiveLot ? 'button primary' : 'button secondary'}
@@ -2326,6 +2339,19 @@ export function InventoryPanel(props: PanelProps & { module: 'stock' | 'stock_le
       />
     )}
 
+    {showInwardGrn && (
+      <InwardGrnModal
+        company={props.company}
+        items={items}
+        suppliers={suppliers}
+        defaultCostCentre={props.staffLocked ? (props.company.default_cost_centre || 'FACTORY') : (props.costCentre === 'ALL' ? 'FACTORY' : props.costCentre)}
+        onClose={() => setShowInwardGrn(false)}
+        onCreated={async (grn) => {
+          props.onMessage(`Inward ${grn.number} saved (0 GL impact · Pending Bill in Buying)!`);
+          await Promise.all([refresh(), props.onRefresh()]);
+        }}
+      />
+    )}
     {showBarcodeModal && (
       <BarcodeLookupModal
         company={props.company}
@@ -3294,11 +3320,12 @@ type Reconciliation = { id: number; number: string; date: string; party: string;
 
 const moduleLabels: [ModuleKey, string][] = [
   ['approvals', 'Approvals & Query Hub'], ['petty_cash', 'Petty Cash, Advances & Salary'],
+  ['crm', 'CRM (Leads, Follow-ups, WA & Email)'],
   ['selling', 'Selling (Challan & Invoice)'], ['buying', 'Buying (Bills & Inward Lots)'],
   ['customers', 'Customers (Debtors)'], ['suppliers', 'Suppliers (Creditors)'],
   ['returns', 'Credit & Debit Notes (Returns)'], ['stock', 'Stock Items & Master'],
   ['stock_ledger', 'Stock Movement Ledger (Lot-Wise)'], ['production', 'Factory BOM & Production Orders'],
-  ['payments', 'Payments & Bank Reconciliation'], ['capital', 'Partner Capital, Fixed Assets & Loans'],
+  ['payments', 'Payments & Bank Reconciliation'], ['capital', 'Partner Capital, Fixed Assets & Loans (in Settings)'],
   ['ledger', 'General Ledger & Folders'], ['reports', 'P&L, Balance Sheet & Trial Balance'],
   ['tax', 'GST / HST Tax Returns & Register'], ['users', 'Users Management & RBAC'],
   ['settings', 'Company Settings, Opening Balances & Audit Trail'],
@@ -3724,9 +3751,9 @@ export function UserAccessPanel({ company, onMessage, onRefreshCompanies, curren
           </select>
         </label>
         <label>Temp Password<div className="password-generator"><input required value={form.temporary_password} onChange={(event) => setForm({ ...form, temporary_password: event.target.value })} /><button type="button" className="button secondary small-button" onClick={() => setForm({ ...form, temporary_password: makeTempPassword() })}>Generate</button></div></label>
-        <div className="form-actions"><span>Permissions {permissions.length}/17 · Staff is locked to this company and cost centre.</span><button className="button primary" disabled={busy}>Create &amp; Copy Login</button></div>
+        <div className="form-actions"><span>Permissions {permissions.length}/{moduleLabels.length} · Staff is locked to this company and cost centre.</span><button className="button primary" disabled={busy}>Create &amp; Copy Login</button></div>
       </div>
-        <h4>Permissions ({permissions.length}/17)</h4><div className="permission-grid">{moduleLabels.map(([key, title]) => <label key={key}><input type="checkbox" checked={permissions.includes(key)} onChange={(event) => setPermissions((current) => event.target.checked ? [...current, key] : current.filter((value) => value !== key))} />{title}</label>)}</div>
+        <h4>Permissions ({permissions.length}/{moduleLabels.length})</h4><div className="permission-grid">{moduleLabels.map(([key, title]) => <label key={key}><input type="checkbox" checked={permissions.includes(key)} onChange={(event) => setPermissions((current) => event.target.checked ? [...current, key] : current.filter((value) => value !== key))} />{title}</label>)}</div>
       </form>
     )}
     {admin && activeTab === 'users' && <>
@@ -3771,7 +3798,7 @@ export function UserAccessPanel({ company, onMessage, onRefreshCompanies, curren
                   : (company.code || company.name)}
               </span>
               <button type="button" className="user-btn perm" onClick={() => beginEdit(member)}>
-                <Lock size={13} /> Permissions ({effectiveCount}/17)
+                <Lock size={13} /> Permissions ({effectiveCount}/{moduleLabels.length})
               </button>
               <button type="button" className="user-btn reset" disabled={busy} onClick={() => void resetPassword(member)}>
                 <KeyRound size={13} /> Reset Password
@@ -3984,7 +4011,7 @@ export function UserAccessPanel({ company, onMessage, onRefreshCompanies, curren
                 className="button secondary"
                 onClick={() => beginEdit(detailModal)}
               >
-                Module Permissions ({getEffectivePermissions(detailModal).length}/17)
+                Module Permissions ({getEffectivePermissions(detailModal).length}/{moduleLabels.length})
               </button>
               <div className="button-row">
                 <button type="button" className="button secondary" onClick={() => setDetailModal(null)}>
@@ -4020,7 +4047,7 @@ export function UserAccessPanel({ company, onMessage, onRefreshCompanies, curren
         <label>Cost Centre Lock<select disabled={editing.role !== 'STAFF'} value={editing.cost_centre || ''} onChange={(event) => setEditing({ ...editing, cost_centre: event.target.value })}><option value="">All centres</option>{company.cost_centres.map((centre) => <option key={centre.code} value={centre.code}>{centre.name} ({centre.code})</option>)}</select></label>
         <label>Approval Limit ({company.currency})<input type="number" min="0" step="0.01" value={editing.approval_limit} onChange={(event) => setEditing({ ...editing, approval_limit: event.target.value })} /></label>
       </div>
-      <h4>Permissions ({['ADMIN', 'OWNER'].includes(editing.role) ? 17 : editPermissions.length}/17)</h4>
+      <h4>Permissions ({['ADMIN', 'OWNER'].includes(editing.role) ? moduleLabels.length : editPermissions.length}/{moduleLabels.length})</h4>
       <div className="permission-grid">{moduleLabels.map(([key, title]) => <label key={key}><input type="checkbox" disabled={['ADMIN', 'OWNER'].includes(editing.role)} checked={['ADMIN', 'OWNER'].includes(editing.role) || editPermissions.includes(key)} onChange={(event) => setEditPermissions((current) => event.target.checked ? [...current, key] : current.filter((value) => value !== key))} />{title}</label>)}</div>
       <div className="dialog-actions"><button className="button secondary" onClick={() => setEditing(null)}>Cancel</button><button className="button primary" disabled={busy} onClick={() => void updateMember(editing, ['ADMIN', 'OWNER'].includes(editing.role) ? ALL_MODULE_KEYS : editPermissions)}>Save</button></div>
     </section></div>}

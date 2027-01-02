@@ -708,6 +708,31 @@ def post_voucher(*, voucher_id, actor):
         ).exclude(status=ProformaInvoice.Status.CONVERTED).update(
             status=ProformaInvoice.Status.CONVERTED
         )
+    if voucher.voucher_type == Voucher.VoucherType.PURCHASE:
+        from .models import GoodsReceiptNote
+        src_grn_id = v_meta.get("source_grn_id")
+        if src_grn_id:
+            grn_obj = GoodsReceiptNote.objects.select_for_update().filter(
+                company=voucher.company, pk=src_grn_id
+            ).first()
+            if grn_obj:
+                # Apply actual billed unit costs onto the GRN's placeholder FIFO lots
+                cost_by_lot = {}
+                for ln in (v_meta.get("line_items") or []):
+                    if isinstance(ln, dict) and ln.get("lot_id") and ln.get("unit_cost"):
+                        try:
+                            cost_by_lot[int(ln["lot_id"])] = Decimal(str(ln["unit_cost"])).quantize(Decimal("0.0001"))
+                        except (ValueError, TypeError, ArithmeticError):
+                            pass
+                for lid, u_cost in cost_by_lot.items():
+                    if u_cost > 0:
+                        InventoryLot.objects.filter(company=voucher.company, pk=lid).update(
+                            unit_cost=u_cost,
+                            bill_ref=str(v_meta.get("supplier_bill_no") or voucher.number)[:80],
+                        )
+                grn_obj.status = GoodsReceiptNote.Status.BILLED
+                grn_obj.converted_voucher = voucher
+                grn_obj.save(update_fields=["status", "converted_voucher", "updated_at"])
     AuditLog.objects.create(
         company=voucher.company, actor=actor, action="VOUCHER_POSTED",
         entity_type="Voucher", entity_id=str(voucher.pk),

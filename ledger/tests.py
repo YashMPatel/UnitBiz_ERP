@@ -1986,11 +1986,13 @@ class UniversalWorkflowUpgradeTests(TestCase):
             "supplier_id": supplier.id,
             "supplier_name": supplier.name,
             "challan_no": "DC-2026-099",
+            "challan_date": "2026-04-19",
             "vehicle_lr_no": "GJ-01-XX-4321",
             "cost_centre": "FACTORY",
             "remarks": "Weighbridge slip attached",
             "line_items": [{
                 "item_id": self.rm.id,
+                "lot_category": "FG",
                 "pack_type": "Roll",
                 "qty_per_pack": "25",
                 "pack_count": 4,
@@ -2004,15 +2006,33 @@ class UniversalWorkflowUpgradeTests(TestCase):
         self.assertEqual(r_grn.status_code, 201, r_grn.content)
         grn_data = r_grn.json()
         self.assertEqual(grn_data["status"], "PENDING_BILL")
+        self.assertEqual(grn_data["challan_date"], "2026-04-19")
+        self.assertFalse(grn_data["is_approved"])
         self.assertEqual(len(grn_data["line_items"]), 1)
         lot_id = grn_data["line_items"][0]["lot_id"]
         lot_number = grn_data["line_items"][0]["lot_number"]
         self.assertEqual(grn_data["line_items"][0]["pieces_created"], 4)
+        self.assertEqual(grn_data["line_items"][0]["lot_category"], "FG")
 
-        # Placeholder lot starts at 0 qty / 0 cost & 0 GL entries
+        # 1b) Maker-Checker GRN verification: Staff blocked, Accountant/Manager/Owner approves & stamps FIFO lot notes!
+        staff_user = get_user_model().objects.create_user(username="grn_staff", password="StrongPassword123!")
+        Membership.objects.create(company=self.company, user=staff_user, role=Membership.Role.STAFF, default_cost_centre=self.factory_cc, permissions=["stock", "production"], active=True)
+        self.client.force_authenticate(user=staff_user)
+        r_staff_app = self.client.patch(f"/api/companies/{self.company.id}/grns/{grn_data['id']}/", {"action": "APPROVE"}, format="json")
+        self.assertEqual(r_staff_app.status_code, 403)
+        self.client.force_authenticate(user=self.admin)
+        r_grn_app = self.client.patch(f"/api/companies/{self.company.id}/grns/{grn_data['id']}/", {"action": "APPROVE"}, format="json")
+        self.assertEqual(r_grn_app.status_code, 200, r_grn_app.content)
+        self.assertTrue(r_grn_app.json()["is_approved"])
+
+        # Placeholder lot starts at 0 qty / 0 cost, Challan # & Approved-By preserved & 0 GL entries
         lot = InventoryLot.objects.get(pk=lot_id)
         self.assertEqual(lot.available_quantity, Decimal("0.000"))
         self.assertEqual(lot.unit_cost, Decimal("0.0000"))
+        self.assertEqual(lot.lot_category, "FG")
+        self.assertEqual(lot.bill_ref, "DC-2026-099")
+        self.assertIn("GRN Approved by", lot.notes)
+        self.assertIn("19-04-26", lot.batch_specs)
         self.assertEqual(self.LotPiece.objects.filter(lot=lot).count(), 4)
         gl_count_before = GLEntry.objects.filter(company=self.company).count()
         lot_count_before = InventoryLot.objects.filter(company=self.company).count()
@@ -2054,7 +2074,8 @@ class UniversalWorkflowUpgradeTests(TestCase):
         lot.refresh_from_db()
         self.assertEqual(lot.available_quantity, Decimal("100.000"))
         self.assertEqual(lot.unit_cost, Decimal("100.0000"))
-        self.assertEqual(lot.bill_ref, "INV-GSC-555")
+        self.assertEqual(lot.bill_ref, "DC-2026-099 / INV-GSC-555")
+        self.assertIn("GRN Approved by", lot.notes)
         self.assertEqual(self.LotPiece.objects.filter(lot=lot).count(), 4)
         grn_obj = GoodsReceiptNote.objects.get(pk=grn_data["id"])
         self.assertEqual(grn_obj.status, GoodsReceiptNote.Status.BILLED)

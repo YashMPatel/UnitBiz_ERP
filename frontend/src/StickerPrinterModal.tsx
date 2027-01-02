@@ -154,15 +154,38 @@ interface PrintableSticker {
 
 const MAX_STICKER_COPIES = 5000;
 
+function getStickerQtyDisplay(lt: InventoryLotRecord): { label: string; value: string } {
+  const avail = Number(lt.available_quantity || 0);
+  if (avail > 0) {
+    return { label: 'BALANCE', value: `${lt.available_quantity} ${lt.unit}` };
+  }
+  const planned = Number(lt.pack_count || 0) * Number(lt.qty_per_pack || 0) + Number(lt.loose_qty || 0);
+  if (planned > 0) {
+    return { label: 'QTY', value: `${Number(planned.toFixed(3))} ${lt.unit}` };
+  }
+  return { label: 'QTY', value: `${lt.available_quantity} ${lt.unit}` };
+}
+
+function getStickerRefText(lt: InventoryLotRecord): string {
+  const bill = String(lt.bill_ref || '').trim();
+  const specs = String(lt.batch_specs || '').trim();
+  const dtMatch = specs.match(/Challan\s+[^·()]+\(([^)]+)\)/i);
+  const dtSuffix = dtMatch && dtMatch[1] ? ` · ${dtMatch[1].trim()}` : '';
+  if (bill) return `${bill}${dtSuffix && !bill.includes(dtMatch![1].trim()) ? dtSuffix : ''}`;
+  return '';
+}
+
 export function StickerPrinterModal({
   company,
   lots,
   initialLot,
+  initialLots,
   onClose,
 }: {
   company: CompanyDetails;
   lots: InventoryLotRecord[];
   initialLot?: InventoryLotRecord | null;
+  initialLots?: InventoryLotRecord[];
   onClose: () => void;
 }) {
   const features = company.features || {
@@ -179,14 +202,17 @@ export function StickerPrinterModal({
   const [stickersPerPage, setStickersPerPage] = useState<StickersPerPage>(initSpp);
   const [numberSubLots, setNumberSubLots] = useState(true);
   const [startSlot, setStartSlot] = useState(1);
-  const [pickLotId, setPickLotId] = useState<string>(initialLot ? String(initialLot.id) : (lots[0] ? String(lots[0].id) : ''));
+  const [pickLotId, setPickLotId] = useState<string>(initialLot ? String(initialLot.id) : (initialLots?.[0] ? String(initialLots[0].id) : (lots[0] ? String(lots[0].id) : '')));
   const [pickCopies, setPickCopies] = useState(initialLot && Number(initialLot.pack_count || 0) > 0 ? Math.min(Number(initialLot.pack_count), 60) : 1);
   const [queue, setQueue] = useState<StickerQueueItem[]>(() => {
-    if (!initialLot) return [];
-    const defaultCopies = Number(initialLot.pack_count || 0) > 0
-      ? Math.min(Number(initialLot.pack_count), 18)
-      : 1;
-    return [{ key: `${initialLot.id}-init`, lot: initialLot, copies: defaultCopies, startSerial: 1 }];
+    const seed = initialLots && initialLots.length > 0 ? initialLots : (initialLot ? [initialLot] : []);
+    if (seed.length === 0) return [];
+    return seed.map((lt) => {
+      const pc = Number(lt.pack_count || 0);
+      const hasLoose = Number(lt.loose_qty || 0) > 0;
+      const defaultCopies = pc > 0 ? Math.min(pc + (hasLoose ? 1 : 0), MAX_STICKER_COPIES) : 1;
+      return { key: `${lt.id}-init`, lot: lt, copies: defaultCopies, startSerial: 1 };
+    });
   });
 
   const layout = STICKER_LAYOUTS[stickersPerPage];
@@ -260,6 +286,8 @@ export function StickerPrinterModal({
           : (wtBadge ? `<span class="badge">${wtBadge}</span>` : '');
         const qcText = features.qc_and_month_color ? (lt.qc_status || 'OK') : '';
         const headRight = [wtBadge, mColor.name ? mColor.name.toUpperCase() : ''].filter(Boolean).join(' · ');
+        const qtyInfo = getStickerQtyDisplay(lt);
+        const refText = getStickerRefText(lt);
 
         cells.push(`
           <div class="stk-cell">
@@ -278,15 +306,15 @@ export function StickerPrinterModal({
                 ${packBar ? `<div class="stk-bar">${escHtml(packBar)}</div>` : ''}
                 ${showDetailedMeta ? `
                   <div class="stk-meta">
-                    <div><span class="lbl">BALANCE</span><strong>${escHtml(lt.available_quantity)} ${escHtml(lt.unit)}</strong></div>
+                    <div><span class="lbl">${escHtml(qtyInfo.label)}</span><strong>${escHtml(qtyInfo.value)}</strong></div>
                     <div><span class="lbl">DATE</span><strong>${escHtml(formatShortDate(lt.received_date))}</strong></div>
                     ${packSummary ? `<div class="full"><span class="lbl">PACKING</span><span>${escHtml(packSummary)}</span></div>` : ''}
                     ${lt.supplier_name ? `<div><span class="lbl">SUPPLIER</span><span>${escHtml(lt.supplier_name)}</span></div>` : ''}
-                    ${lt.bill_ref ? `<div><span class="lbl">BILL/REF</span><span>${escHtml(lt.bill_ref)}</span></div>` : ''}
+                    ${refText ? `<div><span class="lbl">CHALLAN / REF</span><span>${escHtml(refText)}</span></div>` : ''}
                   </div>
                 ` : `
                   <div class="stk-meta-compact">
-                    <strong>${escHtml(lt.available_quantity)} ${escHtml(lt.unit)}</strong>
+                    <strong>${escHtml(qtyInfo.value)}</strong>
                     <span>${escHtml(formatShortDate(lt.received_date))}</span>
                   </div>
                 `}
@@ -443,11 +471,14 @@ export function StickerPrinterModal({
           <label style={{ fontSize: '12px', fontWeight: 600 }}>
             Add Lot to Sheet Queue
             <select value={pickLotId} onChange={(e) => setPickLotId(e.target.value)}>
-              {lots.map((l) => (
-                <option key={l.id} value={l.id}>
-                  {l.lot_number} — {l.item} ({l.available_quantity} {l.unit})
-                </option>
-              ))}
+              {lots.map((l) => {
+                const qi = getStickerQtyDisplay(l);
+                return (
+                  <option key={l.id} value={l.id}>
+                    {l.lot_number} — {l.item} ({qi.value})
+                  </option>
+                );
+              })}
             </select>
           </label>
           <label style={{ fontSize: '12px', fontWeight: 600 }}>
@@ -629,7 +660,7 @@ export function StickerPrinterModal({
                     </div>
                   )}
                   <div style={{ display: 'flex', justifyContent: 'space-between', color: '#475569', fontSize: '9.5px' }}>
-                    <span><strong>{lt.available_quantity} {lt.unit}</strong></span>
+                    <span><strong>{getStickerQtyDisplay(lt).value}</strong></span>
                     <span>{formatShortDate(lt.received_date)}</span>
                   </div>
                 </div>

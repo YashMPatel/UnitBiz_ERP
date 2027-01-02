@@ -1,5 +1,5 @@
 {
-  "version": "1.2.1",
-  "build": "202701020002",
-  "releaseNotes": "Factory Gate Inward/GRN (no rates) -> Buying Pending GRNs -> Purchase Bill, RBAC 18 Permissions with CRM toggle, OWNER voucher approval & admin checks fix"
+  "version": "1.2.2",
+  "build": "202701020003",
+  "releaseNotes": "SOP-compliant Inward GRN: instant permanent A4 Lot Stickers with Challan # & Date (no PENDING BILL text), RM/FG/TDR category, Maker-Checker GRN verification notifications with Approved-By stamped on FIFO lots, Challan # + Invoice # lifetime tracking & search"
 }

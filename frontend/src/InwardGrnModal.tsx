@@ -2,8 +2,8 @@ import { useState } from 'react';
 import type { FormEvent } from 'react';
 import { CheckCircle2, Plus, Printer, Trash2, Truck, X } from 'lucide-react';
 import { request } from './api';
-import { PACK_TYPE_OPTIONS, QC_STATUS_OPTIONS } from './StickerPrinterModal';
-import type { CompanyDetails, PartyRecord, StockItemRecord } from './types';
+import { PACK_TYPE_OPTIONS, QC_STATUS_OPTIONS, StickerPrinterModal } from './StickerPrinterModal';
+import type { CompanyDetails, InventoryLotRecord, PartyRecord, StockItemRecord } from './types';
 
 export interface GrnLineItem {
   item_id: number;
@@ -19,6 +19,7 @@ export interface GrnLineItem {
   weight_kg: string;
   rack_location: string;
   qc_status: string;
+  lot_category?: string;
   lot_id: number;
   lot_number: string;
   pieces_created: number;
@@ -31,12 +32,17 @@ export interface GrnRecord {
   supplier_id: number | null;
   supplier_name: string;
   challan_no: string;
+  challan_date?: string;
   vehicle_lr_no: string;
   cost_centre: string;
   qc_status: string;
   line_items: GrnLineItem[];
   remarks: string;
   status: 'PENDING_BILL' | 'BILLED' | 'CANCELLED';
+  is_approved?: boolean;
+  approved_by_id?: number | null;
+  approved_by?: string;
+  approved_at?: string;
   converted_voucher_id: number | null;
   converted_voucher_number: string;
   converted_voucher_status: string;
@@ -46,6 +52,7 @@ export interface GrnRecord {
 
 interface DraftLine {
   item_id: string;
+  lot_category: string;
   pack_type: string;
   qty_per_pack: string;
   pack_count: string;
@@ -58,9 +65,16 @@ interface DraftLine {
 }
 
 const emptyLine = (): DraftLine => ({
-  item_id: '', pack_type: 'Roll', qty_per_pack: '', pack_count: '', loose_qty: '',
+  item_id: '', lot_category: 'RM', pack_type: 'Roll', qty_per_pack: '', pack_count: '', loose_qty: '',
   quantity: '', weight_kg: '', rack_location: '', qc_status: 'OK', generate_pieces: true,
 });
+
+function defaultCatForItem(item?: StockItemRecord): string {
+  const c = String(item?.category || '').toUpperCase();
+  if (c === 'FINISHED_GOODS') return 'FG';
+  if (c === 'RAW_MATERIAL' || c === 'PACKAGING' || c === 'CONSUMABLES') return 'RM';
+  return 'TDR';
+}
 
 export function printGrnGateSlip(company: CompanyDetails, grn: GrnRecord) {
   const esc = (v: unknown) => String(v ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
@@ -93,9 +107,10 @@ export function printGrnGateSlip(company: CompanyDetails, grn: GrnRecord) {
       <div><strong>GRN No:</strong> ${esc(grn.number)}</div>
       <div><strong>Received Date:</strong> ${esc(grn.date)}</div>
       <div><strong>Supplier:</strong> ${esc(grn.supplier_name)}</div>
-      <div><strong>Challan No:</strong> ${esc(grn.challan_no || '-')}</div>
+      <div><strong>Challan No:</strong> ${esc(grn.challan_no || '-')}${grn.challan_date ? ` (${esc(grn.challan_date)})` : ''}</div>
       <div><strong>Vehicle / LR #:</strong> ${esc(grn.vehicle_lr_no || '-')}</div>
       <div><strong>Cost Centre:</strong> ${esc(grn.cost_centre)}</div>
+      ${grn.approved_by ? `<div><strong>Verified / Approved By:</strong> ${esc(grn.approved_by)}</div>` : ''}
     </div>
     <table>
       <thead><tr><th>#</th><th>Item &amp; Lot</th><th>Qty</th><th>Packing</th><th>Rack</th><th>QC</th><th>Stickers</th></tr></thead>
@@ -120,18 +135,29 @@ interface Props {
   onCreated: (grn: GrnRecord) => void;
 }
 
+export async function fetchGrnLots(companyId: number, grn: GrnRecord): Promise<{ allLots: InventoryLotRecord[]; grnLots: InventoryLotRecord[] }> {
+  const allLots = await request<InventoryLotRecord[]>(`/companies/${companyId}/lots/`);
+  const idSet = new Set((grn.line_items || []).map((ln) => Number(ln.lot_id)).filter((x) => x > 0));
+  const numSet = new Set((grn.line_items || []).map((ln) => String(ln.lot_number || '').toLowerCase()).filter(Boolean));
+  const grnLots = (allLots || []).filter((lt) => idSet.has(lt.id) || numSet.has(lt.lot_number.toLowerCase()));
+  return { allLots: allLots || [], grnLots };
+}
+
 export function InwardGrnModal({ company, items, suppliers, defaultCostCentre = 'FACTORY', onClose, onCreated }: Props) {
   const today = new Date().toISOString().slice(0, 10);
   const [date, setDate] = useState(today);
   const [supplierId, setSupplierId] = useState('');
   const [supplierName, setSupplierName] = useState('');
   const [challanNo, setChallanNo] = useState('');
+  const [challanDate, setChallanDate] = useState(today);
   const [vehicleLr, setVehicleLr] = useState('');
   const [remarks, setRemarks] = useState('');
   const [lines, setLines] = useState<DraftLine[]>([emptyLine()]);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
   const [savedGrn, setSavedGrn] = useState<GrnRecord | null>(null);
+  const [stickerData, setStickerData] = useState<{ allLots: InventoryLotRecord[]; grnLots: InventoryLotRecord[] } | null>(null);
+  const [loadingStickers, setLoadingStickers] = useState(false);
 
   const updateLine = (idx: number, patch: Partial<DraftLine>) => {
     setLines((prev) => prev.map((row, i) => {
@@ -159,6 +185,7 @@ export function InwardGrnModal({ company, items, suppliers, defaultCostCentre = 
       .filter((l) => l.item_id)
       .map((l) => ({
         item_id: Number(l.item_id),
+        lot_category: l.lot_category || 'RM',
         pack_type: l.pack_type,
         qty_per_pack: l.qty_per_pack || '0',
         pack_count: Number(l.pack_count || 0),
@@ -187,6 +214,7 @@ export function InwardGrnModal({ company, items, suppliers, defaultCostCentre = 
           supplier_id: supplierId ? Number(supplierId) : null,
           supplier_name: effSupplier,
           challan_no: challanNo.trim(),
+          challan_date: challanNo.trim() ? (challanDate || date) : '',
           vehicle_lr_no: vehicleLr.trim(),
           cost_centre: defaultCostCentre,
           remarks: remarks.trim(),
@@ -202,10 +230,21 @@ export function InwardGrnModal({ company, items, suppliers, defaultCostCentre = 
     }
   };
 
+  if (stickerData) {
+    return (
+      <StickerPrinterModal
+        company={company}
+        lots={stickerData.allLots}
+        initialLots={stickerData.grnLots}
+        onClose={() => setStickerData(null)}
+      />
+    );
+  }
+
   if (savedGrn) {
     return (
       <div className="modal-backdrop" onClick={onClose}>
-        <section className="modal-card" style={{ maxWidth: '580px' }} onClick={(e) => e.stopPropagation()}>
+        <section className="modal-card" style={{ maxWidth: '620px' }} onClick={(e) => e.stopPropagation()}>
           <div className="dialog-heading">
             <h2 style={{ margin: 0, display: 'flex', alignItems: 'center', gap: '8px', color: '#15803d' }}>
               <CheckCircle2 size={20} /> Inward GRN Saved · {savedGrn.number}
@@ -213,15 +252,37 @@ export function InwardGrnModal({ company, items, suppliers, defaultCostCentre = 
             <button type="button" className="icon-button" onClick={onClose}><X size={16} /></button>
           </div>
           <p style={{ fontSize: '13px', color: '#334155', lineHeight: 1.55 }}>
-            <strong>{savedGrn.supplier_name}</strong>{savedGrn.challan_no ? ` · Challan: ${savedGrn.challan_no}` : ''}<br />
-            Placeholder FIFO lots &amp; <code>/1, /2…</code> stickers created with <strong>0 GL impact (No Rates)</strong>.<br />
-            Accounts can now enter Rate &amp; GST under <strong>Buying → Pending GRNs</strong> to approve the Purchase Bill &amp; post stock/GL!
+            <strong>{savedGrn.supplier_name}</strong>{savedGrn.challan_no ? ` · Challan: ${savedGrn.challan_no}${savedGrn.challan_date ? ` (${savedGrn.challan_date})` : ''}` : ''}<br />
+            Permanent FIFO Lot # &amp; <code>/1, /2…</code> stickers booked! <strong>Print stickers right now</strong>, paste on each roll/bag, and move goods to the Rack Zone immediately.<br />
+            Sent to <strong>Approvals &amp; Query Hub</strong> for Manager/Accountant verification &amp; <strong>Buying → Pending GRNs</strong> for Purchase Bill conversion whenever ready.
           </p>
-          <div className="dialog-actions" style={{ justifyContent: 'flex-end', gap: '8px' }}>
+          {error && <div className="error-box" style={{ marginBottom: '10px' }}>{error}</div>}
+          <div className="dialog-actions" style={{ justifyContent: 'flex-end', gap: '8px', flexWrap: 'wrap' }}>
             <button type="button" className="button secondary" onClick={() => printGrnGateSlip(company, savedGrn)}>
-              <Printer size={14} /> Print Gate Inward Slip
+              <Printer size={14} /> Print Gate Slip
             </button>
-            <button type="button" className="button primary" onClick={onClose}>Done</button>
+            <button
+              type="button"
+              className="button primary"
+              style={{ background: '#0369a1', borderColor: '#0369a1' }}
+              disabled={loadingStickers}
+              onClick={async () => {
+                setLoadingStickers(true);
+                setError('');
+                try {
+                  const data = await fetchGrnLots(company.id, savedGrn);
+                  if (data.grnLots.length === 0) throw new Error('No GRN lots found to print.');
+                  setStickerData(data);
+                } catch (err) {
+                  setError(err instanceof Error ? err.message : 'Could not load lot stickers.');
+                } finally {
+                  setLoadingStickers(false);
+                }
+              }}
+            >
+              <Printer size={14} /> {loadingStickers ? 'Loading Stickers…' : 'Print A4 Lot Stickers'}
+            </button>
+            <button type="button" className="button secondary" onClick={onClose}>Done</button>
           </div>
         </section>
       </div>
@@ -247,7 +308,7 @@ export function InwardGrnModal({ company, items, suppliers, defaultCostCentre = 
         {error && <div className="error-box" style={{ marginBottom: '12px' }}>{error}</div>}
 
         <form onSubmit={(e) => void handleSubmit(e)}>
-          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(185px, 1fr))', gap: '10px', marginBottom: '14px' }}>
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, minmax(0, 1fr))', gap: '10px', marginBottom: '12px' }}>
             <label>Received Date *<input type="date" required value={date} onChange={(e) => setDate(e.target.value)} /></label>
             <label>
               Supplier (Master)
@@ -262,14 +323,15 @@ export function InwardGrnModal({ company, items, suppliers, defaultCostCentre = 
               >
                 <option value="">— Select or type below —</option>
                 {suppliers.filter((s) => s.party_type === 'SUPPLIER').map((s) => (
-                  <option key={s.id} value={s.id}>{s.name}</option>
+                  <option key={s.id} value={s.id}>{s.name}{s.city ? ` (${s.city})` : ''}</option>
                 ))}
               </select>
             </label>
             <label>Supplier Name *<input required value={supplierName} onChange={(e) => setSupplierName(e.target.value)} placeholder="e.g. Gujarat Steel Corp" /></label>
             <label>Challan / DC No.<input value={challanNo} onChange={(e) => setChallanNo(e.target.value)} placeholder="e.g. DC-2027-045" /></label>
+            <label>Challan Date<input type="date" value={challanDate} onChange={(e) => setChallanDate(e.target.value)} /></label>
             <label>Vehicle / LR No.<input value={vehicleLr} onChange={(e) => setVehicleLr(e.target.value)} placeholder="e.g. GJ-01-XX-1234" /></label>
-            <label>Remarks / Weighbridge<input value={remarks} onChange={(e) => setRemarks(e.target.value)} placeholder="Optional gate note" /></label>
+            <label style={{ gridColumn: '1 / -1' }}>Remarks / Weighbridge<input value={remarks} onChange={(e) => setRemarks(e.target.value)} placeholder="Optional gate note" /></label>
           </div>
 
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '8px' }}>
@@ -290,14 +352,31 @@ export function InwardGrnModal({ company, items, suppliers, defaultCostCentre = 
                       <button type="button" className="icon-button" onClick={() => setLines((prev) => prev.filter((_, i) => i !== idx))}><Trash2 size={14} /></button>
                     )}
                   </div>
-                  <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(120px, 1fr))', gap: '8px' }}>
-                    <label style={{ gridColumn: 'span 2' }}>
+                  <div style={{ display: 'grid', gridTemplateColumns: 'repeat(6, minmax(0, 1fr))', gap: '8px' }}>
+                    <label style={{ gridColumn: 'span 3' }}>
                       Item *
-                      <select required value={row.item_id} onChange={(e) => updateLine(idx, { item_id: e.target.value })}>
+                      <select
+                        required
+                        value={row.item_id}
+                        onChange={(e) => {
+                          const itId = e.target.value;
+                          const found = items.find((i) => String(i.id) === itId);
+                          updateLine(idx, { item_id: itId, lot_category: found ? defaultCatForItem(found) : row.lot_category });
+                        }}
+                      >
                         <option value="">Select item…</option>
                         {items.filter((i) => i.category !== 'UTILITY').map((i) => (
                           <option key={i.id} value={i.id}>{i.sku} · {i.name} ({i.unit})</option>
                         ))}
+                      </select>
+                    </label>
+                    <label style={{ gridColumn: 'span 2' }}>
+                      Category
+                      <select value={row.lot_category} onChange={(e) => updateLine(idx, { lot_category: e.target.value })}>
+                        <option value="RM">RM (Raw Material)</option>
+                        <option value="FG">FG (Ready Goods)</option>
+                        <option value="TDR">TDR (Trading)</option>
+                        <option value="WIP">WIP</option>
                       </select>
                     </label>
                     <label>
@@ -313,22 +392,38 @@ export function InwardGrnModal({ company, items, suppliers, defaultCostCentre = 
                     <label>Total Qty *<input type="number" min="0.001" step="0.001" required value={row.quantity} onChange={(e) => updateLine(idx, { quantity: e.target.value })} /></label>
                     <label>Rack / Bin<input placeholder="e.g. RACK-A2" value={row.rack_location} onChange={(e) => updateLine(idx, { rack_location: e.target.value })} /></label>
                     <label>Weight (Kg)<input type="number" min="0" step="0.01" placeholder="Opt." value={row.weight_kg} onChange={(e) => updateLine(idx, { weight_kg: e.target.value })} /></label>
-                    <label>
+                    <label style={{ gridColumn: 'span 2' }}>
                       QC Status
                       <select value={row.qc_status} onChange={(e) => updateLine(idx, { qc_status: e.target.value })}>
                         {QC_STATUS_OPTIONS.map((q) => <option key={q.value} value={q.value}>{q.label}</option>)}
                       </select>
                     </label>
+                    <label
+                      style={{
+                        gridColumn: 'span 4',
+                        display: 'grid',
+                        gridTemplateColumns: '18px minmax(0, 1fr)',
+                        alignItems: 'center',
+                        gap: '8px',
+                        paddingTop: '18px',
+                        fontSize: '12.5px',
+                        fontWeight: 600,
+                        color: '#0f172a',
+                        cursor: 'pointer',
+                        margin: 0,
+                      }}
+                    >
+                      <input
+                        type="checkbox"
+                        style={{ width: '16px', height: '16px', margin: 0, padding: 0 }}
+                        checked={row.generate_pieces}
+                        onChange={(e) => updateLine(idx, { generate_pieces: e.target.checked })}
+                      />
+                      <span style={{ whiteSpace: 'normal', lineHeight: 1.3 }}>
+                        Auto-generate <code>/1, /2, /3…</code> sticker pieces (ready for A4 Sticker print!)
+                      </span>
+                    </label>
                   </div>
-                  <label className="check-label" style={{ marginTop: '8px', fontSize: '12px', display: 'inline-flex', alignItems: 'center', gap: '8px', cursor: 'pointer' }}>
-                    <input
-                      type="checkbox"
-                      style={{ width: '16px', height: '16px', flexShrink: 0, margin: 0 }}
-                      checked={row.generate_pieces}
-                      onChange={(e) => updateLine(idx, { generate_pieces: e.target.checked })}
-                    />
-                    <span>Auto-generate <code>/1, /2, /3…</code> sticker pieces (ready for A4 Sticker print!)</span>
-                  </label>
                 </div>
               );
             })}

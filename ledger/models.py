@@ -1008,12 +1008,17 @@ class GoodsReceiptNote(models.Model):
     supplier = models.ForeignKey(Party, on_delete=models.SET_NULL, null=True, blank=True, related_name="goods_receipt_notes")
     supplier_name = models.CharField(max_length=180)
     challan_no = models.CharField(max_length=80, blank=True, default="")
+    challan_date = models.DateField(null=True, blank=True)
     vehicle_lr_no = models.CharField(max_length=120, blank=True, default="")
     cost_centre = models.ForeignKey(CostCentre, on_delete=models.PROTECT, related_name="goods_receipt_notes")
     qc_status = models.CharField(max_length=16, default="OK")
     line_items = models.JSONField(default=list, blank=True)
     remarks = models.CharField(max_length=500, blank=True, default="")
     status = models.CharField(max_length=16, choices=Status.choices, default=Status.PENDING_BILL)
+    approved_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name="approved_grns"
+    )
+    approved_at = models.DateTimeField(null=True, blank=True)
     converted_voucher = models.ForeignKey(
         Voucher, on_delete=models.SET_NULL, null=True, blank=True, related_name="source_grns"
     )

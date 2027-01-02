@@ -12,6 +12,9 @@ import { UserGuideModal } from './UserGuideModal';
 import { ForgotPasswordModal } from './ForgotPasswordModal';
 import { OfflineQueueBadge } from './OfflineQueueBadge';
 import { AppVersionBanner } from './AppVersionBanner';
+import { fetchGrnLots, printGrnGateSlip } from './InwardGrnModal';
+import type { GrnRecord } from './InwardGrnModal';
+import { StickerPrinterModal } from './StickerPrinterModal';
 import { request, requestBlob } from './api';
 import {
   CompanyFeaturesPanel, CompanyGovernancePanel, CompanyProfilePanel, DirectoryPanel, InventoryPanel, LedgerPanel,
@@ -24,7 +27,7 @@ import { TreasuryPayrollPanel } from './TreasuryPayrollPanel';
 import { CrmPanel } from './CrmPanel';
 import { LoansPanel } from './LoansPanel';
 import { DocumentQueryModal } from './DocumentQueryPanel';
-import type { Company, CompanyDetails, FixedAssetRecord, ModuleKey, SessionUser } from './types';
+import type { Company, CompanyDetails, FixedAssetRecord, InventoryLotRecord, ModuleKey, SessionUser } from './types';
 
 const ACQUISITION_MODE_LABELS: Record<string, string> = {
   PURCHASED: 'Direct Purchase (Vendor Bill)',
@@ -105,6 +108,7 @@ export default function App() {
   const lastKeyNavAt = useRef(0);
   const [drafts, setDrafts] = useState<VoucherSummary[]>([]);
   const [vouchers, setVouchers] = useState<VoucherSummary[]>([]);
+  const [pendingGrns, setPendingGrns] = useState<GrnRecord[]>([]);
 
   const logout = useCallback(() => {
     localStorage.removeItem('unitbiz_access');
@@ -178,9 +182,13 @@ export default function App() {
       syncCompanySession(details);
       setModule(null);
       setCostCentre(details.role === 'STAFF' ? (details.default_cost_centre || 'ALL') : 'ALL');
-      const list = await request<VoucherSummary[]>(`/companies/${selected.id}/vouchers/`);
+      const [list, grnList] = await Promise.all([
+        request<VoucherSummary[]>(`/companies/${selected.id}/vouchers/`),
+        request<GrnRecord[]>(`/companies/${selected.id}/grns/?status=PENDING_BILL`).catch(() => [] as GrnRecord[]),
+      ]);
       setVouchers(list);
       setDrafts(list.filter((voucher) => voucher.status === 'DRAFT'));
+      setPendingGrns(grnList || []);
     } catch (error) {
       setMessage(error instanceof Error ? error.message : 'Could not load company.');
     } finally {
@@ -212,12 +220,14 @@ export default function App() {
 
   const refreshVouchers = async () => {
     if (!company) return;
-    const [list, details] = await Promise.all([
+    const [list, details, grnList] = await Promise.all([
       request<VoucherSummary[]>(`/companies/${company.id}/vouchers/`),
       request<CompanyDetails>(`/companies/${company.id}/`),
+      request<GrnRecord[]>(`/companies/${company.id}/grns/?status=PENDING_BILL`).catch(() => [] as GrnRecord[]),
     ]);
     setVouchers(list);
     setDrafts(list.filter((voucher) => voucher.status === 'DRAFT'));
+    setPendingGrns(grnList || []);
     setCompany(details);
     syncCompanySession(details);
   };
@@ -406,6 +416,7 @@ export default function App() {
         staffLocked={isStaff}
         vouchers={vouchers}
         drafts={drafts}
+        pendingGrns={pendingGrns}
         onBack={() => setModule(null)}
         onCostCentre={setCostCentre}
         onRefresh={refreshVouchers}
@@ -463,7 +474,19 @@ export default function App() {
           {company.cost_centres.map((centre) => <option key={centre.id} value={centre.code}>{centre.name} ({centre.code})</option>)}
         </select>{isStaff && <span className="lock-tag">LOCKED</span>}</label>
         {canAccessModule(user, company, 'approvals') && (
-          <button className="top-icon" onClick={() => setModule('approvals')} title="Pending approvals"><Bell size={17} />{(() => { const n = drafts.filter((d) => d.metadata?.doc_type !== 'PROFORMA' && !String(d.narration || '').includes('[PROFORMA INVOICE]')).length; return n > 0 ? <span className="notification">{n}</span> : null; })()}</button>
+          <button
+            className="top-icon"
+            onClick={() => setModule('approvals')}
+            title="Pending approvals & GRN verifications"
+          >
+            <Bell size={17} />
+            {(() => {
+              const draftCnt = drafts.filter((d) => d.metadata?.doc_type !== 'PROFORMA' && d.metadata?.doc_type !== 'CHALLAN' && !String(d.narration || '').includes('[PROFORMA INVOICE]') && !String(d.narration || '').includes('[DELIVERY CHALLAN]')).length;
+              const grnCnt = pendingGrns.filter((g) => !g.is_approved).length;
+              const total = draftCnt + grnCnt;
+              return total > 0 ? <span className="notification">{total}</span> : null;
+            })()}
+          </button>
         )}
         <OfflineQueueBadge companyId={company.id} onSynced={(msg) => { setMessage(msg); void loadCompany(company); }} />
         <span className="company-pill"><Building2 size={15} />{company.name}<kbd>Esc</kbd></span>
@@ -1024,7 +1047,7 @@ function CompanyGateway(props: {
 function Workspace(props: {
   module: ModuleKey; title: string; company: CompanyDetails; user: SessionUser;
   costCentre: string; costCentres: CompanyDetails['cost_centres']; staffLocked: boolean;
-  vouchers: VoucherSummary[]; drafts: VoucherSummary[]; onBack: () => void;
+  vouchers: VoucherSummary[]; drafts: VoucherSummary[]; pendingGrns: GrnRecord[]; onBack: () => void;
   onCostCentre: (value: string) => void; onRefresh: () => Promise<void>;
   onRefreshCompanies: () => Promise<void>;
   onMessage: (value: string) => void; message: string;
@@ -1035,6 +1058,25 @@ function Workspace(props: {
   const [viewDraft, setViewDraft] = useState<any | null>(null);
   const [queryVoucher, setQueryVoucher] = useState<{ id: number; number: string } | null>(null);
   const [showRecentList, setShowRecentList] = useState(false);
+  const [grnStickerData, setGrnStickerData] = useState<{ allLots: InventoryLotRecord[]; grnLots: InventoryLotRecord[] } | null>(null);
+  const activeRoleCheck = props.user.companies.find((m) => m.id === props.company.id)?.role || props.company.role;
+  const canVerifyGrn = ['ADMIN', 'OWNER', 'ACCOUNTANT', 'CA', 'CEO', 'GM', 'MANAGER'].includes(String(activeRoleCheck || '').toUpperCase());
+
+  const approveGrn = async (grn: GrnRecord) => {
+    setBusy(true);
+    try {
+      await request<GrnRecord>(`/companies/${props.company.id}/grns/${grn.id}/`, {
+        method: 'PATCH',
+        body: JSON.stringify({ action: 'APPROVE' }),
+      });
+      props.onMessage(`Verified & Approved ${grn.number} — noted on FIFO lot(s). Ready for Purchase Bill in Buying whenever needed.`);
+      await props.onRefresh();
+    } catch (error) {
+      props.onMessage(error instanceof Error ? error.message : 'Could not verify GRN.');
+    } finally {
+      setBusy(false);
+    }
+  };
   const displayVouchers = useMemo(() => {
     if (props.costCentre === 'ALL' || props.staffLocked) return props.vouchers;
     return props.vouchers.filter((voucher) => voucher.cost_centre === props.costCentre);
@@ -1160,6 +1202,97 @@ function Workspace(props: {
             </div>
           </div>
         </div>
+      )}
+      {props.module === 'approvals' && props.pendingGrns.length > 0 && (
+        <section className="panel" style={{ borderLeft: '4px solid #0284c7' }}>
+          <div className="panel-heading">
+            <div>
+              <h3 style={{ color: '#0369a1' }}>Factory Inward GRNs — Verification ({props.pendingGrns.filter((g) => !g.is_approved).length} awaiting check)</h3>
+              <p>Verify received Challan material above Trading/Factory level. Approved-by name is stamped on every FIFO lot. Trading/Buying converts to Purchase Bill later whenever convenient.</p>
+            </div>
+            <span className="count-chip">{props.pendingGrns.length} pending bill</span>
+          </div>
+          <div className="table-scroll">
+            <table>
+              <thead>
+                <tr>
+                  <th>GRN #</th>
+                  <th>Date</th>
+                  <th>Supplier</th>
+                  <th>Challan # / Date</th>
+                  <th>Items, Category &amp; Lots</th>
+                  <th>Maker</th>
+                  <th>Verification</th>
+                  <th>Action</th>
+                </tr>
+              </thead>
+              <tbody>
+                {props.pendingGrns.map((g) => (
+                  <tr key={g.id}>
+                    <td className="mono" style={{ fontWeight: 700, color: '#0369a1' }}>{g.number}</td>
+                    <td>{g.date}</td>
+                    <td><strong>{g.supplier_name}</strong></td>
+                    <td className="mono">{g.challan_no || '—'}{g.challan_date ? <div className="muted" style={{ fontSize: '11px' }}>{g.challan_date}</div> : null}</td>
+                    <td>
+                      {(g.line_items || []).map((ln, idx) => (
+                        <div key={idx} style={{ fontSize: '12px' }}>
+                          {ln.lot_category && <span className="status info" style={{ marginRight: '4px', fontSize: '10px', padding: '1px 5px' }}>{ln.lot_category}</span>}
+                          <strong>{ln.item_name}</strong>: {Number(ln.quantity)} {ln.unit} · <span className="mono">{ln.lot_number}</span>
+                          {ln.pieces_created > 0 ? ` (${ln.pieces_created} stickers)` : ''}
+                        </div>
+                      ))}
+                    </td>
+                    <td>{g.created_by || 'Factory'}</td>
+                    <td>
+                      {g.is_approved ? (
+                        <span className="status posted" title={g.approved_at || ''}>
+                          ✓ Verified: {g.approved_by}
+                        </span>
+                      ) : (
+                        <span className="status draft">Awaiting Check</span>
+                      )}
+                    </td>
+                    <td>
+                      <div className="button-row">
+                        {!g.is_approved && canVerifyGrn && (
+                          <button type="button" className="button primary small-button" disabled={busy} onClick={() => void approveGrn(g)}>
+                            Verify &amp; Approve
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          className="button secondary small-button"
+                          onClick={async () => {
+                            try {
+                              const data = await fetchGrnLots(props.company.id, g);
+                              if (data.grnLots.length > 0) setGrnStickerData(data);
+                              else props.onMessage('No lots found for this GRN.');
+                            } catch (err) {
+                              props.onMessage(err instanceof Error ? err.message : 'Could not load stickers.');
+                            }
+                          }}
+                        >
+                          Stickers
+                        </button>
+                        <button type="button" className="button secondary small-button" onClick={() => printGrnGateSlip(props.company, g)}>
+                          Slip
+                        </button>
+                      </div>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </section>
+      )}
+      {grnStickerData && (
+        <StickerPrinterModal
+          company={props.company}
+          lots={grnStickerData.allLots}
+          initialLots={grnStickerData.grnLots}
+          onClose={() => setGrnStickerData(null)}
+        />
       )}
       {props.module === 'approvals' && (() => { const approvalDrafts = props.drafts.filter((d) => d.metadata?.doc_type !== 'PROFORMA' && d.metadata?.doc_type !== 'CHALLAN' && !String(d.narration || '').includes('[PROFORMA INVOICE]') && !String(d.narration || '').includes('[DELIVERY CHALLAN]')); return <section className="panel"><div className="panel-heading"><div><h3>Pending Maker-Checker Drafts</h3><p>Draft vouchers do not affect account balances until approved. (Proforma Estimates & Delivery Challans are excluded.)</p></div><span className="count-chip">{approvalDrafts.length} pending</span></div>
         {approvalDrafts.length === 0 ? <EmptyState text="No pending drafts are available." /> : <div className="table-scroll"><table><thead><tr><th>Temporary No.</th><th>Date</th><th>Type</th><th>Cost Centre</th><th>Amount</th><th>Narration</th><th>Action</th></tr></thead><tbody>{approvalDrafts.map((voucher) => <tr key={voucher.id}><td className="mono">{voucher.number}</td><td>{voucher.date}</td><td>{voucher.type}</td><td>{voucher.cost_centre}</td><td>{formatter(props.company.currency).format(Number(voucher.gross || 0))}</td><td>{voucher.narration}</td><td><div className="button-row"><button className="button small-button" style={{ borderColor: '#dc2626', color: '#dc2626', background: '#fef2f2' }} onClick={() => setViewDraft(voucher)}>View Changes</button><button className="button secondary small-button" onClick={() => setQueryVoucher({ id: voucher.id, number: voucher.number })}>Query Flag</button><button className="button primary small-button" disabled={busy || activeRole === 'STAFF'} onClick={() => void approve(voucher.id)}>Approve &amp; Post</button><button className="button danger small-button" disabled={busy || activeRole === 'STAFF'} onClick={() => void reject(voucher.id)}>Reject</button></div></td></tr>)}</tbody></table></div>}

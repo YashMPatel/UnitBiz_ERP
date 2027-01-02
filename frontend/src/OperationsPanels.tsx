@@ -1571,7 +1571,17 @@ export function InventoryPanel(props: PanelProps & { module: 'stock' | 'stock_le
                 const packStr = features.packing_details ? buildPackSummary(lt) : '';
                 return (
                   <tr key={lt.id}>
-                    <td><strong>{lt.item}</strong><div style={{ fontSize: '11px', color: '#64748b' }}>{lt.sku}{lt.batch_specs ? ` · ${lt.batch_specs}` : ''}</div></td>
+                    <td>
+                      <strong>{lt.item}</strong>
+                      <div style={{ fontSize: '11px', color: '#64748b' }}>
+                        {lt.sku}{lt.bill_ref ? ` · Ref: ${lt.bill_ref}` : ''}{lt.batch_specs ? ` · ${lt.batch_specs}` : ''}
+                      </div>
+                      {lt.notes && lt.notes.includes('GRN Approved by') && (
+                        <div style={{ fontSize: '10.5px', fontWeight: 700, color: '#15803d', marginTop: '2px' }}>
+                          ✓ {lt.notes}
+                        </div>
+                      )}
+                    </td>
                     <td className="mono">
                       {mColor && <span title={`${mColor.name} FIFO Month`} style={{ display: 'inline-block', width: '8px', height: '8px', borderRadius: '2px', background: mColor.hex, marginRight: '6px' }} />}
                       {lt.lot_number}

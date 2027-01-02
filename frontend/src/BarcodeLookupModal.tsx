@@ -57,7 +57,7 @@ export function BarcodeLookupModal(props: {
     const byPiecePrefix = props.lots.find((l) => key.endsWith(l.lot_number.toLowerCase()));
     if (byPiecePrefix) return byPiecePrefix;
     const partial = props.lots.filter((l) =>
-      `${l.lot_number} ${l.sku} ${l.item}`.toLowerCase().includes(key),
+      `${l.lot_number} ${l.sku} ${l.item} ${l.bill_ref || ''} ${l.supplier_name || ''} ${l.batch_specs || ''} ${l.rack_location || ''}`.toLowerCase().includes(key),
     );
     return partial.length === 1 ? partial[0] : null;
   }, [parsed.lotPart, props.lots]);
@@ -66,7 +66,7 @@ export function BarcodeLookupModal(props: {
     if (!parsed.lotPart || matchedLot) return [];
     const key = parsed.lotPart.toLowerCase();
     return props.lots
-      .filter((l) => `${l.lot_number} ${l.sku} ${l.item} ${l.rack_location || ''}`.toLowerCase().includes(key))
+      .filter((l) => `${l.lot_number} ${l.sku} ${l.item} ${l.rack_location || ''} ${l.bill_ref || ''} ${l.supplier_name || ''} ${l.batch_specs || ''}`.toLowerCase().includes(key))
       .slice(0, 8);
   }, [parsed.lotPart, matchedLot, props.lots]);
 
@@ -168,7 +168,7 @@ export function BarcodeLookupModal(props: {
             <input
               ref={inputRef}
               type="text"
-              placeholder="Scan barcode (e.g. LOT-BOM001-0001/3 or FG-001) or type lot #..."
+              placeholder="Scan barcode or search Lot #, Challan #, Invoice #, Supplier, Rack..."
               value={query}
               onChange={(e) => setQuery(e.target.value)}
               style={{ paddingLeft: '34px', fontFamily: 'monospace', fontWeight: 700 }}
@@ -288,6 +288,24 @@ export function BarcodeLookupModal(props: {
                 <div style={{ padding: '9px', background: '#f8fafc', borderRadius: '8px', border: '1px solid #e2e8f0' }}>
                   <div className="muted" style={{ fontSize: '10.5px', fontWeight: 700 }}>PACKING</div>
                   <div style={{ fontSize: '13px', fontWeight: 700 }}>{matchedLot.packing_text}</div>
+                </div>
+              )}
+              {matchedLot.supplier_name && (
+                <div style={{ padding: '9px', background: '#f8fafc', borderRadius: '8px', border: '1px solid #e2e8f0' }}>
+                  <div className="muted" style={{ fontSize: '10.5px', fontWeight: 700 }}>SUPPLIER</div>
+                  <div style={{ fontSize: '13px', fontWeight: 700 }}>{matchedLot.supplier_name}</div>
+                </div>
+              )}
+              {matchedLot.bill_ref && (
+                <div style={{ padding: '9px', background: '#f8fafc', borderRadius: '8px', border: '1px solid #e2e8f0' }}>
+                  <div className="muted" style={{ fontSize: '10.5px', fontWeight: 700 }}>CHALLAN / INVOICE #</div>
+                  <div style={{ fontSize: '13px', fontWeight: 800, color: '#0369a1' }} className="mono">{matchedLot.bill_ref}</div>
+                </div>
+              )}
+              {matchedLot.notes && (
+                <div style={{ padding: '9px', background: '#ecfdf5', borderRadius: '8px', border: '1px solid #86efac', gridColumn: '1 / -1' }}>
+                  <div style={{ fontSize: '10.5px', fontWeight: 700, color: '#166534' }}>GRN / AUDIT NOTE</div>
+                  <div style={{ fontSize: '12.5px', fontWeight: 700, color: '#14532d' }}>{matchedLot.notes}</div>
                 </div>
               )}
             </div>

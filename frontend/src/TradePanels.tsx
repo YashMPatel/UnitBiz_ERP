@@ -16,8 +16,9 @@ import {
 import { SalesPurchaseChart } from './SalesPurchaseChart';
 import { PaymentAllocationPanel } from './PaymentAllocationPanel';
 import { BankStatementPanel } from './BankStatementPanel';
-import { printGrnGateSlip } from './InwardGrnModal';
+import { fetchGrnLots, printGrnGateSlip } from './InwardGrnModal';
 import type { GrnRecord } from './InwardGrnModal';
+import { StickerPrinterModal } from './StickerPrinterModal';
 import type { CompanyDetails, InventoryLotRecord, LotPieceRecord, PartyPrintPrefs } from './types';
 
 const newIdemKey = () => (typeof crypto !== 'undefined' && crypto.randomUUID
@@ -1744,6 +1745,7 @@ export function BuyingPanel(props: PanelProps) {
   const [lots, setLots] = useState<Lot[]>([]);
   const [grns, setGrns] = useState<GrnRecord[]>([]);
   const [sourceGrn, setSourceGrn] = useState<GrnRecord | null>(null);
+  const [grnStickerData, setGrnStickerData] = useState<{ allLots: Lot[]; grnLots: Lot[] } | null>(null);
   const [bills, setBills] = useState<VoucherRow[]>([]);
   const [search, setSearch] = useState('');
   const [showModal, setShowModal] = useState(false);
@@ -2060,10 +2062,9 @@ export function BuyingPanel(props: PanelProps) {
                   <th>GRN #</th>
                   <th>Date</th>
                   <th>Supplier</th>
-                  <th>Challan #</th>
-                  <th>Vehicle / LR</th>
-                  <th>Items &amp; Lots</th>
-                  <th>Centre</th>
+                  <th>Challan # / Date</th>
+                  <th>Items, Category &amp; Lots</th>
+                  <th>Verified By</th>
                   <th>Actions</th>
                 </tr>
               </thead>
@@ -2073,17 +2074,26 @@ export function BuyingPanel(props: PanelProps) {
                     <td className="mono" style={{ fontWeight: 700, color: '#0369a1' }}>{g.number}</td>
                     <td>{g.date}</td>
                     <td><strong>{g.supplier_name}</strong></td>
-                    <td className="mono">{g.challan_no || '—'}</td>
-                    <td className="mono">{g.vehicle_lr_no || '—'}</td>
+                    <td className="mono">
+                      {g.challan_no || '—'}
+                      {g.challan_date && <div className="muted" style={{ fontSize: '11px' }}>{g.challan_date}</div>}
+                    </td>
                     <td>
                       {(g.line_items || []).map((ln, idx) => (
                         <div key={idx} style={{ fontSize: '12px' }}>
+                          {ln.lot_category && <span className="status info" style={{ marginRight: '4px', fontSize: '10px', padding: '1px 5px' }}>{ln.lot_category}</span>}
                           <strong>{ln.item_name}</strong>: {Number(ln.quantity)} {ln.unit} · <span className="mono">{ln.lot_number}</span>
                           {ln.pieces_created > 0 ? ` (${ln.pieces_created} stickers)` : ''}
                         </div>
                       ))}
                     </td>
-                    <td>{g.cost_centre}</td>
+                    <td>
+                      {g.is_approved ? (
+                        <span className="status posted" style={{ fontSize: '11px' }}>✓ {g.approved_by}</span>
+                      ) : (
+                        <span className="status draft" style={{ fontSize: '11px' }}>Pending Check</span>
+                      )}
+                    </td>
                     <td>
                       <div className="button-row">
                         <button
@@ -2125,7 +2135,7 @@ export function BuyingPanel(props: PanelProps) {
                                 is_foc: false,
                                 batch_specs: `GRN ${g.number}${g.challan_no ? ` · Challan ${g.challan_no}` : ''}`,
                                 work_type: 'TD',
-                                lot_category: 'RM',
+                                lot_category: ln.lot_category || 'RM',
                                 qc_status: ln.qc_status || 'OK',
                                 pack_type: ln.pack_type || '',
                                 qty_per_pack: Number(ln.qty_per_pack || 0) > 0 ? String(ln.qty_per_pack) : '',
@@ -2138,6 +2148,21 @@ export function BuyingPanel(props: PanelProps) {
                           }}
                         >
                           Convert → Purchase Bill
+                        </button>
+                        <button
+                          type="button"
+                          className="button secondary small-button"
+                          onClick={async () => {
+                            try {
+                              const data = await fetchGrnLots(props.company.id, g);
+                              if (data.grnLots.length > 0) setGrnStickerData(data);
+                              else setError('No GRN lots found to print stickers.');
+                            } catch (err) {
+                              setError(err instanceof Error ? err.message : 'Could not load lot stickers.');
+                            }
+                          }}
+                        >
+                          <Printer size={12} /> Stickers
                         </button>
                         <button type="button" className="button secondary small-button" onClick={() => printGrnGateSlip(props.company, g)}>
                           <Printer size={12} /> Print Slip
@@ -2172,6 +2197,14 @@ export function BuyingPanel(props: PanelProps) {
             </table>
           </div>
         </section>
+      )}
+      {grnStickerData && (
+        <StickerPrinterModal
+          company={props.company}
+          lots={grnStickerData.allLots}
+          initialLots={grnStickerData.grnLots}
+          onClose={() => setGrnStickerData(null)}
+        />
       )}
       <section className="panel">
         <div className="panel-heading">

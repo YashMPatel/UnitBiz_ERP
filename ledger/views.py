@@ -2875,8 +2875,13 @@ def inventory_lots(request, company_id):
                     )
                     if reuse_grn_lot and existing_lot:
                         existing_lot.unit_cost = effective_lot_cost
-                        if row_extras.get("bill_ref"):
-                            existing_lot.bill_ref = row_extras["bill_ref"]
+                        new_ref = str(row_extras.get("bill_ref") or "").strip()
+                        if new_ref:
+                            prev_ref = str(existing_lot.bill_ref or "").strip()
+                            if prev_ref and prev_ref.lower() not in new_ref.lower() and new_ref.lower() not in prev_ref.lower():
+                                existing_lot.bill_ref = f"{prev_ref} / {new_ref}"[:80]
+                            else:
+                                existing_lot.bill_ref = new_ref[:80]
                         existing_lot.save(update_fields=["unit_cost", "bill_ref"])
                         lot = existing_lot
                     else:
@@ -5249,18 +5254,32 @@ def _serialize_grn(grn):
         "supplier_id": grn.supplier_id,
         "supplier_name": grn.supplier_name or (grn.supplier.name if grn.supplier_id else ""),
         "challan_no": grn.challan_no,
+        "challan_date": grn.challan_date.isoformat() if grn.challan_date else "",
         "vehicle_lr_no": grn.vehicle_lr_no,
         "cost_centre": grn.cost_centre.code if grn.cost_centre_id else "FACTORY",
         "qc_status": grn.qc_status,
         "line_items": grn.line_items or [],
         "remarks": grn.remarks,
         "status": grn.status,
+        "is_approved": bool(grn.approved_by_id),
+        "approved_by_id": grn.approved_by_id,
+        "approved_by": (grn.approved_by.get_full_name() or grn.approved_by.username) if grn.approved_by_id else "",
+        "approved_at": grn.approved_at.isoformat() if grn.approved_at else "",
         "converted_voucher_id": grn.converted_voucher_id,
         "converted_voucher_number": grn.converted_voucher.number if grn.converted_voucher_id else "",
         "converted_voucher_status": grn.converted_voucher.status if grn.converted_voucher_id else "",
         "created_by": (grn.created_by.get_full_name() or grn.created_by.username) if grn.created_by_id else "",
         "created_at": grn.created_at.isoformat() if grn.created_at else "",
     }
+
+
+def _default_lot_category_for_item(item):
+    cat = str(item.category or "").upper()
+    if cat == InventoryItem.Category.FINISHED_GOODS:
+        return InventoryLot.LotCategory.FG
+    if cat in {InventoryItem.Category.RAW_MATERIAL, InventoryItem.Category.PACKAGING, InventoryItem.Category.CONSUMABLES}:
+        return InventoryLot.LotCategory.RM
+    return InventoryLot.LotCategory.TDR
 
 
 @api_view(["GET", "POST"])
@@ -5273,7 +5292,7 @@ def goods_receipt_notes(request, company_id):
             return _error(PermissionDenied("Your role does not have access to Inward GRNs."))
         if request.method == "GET":
             qs = GoodsReceiptNote.objects.filter(company=membership.company).select_related(
-                "supplier", "cost_centre", "converted_voucher", "created_by"
+                "supplier", "cost_centre", "converted_voucher", "created_by", "approved_by"
             ).order_by("-date", "-id")
             status_f = str(request.query_params.get("status") or "").strip().upper()
             if status_f and status_f != "ALL":
@@ -5291,6 +5310,9 @@ def goods_receipt_notes(request, company_id):
         if not supplier_name:
             raise ValidationError("Select a Supplier or enter Supplier name.")
         challan_no = str(payload.get("challan_no") or "").strip()[:80]
+        challan_date_raw = str(payload.get("challan_date") or "").strip()
+        challan_date = date.fromisoformat(challan_date_raw[:10]) if challan_date_raw else (grn_date if challan_no else None)
+        challan_date_label = challan_date.strftime("%d-%m-%y") if challan_date else ""
         vehicle_lr_no = str(payload.get("vehicle_lr_no") or "").strip()[:120]
         remarks = str(payload.get("remarks") or "").strip()[:500]
         qc_default = str(payload.get("qc_status") or "OK").strip().upper()[:16]
@@ -5325,12 +5347,16 @@ def goods_receipt_notes(request, company_id):
                 rack = str(ln.get("rack_location") or "").strip()[:60]
                 wt_kg = _opt_nonneg_decimal(ln.get("weight_kg"), "Weight Kg") or Decimal("0.000")
                 line_qc = str(ln.get("qc_status") or qc_default or "OK").strip().upper()[:16]
+                req_cat = str(ln.get("lot_category") or "").strip().upper()
+                line_lot_cat = req_cat if req_cat in InventoryLot.LotCategory.values else _default_lot_category_for_item(item)
                 gen_pcs = bool(ln.get("generate_pieces", True))
                 lot_no = str(ln.get("lot_number") or f"{grn_no}-{idx}").strip()[:40]
                 if InventoryLot.objects.filter(company=membership.company, lot_number=lot_no).exists():
                     lot_no = f"{grn_no}-{idx}-{int(timezone.now().timestamp()) % 1000}"[:40]
+                challan_spec = f"Challan {challan_no}" + (f" ({challan_date_label})" if challan_date_label else "") if challan_no else ""
+                specs_text = " · ".join([p for p in [f"GRN {grn_no}", challan_spec] if p])[:240]
 
-                # Create 0-balance, 0-cost placeholder FIFO lot ready for stickers; cost & stock post on Bill Approval!
+                # Create 0-balance, 0-cost placeholder FIFO lot with permanent Challan/Category/Packing metadata
                 lot = InventoryLot.objects.create(
                     company=membership.company,
                     item=item,
@@ -5347,9 +5373,9 @@ def goods_receipt_notes(request, company_id):
                     loose_qty=loose_qty if loose_qty > 0 else None,
                     packing_text=_build_packing_text(pack_type, qty_per_pack or None, pack_count or None, loose_qty or None, item.unit),
                     qc_status=line_qc if line_qc in InventoryLot.QCStatus.values else InventoryLot.QCStatus.PENDING,
-                    lot_category=InventoryLot.LotCategory.RM,
+                    lot_category=line_lot_cat,
                     work_type=InventoryLot.WorkType.TD,
-                    batch_specs=f"GRN {grn_no}" + (f" · Challan {challan_no}" if challan_no else ""),
+                    batch_specs=specs_text,
                     notes=remarks[:240],
                     created_by=request.user,
                 )
@@ -5379,6 +5405,7 @@ def goods_receipt_notes(request, company_id):
                     "weight_kg": str(wt_kg),
                     "rack_location": rack,
                     "qc_status": line_qc,
+                    "lot_category": line_lot_cat,
                     "lot_id": lot.id,
                     "lot_number": lot.lot_number,
                     "pieces_created": pieces_created,
@@ -5391,6 +5418,7 @@ def goods_receipt_notes(request, company_id):
                 supplier=supplier,
                 supplier_name=supplier_name,
                 challan_no=challan_no,
+                challan_date=challan_date,
                 vehicle_lr_no=vehicle_lr_no,
                 cost_centre=centre,
                 qc_status=qc_default,
@@ -5416,7 +5444,7 @@ def goods_receipt_note_detail(request, company_id, grn_id):
         membership = _membership(request.user, company_id)
         if not any(_has_module_access(membership, m) for m in ("stock", "production", "buying", "approvals")):
             return _error(PermissionDenied("Your role does not have access to Inward GRNs."))
-        grn = GoodsReceiptNote.objects.select_related("supplier", "cost_centre", "converted_voucher", "created_by").get(
+        grn = GoodsReceiptNote.objects.select_related("supplier", "cost_centre", "converted_voucher", "created_by", "approved_by").get(
             company=membership.company, pk=grn_id
         )
         if request.method == "GET":
@@ -5434,6 +5462,36 @@ def goods_receipt_note_detail(request, company_id, grn_id):
                 grn.delete()
             return JsonResponse({"deleted": True})
         payload = _json(request)
+        if str(payload.get("action") or "").upper() == "APPROVE":
+            if not membership.can_approve:
+                return _error(PermissionDenied("Only Owner, Admin, Accountant, CA, Manager, GM or CEO can verify & approve a Factory GRN."))
+            with transaction.atomic():
+                now_ts = timezone.now()
+                approver_label = (request.user.get_full_name() or request.user.username).strip()
+                stamp = f"GRN Approved by {approver_label} ({now_ts.strftime('%d-%m-%y %H:%M')})"
+                grn.approved_by = request.user
+                grn.approved_at = now_ts
+                grn.save(update_fields=["approved_by", "approved_at", "updated_at"])
+                lot_nums = []
+                for ln in (grn.line_items or []):
+                    lid = ln.get("lot_id")
+                    if lid:
+                        lt = InventoryLot.objects.filter(company=membership.company, pk=lid).first()
+                        if lt:
+                            existing_notes = (lt.notes or "").strip()
+                            if "GRN Approved by " not in existing_notes:
+                                lt.notes = f"{existing_notes} | {stamp}".strip(" |") if existing_notes else stamp
+                                lt.save(update_fields=["notes"])
+                            lot_nums.append(lt.lot_number)
+                AuditLog.objects.create(
+                    company=membership.company, actor=request.user, action="GRN_VERIFIED_APPROVED",
+                    entity_type="GoodsReceiptNote", entity_id=str(grn.id),
+                    details={
+                        "number": grn.number, "challan_no": grn.challan_no,
+                        "approved_by": approver_label, "lots": lot_nums,
+                    },
+                )
+            return JsonResponse(_serialize_grn(grn))
         if "status" in payload:
             st = str(payload["status"]).upper()
             if st not in GoodsReceiptNote.Status.values:
@@ -5447,6 +5505,9 @@ def goods_receipt_note_detail(request, company_id, grn_id):
                 grn.converted_voucher = None
         if "challan_no" in payload:
             grn.challan_no = str(payload["challan_no"] or "").strip()[:80]
+        if "challan_date" in payload:
+            cd_raw = str(payload["challan_date"] or "").strip()
+            grn.challan_date = date.fromisoformat(cd_raw[:10]) if cd_raw else None
         if "vehicle_lr_no" in payload:
             grn.vehicle_lr_no = str(payload["vehicle_lr_no"] or "").strip()[:120]
         if "remarks" in payload:

@@ -726,10 +726,20 @@ def post_voucher(*, voucher_id, actor):
                             pass
                 for lid, u_cost in cost_by_lot.items():
                     if u_cost > 0:
-                        InventoryLot.objects.filter(company=voucher.company, pk=lid).update(
-                            unit_cost=u_cost,
-                            bill_ref=str(v_meta.get("supplier_bill_no") or voucher.number)[:80],
-                        )
+                        lot_obj = InventoryLot.objects.filter(company=voucher.company, pk=lid).first()
+                        if lot_obj:
+                            new_inv_ref = str(v_meta.get("supplier_bill_no") or voucher.number).strip()
+                            prev_ref = str(lot_obj.bill_ref or "").strip()
+                            challan_no = str(grn_obj.challan_no or "").strip()
+                            if challan_no and challan_no.lower() not in new_inv_ref.lower():
+                                merged_ref = f"{challan_no} / {new_inv_ref}"[:80]
+                            elif prev_ref and prev_ref.lower() not in new_inv_ref.lower() and new_inv_ref.lower() not in prev_ref.lower() and not prev_ref.startswith("GRN-"):
+                                merged_ref = f"{prev_ref} / {new_inv_ref}"[:80]
+                            else:
+                                merged_ref = new_inv_ref[:80]
+                            lot_obj.unit_cost = u_cost
+                            lot_obj.bill_ref = merged_ref
+                            lot_obj.save(update_fields=["unit_cost", "bill_ref"])
                 grn_obj.status = GoodsReceiptNote.Status.BILLED
                 grn_obj.converted_voucher = voucher
                 grn_obj.save(update_fields=["status", "converted_voucher", "updated_at"])

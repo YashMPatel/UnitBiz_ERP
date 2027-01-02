@@ -1,6 +1,5 @@
 {
   "version": "1.2.0",
   "build": "202701020001",
-  "appUrl": "https://yashmpatel.github.io/UnitBiz_ERP/",
   "releaseNotes": "Email OTP reset, Manual Journal UI, MRP & Scrap Recovery GL, 3-stage Dispatch/Cut-Box chips, Offline IndexedDB Sync, 3-min Auto-Pull CD & Executive CRM Dashboard"
 }

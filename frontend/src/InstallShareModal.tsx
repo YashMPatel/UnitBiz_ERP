@@ -9,9 +9,7 @@ export function InstallShareModal({ onClose }: Props) {
   const [qr, setQr] = useState('');
   const [error, setError] = useState('');
   const [copied, setCopied] = useState(false);
-  const shareUrl = window.location.origin && window.location.origin !== 'null'
-    ? `${window.location.origin}${window.location.pathname}`
-    : 'https://yashmpatel.github.io/UnitBiz_ERP/';
+  const shareUrl = `${window.location.origin}${window.location.pathname}`;
 
   useEffect(() => {
     let active = true;

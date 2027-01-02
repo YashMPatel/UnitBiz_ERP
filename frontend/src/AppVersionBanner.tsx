@@ -6,7 +6,6 @@ import localVersionMeta from '../public/version.json';
 interface RemoteVersionInfo {
   version: string;
   build?: string;
-  appUrl?: string;
   releaseNotes?: string;
 }
 
